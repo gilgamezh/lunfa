@@ -1,0 +1,2880 @@
+WEBVTT
+Kind: captions
+Language: en
+
+00:00:00.000 --> 00:00:02.670 align:start position:0%
+ 
+Hi,<00:00:00.639><c> this</c><00:00:00.839><c> is</c><00:00:01.039><c> a</c><00:00:01.240><c> step-by-step</c><00:00:01.799><c> tutorial</c><00:00:02.440><c> on</c>
+
+00:00:02.670 --> 00:00:02.680 align:start position:0%
+Hi, this is a step-by-step tutorial on
+ 
+
+00:00:02.680 --> 00:00:05.149 align:start position:0%
+Hi, this is a step-by-step tutorial on
+how<00:00:02.960><c> to</c><00:00:03.119><c> write</c><00:00:03.440><c> a</c><00:00:03.519><c> cross-platform</c><00:00:04.800><c> user</c>
+
+00:00:05.149 --> 00:00:05.159 align:start position:0%
+how to write a cross-platform user
+ 
+
+00:00:05.159 --> 00:00:07.229 align:start position:0%
+how to write a cross-platform user
+interface<00:00:05.840><c> in</c><00:00:06.119><c> Rust.</c>
+
+00:00:07.229 --> 00:00:07.239 align:start position:0%
+interface in Rust.
+ 
+
+00:00:07.239 --> 00:00:09.990 align:start position:0%
+interface in Rust.
+And<00:00:07.800><c> for</c><00:00:07.920><c> that,</c><00:00:08.159><c> we</c><00:00:08.279><c> will</c><00:00:08.520><c> use</c><00:00:09.119><c> cute</c><00:00:09.600><c> and</c><00:00:09.760><c> cute</c>
+
+00:00:09.990 --> 00:00:10.000 align:start position:0%
+And for that, we will use cute and cute
+ 
+
+00:00:10.000 --> 00:00:11.349 align:start position:0%
+And for that, we will use cute and cute
+bridges.
+
+00:00:11.349 --> 00:00:11.359 align:start position:0%
+bridges.
+ 
+
+00:00:11.359 --> 00:00:14.109 align:start position:0%
+bridges.
+Um<00:00:11.880><c> I</c><00:00:12.000><c> will</c><00:00:12.199><c> show</c><00:00:12.640><c> how</c><00:00:13.079><c> to</c><00:00:13.199><c> get</c><00:00:13.399><c> started</c><00:00:13.960><c> and</c>
+
+00:00:14.109 --> 00:00:14.119 align:start position:0%
+Um I will show how to get started and
+ 
+
+00:00:14.119 --> 00:00:16.229 align:start position:0%
+Um I will show how to get started and
+how<00:00:14.319><c> to</c><00:00:14.479><c> build</c><00:00:14.840><c> your</c><00:00:14.960><c> first</c><00:00:15.319><c> app.</c><00:00:15.560><c> We</c><00:00:15.680><c> will</c><00:00:15.960><c> aim</c>
+
+00:00:16.229 --> 00:00:16.239 align:start position:0%
+how to build your first app. We will aim
+ 
+
+00:00:16.239 --> 00:00:18.830 align:start position:0%
+how to build your first app. We will aim
+for<00:00:16.479><c> a</c><00:00:16.920><c> little</c><00:00:17.280><c> hello</c><00:00:17.520><c> world</c><00:00:17.920><c> app.</c>
+
+00:00:18.830 --> 00:00:18.840 align:start position:0%
+for a little hello world app.
+ 
+
+00:00:18.840 --> 00:00:21.430 align:start position:0%
+for a little hello world app.
+Uh<00:00:19.200><c> cute</c><00:00:19.479><c> widget</c><00:00:19.799><c> itself</c><00:00:20.520><c> is</c><00:00:20.760><c> now</c><00:00:21.120><c> in</c>
+
+00:00:21.430 --> 00:00:21.440 align:start position:0%
+Uh cute widget itself is now in
+ 
+
+00:00:21.440 --> 00:00:24.350 align:start position:0%
+Uh cute widget itself is now in
+technology<00:00:22.479><c> preview.</c><00:00:23.479><c> That</c><00:00:23.680><c> means</c><00:00:24.079><c> you</c><00:00:24.159><c> can</c>
+
+00:00:24.350 --> 00:00:24.360 align:start position:0%
+technology preview. That means you can
+ 
+
+00:00:24.360 --> 00:00:26.549 align:start position:0%
+technology preview. That means you can
+test<00:00:24.680><c> it,</c><00:00:24.799><c> you</c><00:00:24.920><c> can</c><00:00:25.040><c> try</c><00:00:25.239><c> it</c><00:00:25.399><c> out,</c><00:00:26.120><c> and</c><00:00:26.280><c> you</c><00:00:26.360><c> can</c>
+
+00:00:26.549 --> 00:00:26.559 align:start position:0%
+test it, you can try it out, and you can
+ 
+
+00:00:26.559 --> 00:00:28.750 align:start position:0%
+test it, you can try it out, and you can
+give<00:00:26.760><c> us</c><00:00:26.920><c> feedback</c><00:00:27.600><c> on</c><00:00:27.879><c> what</c><00:00:28.120><c> you</c><00:00:28.239><c> want</c><00:00:28.680><c> to</c>
+
+00:00:28.750 --> 00:00:28.760 align:start position:0%
+give us feedback on what you want to
+ 
+
+00:00:28.760 --> 00:00:31.229 align:start position:0%
+give us feedback on what you want to
+improve<00:00:29.360><c> or</c><00:00:29.559><c> which</c><00:00:29.840><c> feature</c><00:00:30.399><c> you</c><00:00:30.639><c> want</c><00:00:31.000><c> in</c><00:00:31.120><c> the</c>
+
+00:00:31.229 --> 00:00:31.239 align:start position:0%
+improve or which feature you want in the
+ 
+
+00:00:31.239 --> 00:00:32.710 align:start position:0%
+improve or which feature you want in the
+future<00:00:31.440><c> [music].</c>
+
+00:00:32.710 --> 00:00:32.720 align:start position:0%
+future [music].
+ 
+
+00:00:32.720 --> 00:00:35.269 align:start position:0%
+future [music].
+Um<00:00:33.200><c> my</c><00:00:33.360><c> name</c><00:00:33.599><c> is</c><00:00:33.720><c> Matthias</c><00:00:34.119><c> Rauter.</c><00:00:34.919><c> I'm</c><00:00:35.200><c> a</c>
+
+00:00:35.269 --> 00:00:35.279 align:start position:0%
+Um my name is Matthias Rauter. I'm a
+ 
+
+00:00:35.279 --> 00:00:38.230 align:start position:0%
+Um my name is Matthias Rauter. I'm a
+software<00:00:35.639><c> developer</c><00:00:36.240><c> at</c><00:00:36.599><c> the</c><00:00:36.840><c> cute</c><00:00:37.119><c> company.</c>
+
+00:00:38.230 --> 00:00:38.240 align:start position:0%
+software developer at the cute company.
+ 
+
+00:00:38.240 --> 00:00:41.830 align:start position:0%
+software developer at the cute company.
+I<00:00:38.680><c> used</c><00:00:39.119><c> Rust</c><00:00:39.520><c> for</c><00:00:39.759><c> nearly</c><00:00:40.119><c> 20</c><00:00:40.560><c> years,</c><00:00:41.479><c> and</c><00:00:41.799><c> I</c>
+
+00:00:41.830 --> 00:00:41.840 align:start position:0%
+I used Rust for nearly 20 years, and I
+ 
+
+00:00:41.840 --> 00:00:43.870 align:start position:0%
+I used Rust for nearly 20 years, and I
+was<00:00:42.080><c> working</c><00:00:42.520><c> on</c><00:00:42.680><c> the</c><00:00:42.799><c> cute</c><00:00:43.119><c> bridge</c><00:00:43.479><c> for</c><00:00:43.599><c> Rust</c>
+
+00:00:43.870 --> 00:00:43.880 align:start position:0%
+was working on the cute bridge for Rust
+ 
+
+00:00:43.880 --> 00:00:44.550 align:start position:0%
+was working on the cute bridge for Rust
+project<00:00:43.900><c> [music]</c>
+
+00:00:44.550 --> 00:00:44.560 align:start position:0%
+project [music]
+ 
+
+00:00:44.560 --> 00:00:50.390 align:start position:0%
+project [music]
+for<00:00:44.759><c> the</c><00:00:44.880><c> last</c><00:00:45.319><c> 1</c><00:00:45.560><c> to</c><00:00:45.720><c> 2</c><00:00:45.919><c> years.</c>
+
+00:00:50.390 --> 00:00:50.400 align:start position:0%
+ 
+ 
+
+00:00:50.400 --> 00:00:52.629 align:start position:0%
+ 
+Uh<00:00:50.599><c> you</c><00:00:50.799><c> might</c><00:00:51.080><c> know</c><00:00:51.279><c> cute</c><00:00:51.759><c> from</c><00:00:51.959><c> the</c><00:00:52.040><c> C++</c>
+
+00:00:52.629 --> 00:00:52.639 align:start position:0%
+Uh you might know cute from the C++
+ 
+
+00:00:52.639 --> 00:00:54.109 align:start position:0%
+Uh you might know cute from the C++
+world,<00:00:52.919><c> where</c><00:00:53.040><c> it</c><00:00:53.200><c> has</c><00:00:53.360><c> been</c><00:00:53.520><c> popular</c><00:00:53.959><c> for</c>
+
+00:00:54.109 --> 00:00:54.119 align:start position:0%
+world, where it has been popular for
+ 
+
+00:00:54.119 --> 00:00:55.589 align:start position:0%
+world, where it has been popular for
+many<00:00:54.319><c> many</c><00:00:54.599><c> years.</c>
+
+00:00:55.589 --> 00:00:55.599 align:start position:0%
+many many years.
+ 
+
+00:00:55.599 --> 00:00:58.030 align:start position:0%
+many many years.
+And<00:00:55.919><c> now</c><00:00:56.159><c> we're</c><00:00:56.319><c> also</c><00:00:56.599><c> coming</c><00:00:57.000><c> to</c><00:00:57.200><c> Rust</c><00:00:57.680><c> with</c>
+
+00:00:58.030 --> 00:00:58.040 align:start position:0%
+And now we're also coming to Rust with
+ 
+
+00:00:58.040 --> 00:01:00.390 align:start position:0%
+And now we're also coming to Rust with
+the<00:00:58.159><c> cute</c><00:00:58.439><c> bridges</c><00:00:58.759><c> project.</c><00:00:59.919><c> And</c><00:01:00.159><c> cute</c>
+
+00:01:00.390 --> 00:01:00.400 align:start position:0%
+the cute bridges project. And cute
+ 
+
+00:01:00.400 --> 00:01:02.190 align:start position:0%
+the cute bridges project. And cute
+bridges<00:01:00.840><c> enables</c><00:01:01.439><c> you</c><00:01:01.639><c> to</c><00:01:01.840><c> write</c><00:01:02.080><c> your</c>
+
+00:01:02.190 --> 00:01:02.200 align:start position:0%
+bridges enables you to write your
+ 
+
+00:01:02.200 --> 00:01:05.990 align:start position:0%
+bridges enables you to write your
+application<00:01:03.000><c> with</c><00:01:03.439><c> cute</c><00:01:03.799><c> quick</c><00:01:04.518><c> using</c><00:01:05.000><c> QML,</c>
+
+00:01:05.990 --> 00:01:06.000 align:start position:0%
+application with cute quick using QML,
+ 
+
+00:01:06.000 --> 00:01:07.829 align:start position:0%
+application with cute quick using QML,
+the<00:01:06.239><c> declarative</c><00:01:06.959><c> language</c><00:01:07.400><c> that</c><00:01:07.599><c> was</c>
+
+00:01:07.829 --> 00:01:07.839 align:start position:0%
+the declarative language that was
+ 
+
+00:01:07.839 --> 00:01:09.869 align:start position:0%
+the declarative language that was
+introduced<00:01:08.400><c> by</c><00:01:08.519><c> cute</c><00:01:09.160><c> a</c><00:01:09.239><c> couple</c><00:01:09.519><c> of</c><00:01:09.639><c> years</c>
+
+00:01:09.869 --> 00:01:09.879 align:start position:0%
+introduced by cute a couple of years
+ 
+
+00:01:09.879 --> 00:01:11.150 align:start position:0%
+introduced by cute a couple of years
+ago.
+
+00:01:11.150 --> 00:01:11.160 align:start position:0%
+ago.
+ 
+
+00:01:11.160 --> 00:01:14.189 align:start position:0%
+ago.
+And<00:01:11.680><c> your</c><00:01:11.839><c> app</c><00:01:12.040><c> will</c><00:01:12.239><c> be</c><00:01:13.279><c> absolutely</c>
+
+00:01:14.189 --> 00:01:14.199 align:start position:0%
+And your app will be absolutely
+ 
+
+00:01:14.199 --> 00:01:16.710 align:start position:0%
+And your app will be absolutely
+GPU-accelerated.<00:01:15.599><c> It</c><00:01:15.760><c> will</c><00:01:15.919><c> come</c><00:01:16.239><c> with</c><00:01:16.440><c> a</c><00:01:16.480><c> lot</c>
+
+00:01:16.710 --> 00:01:16.720 align:start position:0%
+GPU-accelerated. It will come with a lot
+ 
+
+00:01:16.720 --> 00:01:19.670 align:start position:0%
+GPU-accelerated. It will come with a lot
+of<00:01:16.919><c> amenities</c><00:01:17.800><c> like</c><00:01:18.760><c> accessibility</c>
+
+00:01:19.670 --> 00:01:19.680 align:start position:0%
+of amenities like accessibility
+ 
+
+00:01:19.680 --> 00:01:22.189 align:start position:0%
+of amenities like accessibility
+features,<00:01:20.360><c> like</c><00:01:20.599><c> translation</c><00:01:21.319><c> features,</c><00:01:22.040><c> and</c>
+
+00:01:22.189 --> 00:01:22.199 align:start position:0%
+features, like translation features, and
+ 
+
+00:01:22.199 --> 00:01:24.110 align:start position:0%
+features, like translation features, and
+many<00:01:22.480><c> other</c><00:01:22.760><c> features</c><00:01:23.279><c> that</c><00:01:23.480><c> we</c><00:01:23.559><c> have</c><00:01:23.800><c> built</c>
+
+00:01:24.110 --> 00:01:24.120 align:start position:0%
+many other features that we have built
+ 
+
+00:01:24.120 --> 00:01:25.150 align:start position:0%
+many other features that we have built
+in.
+
+00:01:25.150 --> 00:01:25.160 align:start position:0%
+in.
+ 
+
+00:01:25.160 --> 00:01:27.909 align:start position:0%
+in.
+Um<00:01:25.639><c> cute</c><00:01:25.879><c> quick</c><00:01:26.120><c> is</c><00:01:26.279><c> absolutely</c><00:01:27.360><c> production</c>
+
+00:01:27.909 --> 00:01:27.919 align:start position:0%
+Um cute quick is absolutely production
+ 
+
+00:01:27.919 --> 00:01:30.229 align:start position:0%
+Um cute quick is absolutely production
+ready.<00:01:28.319><c> We</c><00:01:28.480><c> have</c><00:01:28.680><c> a</c><00:01:28.760><c> lot</c><00:01:29.199><c> of</c><00:01:29.680><c> open</c><00:01:29.959><c> source</c>
+
+00:01:30.229 --> 00:01:30.239 align:start position:0%
+ready. We have a lot of open source
+ 
+
+00:01:30.239 --> 00:01:32.829 align:start position:0%
+ready. We have a lot of open source
+projects<00:01:31.319><c> that</c><00:01:31.519><c> prove</c><00:01:31.800><c> that</c><00:01:32.160><c> KDE,</c><00:01:32.680><c> for</c>
+
+00:01:32.829 --> 00:01:32.839 align:start position:0%
+projects that prove that KDE, for
+ 
+
+00:01:32.839 --> 00:01:35.710 align:start position:0%
+projects that prove that KDE, for
+example,<00:01:33.839><c> but</c><00:01:34.040><c> also</c><00:01:34.360><c> many</c><00:01:34.800><c> customers</c><00:01:35.480><c> that</c>
+
+00:01:35.710 --> 00:01:35.720 align:start position:0%
+example, but also many customers that
+ 
+
+00:01:35.720 --> 00:01:38.430 align:start position:0%
+example, but also many customers that
+use<00:01:35.959><c> cute</c><00:01:36.519><c> in</c><00:01:36.680><c> their</c><00:01:36.839><c> products,</c><00:01:37.800><c> like</c><00:01:38.279><c> the</c>
+
+00:01:38.430 --> 00:01:38.440 align:start position:0%
+use cute in their products, like the
+ 
+
+00:01:38.440 --> 00:01:41.549 align:start position:0%
+use cute in their products, like the
+remarkable<00:01:39.080><c> tablets,</c><00:01:39.839><c> in</c><00:01:40.080><c> medical</c><00:01:40.480><c> devices,</c>
+
+00:01:41.549 --> 00:01:41.559 align:start position:0%
+remarkable tablets, in medical devices,
+ 
+
+00:01:41.559 --> 00:01:47.509 align:start position:0%
+remarkable tablets, in medical devices,
+in<00:01:41.720><c> cars,</c><00:01:42.120><c> and</c><00:01:42.279><c> many</c><00:01:42.480><c> more.</c>
+
+00:01:47.509 --> 00:01:47.519 align:start position:0%
+ 
+ 
+
+00:01:47.519 --> 00:01:50.589 align:start position:0%
+ 
+And<00:01:48.000><c> first,</c><00:01:48.519><c> I</c><00:01:48.599><c> will</c><00:01:48.919><c> tell</c><00:01:49.199><c> you</c><00:01:49.760><c> how</c><00:01:50.239><c> you</c><00:01:50.400><c> get</c>
+
+00:01:50.589 --> 00:01:50.599 align:start position:0%
+And first, I will tell you how you get
+ 
+
+00:01:50.599 --> 00:01:52.790 align:start position:0%
+And first, I will tell you how you get
+started,<00:01:51.279><c> what</c><00:01:51.599><c> you</c><00:01:51.720><c> need</c><00:01:52.080><c> to</c><00:01:52.199><c> install</c><00:01:52.680><c> on</c>
+
+00:01:52.790 --> 00:01:52.800 align:start position:0%
+started, what you need to install on
+ 
+
+00:01:52.800 --> 00:01:54.909 align:start position:0%
+started, what you need to install on
+your<00:01:52.919><c> computer</c><00:01:53.440><c> to</c><00:01:53.599><c> use</c><00:01:53.839><c> it.</c>
+
+00:01:54.909 --> 00:01:54.919 align:start position:0%
+your computer to use it.
+ 
+
+00:01:54.919 --> 00:01:57.509 align:start position:0%
+your computer to use it.
+And<00:01:55.440><c> first</c><00:01:55.720><c> of</c><00:01:55.879><c> all,</c><00:01:56.120><c> you</c><00:01:56.239><c> will</c><00:01:56.480><c> need</c><00:01:56.800><c> Rust.</c>
+
+00:01:57.509 --> 00:01:57.519 align:start position:0%
+And first of all, you will need Rust.
+ 
+
+00:01:57.519 --> 00:01:59.629 align:start position:0%
+And first of all, you will need Rust.
+and<00:01:57.760><c> you</c><00:01:57.879><c> can</c><00:01:58.080><c> get</c><00:01:58.319><c> trust</c><00:01:59.000><c> through</c><00:01:59.199><c> the</c><00:01:59.360><c> rust</c>
+
+00:01:59.629 --> 00:01:59.639 align:start position:0%
+and you can get trust through the rust
+ 
+
+00:01:59.639 --> 00:02:02.790 align:start position:0%
+and you can get trust through the rust
+up<00:02:00.080><c> home</c><00:02:00.319><c> page.</c><00:02:01.040><c> They</c><00:02:01.120><c> give</c><00:02:01.319><c> you</c><00:02:01.440><c> a</c><00:02:01.559><c> small</c><00:02:02.360><c> link</c>
+
+00:02:02.790 --> 00:02:02.800 align:start position:0%
+up home page. They give you a small link
+ 
+
+00:02:02.800 --> 00:02:05.829 align:start position:0%
+up home page. They give you a small link
+or<00:02:02.919><c> an</c><00:02:03.040><c> installer</c><00:02:03.680><c> that</c><00:02:03.879><c> you</c><00:02:03.959><c> can</c><00:02:04.160><c> download</c><00:02:05.279><c> or</c>
+
+00:02:05.829 --> 00:02:05.839 align:start position:0%
+or an installer that you can download or
+ 
+
+00:02:05.839 --> 00:02:09.109 align:start position:0%
+or an installer that you can download or
+insert<00:02:06.279><c> into</c><00:02:06.639><c> your</c><00:02:07.440><c> terminal</c><00:02:08.360><c> on</c><00:02:08.559><c> Linux</c><00:02:09.000><c> to</c>
+
+00:02:09.109 --> 00:02:09.119 align:start position:0%
+insert into your terminal on Linux to
+ 
+
+00:02:09.119 --> 00:02:10.549 align:start position:0%
+insert into your terminal on Linux to
+get<00:02:09.360><c> rust.</c>
+
+00:02:10.549 --> 00:02:10.559 align:start position:0%
+get rust.
+ 
+
+00:02:10.559 --> 00:02:13.469 align:start position:0%
+get rust.
+And<00:02:10.720><c> once</c><00:02:11.000><c> you</c><00:02:11.080><c> have</c><00:02:11.279><c> rust,</c><00:02:12.040><c> you</c><00:02:12.160><c> can</c><00:02:12.399><c> just</c><00:02:12.759><c> use</c>
+
+00:02:13.469 --> 00:02:13.479 align:start position:0%
+And once you have rust, you can just use
+ 
+
+00:02:13.479 --> 00:02:16.389 align:start position:0%
+And once you have rust, you can just use
+the<00:02:13.600><c> cute</c><00:02:14.000><c> bridges</c><00:02:14.360><c> crate</c><00:02:15.040><c> through</c><00:02:15.479><c> rust.</c><00:02:16.240><c> So,</c>
+
+00:02:16.389 --> 00:02:16.399 align:start position:0%
+the cute bridges crate through rust. So,
+ 
+
+00:02:16.399 --> 00:02:19.070 align:start position:0%
+the cute bridges crate through rust. So,
+you<00:02:16.520><c> will</c><00:02:16.679><c> get</c><00:02:17.279><c> our</c><00:02:17.839><c> cute</c><00:02:18.119><c> bridges</c><00:02:18.600><c> crate</c>
+
+00:02:19.070 --> 00:02:19.080 align:start position:0%
+you will get our cute bridges crate
+ 
+
+00:02:19.080 --> 00:02:21.350 align:start position:0%
+you will get our cute bridges crate
+automatically<00:02:19.839><c> when</c><00:02:20.040><c> you</c><00:02:20.160><c> build</c><00:02:20.520><c> an</c><00:02:20.679><c> app</c><00:02:21.160><c> with</c>
+
+00:02:21.350 --> 00:02:21.360 align:start position:0%
+automatically when you build an app with
+ 
+
+00:02:21.360 --> 00:02:22.909 align:start position:0%
+automatically when you build an app with
+cute<00:02:21.600><c> bridges.</c>
+
+00:02:22.909 --> 00:02:22.919 align:start position:0%
+cute bridges.
+ 
+
+00:02:22.919 --> 00:02:26.230 align:start position:0%
+cute bridges.
+Um<00:02:24.000><c> as</c><00:02:24.119><c> an</c><00:02:24.320><c> editor,</c><00:02:25.000><c> I</c><00:02:25.119><c> use</c><00:02:25.559><c> Visual</c><00:02:25.880><c> Studio</c>
+
+00:02:26.230 --> 00:02:26.240 align:start position:0%
+Um as an editor, I use Visual Studio
+ 
+
+00:02:26.240 --> 00:02:28.790 align:start position:0%
+Um as an editor, I use Visual Studio
+Code.<00:02:26.880><c> Uh</c><00:02:27.080><c> it</c><00:02:27.240><c> works</c><00:02:27.520><c> really</c><00:02:27.720><c> well</c><00:02:28.000><c> for</c><00:02:28.279><c> us.</c><00:02:28.600><c> It</c>
+
+00:02:28.790 --> 00:02:28.800 align:start position:0%
+Code. Uh it works really well for us. It
+ 
+
+00:02:28.800 --> 00:02:31.109 align:start position:0%
+Code. Uh it works really well for us. It
+has<00:02:28.919><c> a</c><00:02:29.000><c> plugin</c><00:02:29.479><c> for</c><00:02:29.679><c> us</c><00:02:29.880><c> available</c><00:02:30.800><c> and</c><00:02:30.959><c> it</c>
+
+00:02:31.109 --> 00:02:31.119 align:start position:0%
+has a plugin for us available and it
+ 
+
+00:02:31.119 --> 00:02:33.790 align:start position:0%
+has a plugin for us available and it
+also<00:02:31.360><c> has</c><00:02:31.520><c> a</c><00:02:31.800><c> plugin</c><00:02:32.240><c> for</c><00:02:32.479><c> QML</c><00:02:32.880><c> available.</c><00:02:33.720><c> So,</c>
+
+00:02:33.790 --> 00:02:33.800 align:start position:0%
+also has a plugin for QML available. So,
+ 
+
+00:02:33.800 --> 00:02:35.510 align:start position:0%
+also has a plugin for QML available. So,
+you<00:02:33.919><c> have</c><00:02:34.119><c> both</c><00:02:34.399><c> languages</c><00:02:34.959><c> that</c><00:02:35.160><c> you</c><00:02:35.279><c> will</c>
+
+00:02:35.510 --> 00:02:35.520 align:start position:0%
+you have both languages that you will
+ 
+
+00:02:35.520 --> 00:02:37.870 align:start position:0%
+you have both languages that you will
+use<00:02:35.800><c> in</c><00:02:35.919><c> a</c><00:02:35.959><c> project</c><00:02:36.800><c> built</c><00:02:37.119><c> into</c><00:02:37.440><c> the</c><00:02:37.520><c> same</c>
+
+00:02:37.870 --> 00:02:37.880 align:start position:0%
+use in a project built into the same
+ 
+
+00:02:37.880 --> 00:02:39.350 align:start position:0%
+use in a project built into the same
+IDE.
+
+00:02:39.350 --> 00:02:39.360 align:start position:0%
+IDE.
+ 
+
+00:02:39.360 --> 00:02:42.549 align:start position:0%
+IDE.
+Um<00:02:40.160><c> you</c><00:02:40.279><c> will</c><00:02:40.479><c> also</c><00:02:40.839><c> need</c><00:02:41.559><c> cute</c><00:02:42.160><c> and</c><00:02:42.320><c> you</c><00:02:42.399><c> can</c>
+
+00:02:42.549 --> 00:02:42.559 align:start position:0%
+Um you will also need cute and you can
+ 
+
+00:02:42.559 --> 00:02:44.829 align:start position:0%
+Um you will also need cute and you can
+get<00:02:42.759><c> cute</c><00:02:43.240><c> through</c><00:02:43.440><c> our</c><00:02:43.679><c> home</c><00:02:43.919><c> page.</c><00:02:44.639><c> If</c>
+
+00:02:44.829 --> 00:02:44.839 align:start position:0%
+get cute through our home page. If
+ 
+
+00:02:44.839 --> 00:02:48.030 align:start position:0%
+get cute through our home page. If
+you're<00:02:45.000><c> on</c><00:02:45.160><c> Linux,</c><00:02:45.639><c> you</c><00:02:45.800><c> can</c><00:02:46.080><c> also</c><00:02:46.440><c> use</c><00:02:47.279><c> your</c>
+
+00:02:48.030 --> 00:02:48.040 align:start position:0%
+you're on Linux, you can also use your
+ 
+
+00:02:48.040 --> 00:02:50.070 align:start position:0%
+you're on Linux, you can also use your
+uh<00:02:48.199><c> system</c><00:02:48.559><c> manager</c><00:02:49.080><c> to</c><00:02:49.240><c> install</c><00:02:49.720><c> a</c><00:02:49.800><c> cute</c>
+
+00:02:50.070 --> 00:02:50.080 align:start position:0%
+uh system manager to install a cute
+ 
+
+00:02:50.080 --> 00:02:51.070 align:start position:0%
+uh system manager to install a cute
+version.
+
+00:02:51.070 --> 00:02:51.080 align:start position:0%
+version.
+ 
+
+00:02:51.080 --> 00:02:54.189 align:start position:0%
+version.
+And<00:02:51.479><c> you</c><00:02:51.600><c> will</c><00:02:51.759><c> need</c><00:02:52.040><c> at</c><00:02:52.240><c> least</c><00:02:52.639><c> cute</c><00:02:53.160><c> 6.10</c><00:02:54.040><c> or</c>
+
+00:02:54.189 --> 00:02:54.199 align:start position:0%
+And you will need at least cute 6.10 or
+ 
+
+00:02:54.199 --> 00:02:55.469 align:start position:0%
+And you will need at least cute 6.10 or
+higher.
+
+00:02:55.469 --> 00:02:55.479 align:start position:0%
+higher.
+ 
+
+00:02:55.479 --> 00:02:58.549 align:start position:0%
+higher.
+Uh<00:02:55.800><c> further,</c><00:02:56.160><c> you</c><00:02:56.320><c> will</c><00:02:56.559><c> need</c><00:02:57.160><c> a</c><00:02:57.440><c> C++</c><00:02:57.959><c> compiler</c>
+
+00:02:58.549 --> 00:02:58.559 align:start position:0%
+Uh further, you will need a C++ compiler
+ 
+
+00:02:58.559 --> 00:03:01.229 align:start position:0%
+Uh further, you will need a C++ compiler
+due<00:02:58.759><c> to</c><00:02:58.880><c> the</c><00:02:59.199><c> dependencies</c><00:02:59.880><c> we</c><00:03:00.000><c> are</c><00:03:00.119><c> using.</c>
+
+00:03:01.229 --> 00:03:01.239 align:start position:0%
+due to the dependencies we are using.
+ 
+
+00:03:01.239 --> 00:03:02.590 align:start position:0%
+due to the dependencies we are using.
+Um<00:03:01.399><c> on</c><00:03:01.519><c> Linux,</c><00:03:01.919><c> you</c><00:03:02.000><c> get</c><00:03:02.199><c> it</c><00:03:02.320><c> through</c><00:03:02.480><c> your</c>
+
+00:03:02.590 --> 00:03:02.600 align:start position:0%
+Um on Linux, you get it through your
+ 
+
+00:03:02.600 --> 00:03:05.350 align:start position:0%
+Um on Linux, you get it through your
+system.<00:03:03.639><c> On</c><00:03:03.959><c> Windows,</c><00:03:04.519><c> you</c><00:03:04.639><c> have</c><00:03:04.880><c> to</c><00:03:04.959><c> install</c>
+
+00:03:05.350 --> 00:03:05.360 align:start position:0%
+system. On Windows, you have to install
+ 
+
+00:03:05.360 --> 00:03:06.310 align:start position:0%
+system. On Windows, you have to install
+one.
+
+00:03:06.310 --> 00:03:06.320 align:start position:0%
+one.
+ 
+
+00:03:06.320 --> 00:03:11.070 align:start position:0%
+one.
+Uh<00:03:06.839><c> on</c><00:03:07.360><c> macOS,</c><00:03:08.119><c> we</c><00:03:09.399><c> suggest</c><00:03:10.000><c> roughly</c><00:03:10.360><c> the</c><00:03:10.480><c> same</c>
+
+00:03:11.070 --> 00:03:11.080 align:start position:0%
+Uh on macOS, we suggest roughly the same
+ 
+
+00:03:11.080 --> 00:03:13.030 align:start position:0%
+Uh on macOS, we suggest roughly the same
+and<00:03:11.239><c> there</c><00:03:11.399><c> you</c><00:03:11.519><c> can</c><00:03:11.800><c> use</c><00:03:12.279><c> Homebrew</c><00:03:12.919><c> to</c>
+
+00:03:13.030 --> 00:03:13.040 align:start position:0%
+and there you can use Homebrew to
+ 
+
+00:03:13.040 --> 00:03:15.909 align:start position:0%
+and there you can use Homebrew to
+install<00:03:13.519><c> cute</c><00:03:14.000><c> and</c><00:03:14.199><c> the</c><00:03:14.279><c> C++</c><00:03:14.800><c> compiler.</c><00:03:15.679><c> I</c>
+
+00:03:15.909 --> 00:03:15.919 align:start position:0%
+install cute and the C++ compiler. I
+ 
+
+00:03:15.919 --> 00:03:19.389 align:start position:0%
+install cute and the C++ compiler. I
+have<00:03:16.199><c> done</c><00:03:16.440><c> this</c><00:03:16.880><c> here</c><00:03:17.119><c> on</c><00:03:17.239><c> my</c><00:03:17.440><c> PC</c><00:03:18.399><c> and</c><00:03:18.800><c> I</c><00:03:18.880><c> have</c>
+
+00:03:19.389 --> 00:03:19.399 align:start position:0%
+have done this here on my PC and I have
+ 
+
+00:03:19.399 --> 00:03:21.710 align:start position:0%
+have done this here on my PC and I have
+scripts<00:03:20.160><c> to</c><00:03:20.320><c> bring</c>
+
+00:03:21.710 --> 00:03:21.720 align:start position:0%
+scripts to bring
+ 
+
+00:03:21.720 --> 00:03:24.669 align:start position:0%
+scripts to bring
+to<00:03:21.839><c> bring</c><00:03:22.119><c> both</c><00:03:22.480><c> cute</c><00:03:23.119><c> and</c><00:03:23.320><c> the</c><00:03:23.399><c> compiler</c><00:03:24.080><c> into</c>
+
+00:03:24.669 --> 00:03:24.679 align:start position:0%
+to bring both cute and the compiler into
+ 
+
+00:03:24.679 --> 00:03:26.109 align:start position:0%
+to bring both cute and the compiler into
+my
+
+00:03:26.109 --> 00:03:26.119 align:start position:0%
+my
+ 
+
+00:03:26.119 --> 00:03:28.430 align:start position:0%
+my
+uh<00:03:26.440><c> into</c><00:03:26.679><c> my</c><00:03:26.800><c> environment.</c><00:03:27.519><c> So,</c><00:03:27.800><c> load</c><00:03:28.119><c> cute</c>
+
+00:03:28.430 --> 00:03:28.440 align:start position:0%
+uh into my environment. So, load cute
+ 
+
+00:03:28.440 --> 00:03:30.109 align:start position:0%
+uh into my environment. So, load cute
+and<00:03:28.600><c> load</c><00:03:28.839><c> Visual</c><00:03:29.160><c> Studio</c>
+
+00:03:30.109 --> 00:03:30.119 align:start position:0%
+and load Visual Studio
+ 
+
+00:03:30.119 --> 00:03:32.229 align:start position:0%
+and load Visual Studio
+uh<00:03:30.239><c> compiler.</c><00:03:31.080><c> I</c><00:03:31.160><c> did</c><00:03:31.320><c> this</c><00:03:31.519><c> already</c><00:03:31.919><c> and</c><00:03:32.119><c> with</c>
+
+00:03:32.229 --> 00:03:32.239 align:start position:0%
+uh compiler. I did this already and with
+ 
+
+00:03:32.239 --> 00:03:38.590 align:start position:0%
+uh compiler. I did this already and with
+that,<00:03:32.679><c> I</c><00:03:32.800><c> can</c><00:03:33.239><c> start</c><00:03:33.600><c> writing</c><00:03:33.839><c> code.</c>
+
+00:03:38.590 --> 00:03:38.600 align:start position:0%
+ 
+ 
+
+00:03:38.600 --> 00:03:40.829 align:start position:0%
+ 
+And<00:03:38.839><c> I</c><00:03:38.919><c> would</c><00:03:39.119><c> like</c><00:03:39.760><c> to</c><00:03:39.880><c> start</c><00:03:40.239><c> showing</c><00:03:40.639><c> you</c>
+
+00:03:40.829 --> 00:03:40.839 align:start position:0%
+And I would like to start showing you
+ 
+
+00:03:40.839 --> 00:03:42.790 align:start position:0%
+And I would like to start showing you
+what<00:03:41.080><c> is</c><00:03:41.239><c> possible</c><00:03:41.720><c> with</c><00:03:41.880><c> cute</c><00:03:42.160><c> bridges</c><00:03:42.600><c> and</c>
+
+00:03:42.790 --> 00:03:42.800 align:start position:0%
+what is possible with cute bridges and
+ 
+
+00:03:42.800 --> 00:03:45.430 align:start position:0%
+what is possible with cute bridges and
+rust.<00:03:43.639><c> And</c><00:03:43.800><c> for</c><00:03:43.919><c> that,</c><00:03:44.160><c> we</c><00:03:44.279><c> have</c><00:03:44.760><c> built</c><00:03:45.320><c> a</c>
+
+00:03:45.430 --> 00:03:45.440 align:start position:0%
+rust. And for that, we have built a
+ 
+
+00:03:45.440 --> 00:03:47.590 align:start position:0%
+rust. And for that, we have built a
+small<00:03:46.199><c> uh</c><00:03:46.320><c> weather</c><00:03:46.639><c> app.</c>
+
+00:03:47.590 --> 00:03:47.600 align:start position:0%
+small uh weather app.
+ 
+
+00:03:47.600 --> 00:03:50.750 align:start position:0%
+small uh weather app.
+Um<00:03:48.440><c> I</c><00:03:48.519><c> will</c><00:03:48.760><c> open</c><00:03:49.080><c> it</c><00:03:49.720><c> uh</c><00:03:50.000><c> in</c><00:03:50.199><c> Visual</c><00:03:50.440><c> Studio</c>
+
+00:03:50.750 --> 00:03:50.760 align:start position:0%
+Um I will open it uh in Visual Studio
+ 
+
+00:03:50.760 --> 00:03:51.949 align:start position:0%
+Um I will open it uh in Visual Studio
+Code.
+
+00:03:51.949 --> 00:03:51.959 align:start position:0%
+Code.
+ 
+
+00:03:51.959 --> 00:03:54.710 align:start position:0%
+Code.
+It<00:03:52.360><c> opens</c><00:03:52.800><c> here</c><00:03:53.479><c> and</c><00:03:53.639><c> you</c><00:03:53.720><c> see</c><00:03:53.919><c> a</c><00:03:54.160><c> little</c><00:03:54.440><c> bit</c>
+
+00:03:54.710 --> 00:03:54.720 align:start position:0%
+It opens here and you see a little bit
+ 
+
+00:03:54.720 --> 00:03:57.950 align:start position:0%
+It opens here and you see a little bit
+of<00:03:54.960><c> Rust</c><00:03:55.240><c> code</c><00:03:55.720><c> and</c><00:03:55.919><c> you</c><00:03:56.000><c> see</c><00:03:56.119><c> a</c><00:03:56.240><c> little</c><00:03:56.559><c> bit</c><00:03:57.279><c> of</c>
+
+00:03:57.950 --> 00:03:57.960 align:start position:0%
+of Rust code and you see a little bit of
+ 
+
+00:03:57.960 --> 00:03:59.829 align:start position:0%
+of Rust code and you see a little bit of
+cute<00:03:58.440><c> QML</c><00:03:58.800><c> there.</c>
+
+00:03:59.829 --> 00:03:59.839 align:start position:0%
+cute QML there.
+ 
+
+00:03:59.839 --> 00:04:03.790 align:start position:0%
+cute QML there.
+Um<00:04:00.479><c> I</c><00:04:00.600><c> can</c><00:04:00.919><c> run</c><00:04:01.119><c> this</c><00:04:01.279><c> application</c><00:04:02.039><c> by</c><00:04:02.399><c> either</c>
+
+00:04:03.790 --> 00:04:03.800 align:start position:0%
+Um I can run this application by either
+ 
+
+00:04:03.800 --> 00:04:08.870 align:start position:0%
+Um I can run this application by either
+typing<00:04:04.880><c> cargo</c><00:04:05.240><c> run</c><00:04:05.679><c> on</c><00:04:05.800><c> the</c><00:04:05.919><c> terminal.</c>
+
+00:04:08.870 --> 00:04:08.880 align:start position:0%
+ 
+ 
+
+00:04:08.880 --> 00:04:11.109 align:start position:0%
+ 
+This<00:04:09.080><c> is</c><00:04:09.240><c> it.</c><00:04:09.639><c> Looks</c><00:04:09.880><c> nice.</c><00:04:10.320><c> You</c><00:04:10.440><c> have</c><00:04:10.679><c> dark</c>
+
+00:04:11.109 --> 00:04:11.119 align:start position:0%
+This is it. Looks nice. You have dark
+ 
+
+00:04:11.119 --> 00:04:13.269 align:start position:0%
+This is it. Looks nice. You have dark
+and<00:04:11.320><c> light</c><00:04:11.600><c> mode.</c><00:04:11.919><c> As</c><00:04:12.199><c> I</c><00:04:12.320><c> said,</c><00:04:12.639><c> it's</c><00:04:12.959><c> fully</c>
+
+00:04:13.269 --> 00:04:13.279 align:start position:0%
+and light mode. As I said, it's fully
+ 
+
+00:04:13.279 --> 00:04:14.949 align:start position:0%
+and light mode. As I said, it's fully
+hardware<00:04:13.559><c> accelerated.</c>
+
+00:04:14.949 --> 00:04:14.959 align:start position:0%
+hardware accelerated.
+ 
+
+00:04:14.959 --> 00:04:16.828 align:start position:0%
+hardware accelerated.
+And<00:04:15.119><c> you</c><00:04:15.199><c> can</c><00:04:15.399><c> also</c><00:04:15.679><c> run</c><00:04:15.919><c> it</c><00:04:16.160><c> by</c><00:04:16.278><c> pressing</c><00:04:16.640><c> this</c>
+
+00:04:16.828 --> 00:04:16.838 align:start position:0%
+And you can also run it by pressing this
+ 
+
+00:04:16.838 --> 00:04:18.229 align:start position:0%
+And you can also run it by pressing this
+run<00:04:17.079><c> button.</c>
+
+00:04:18.229 --> 00:04:18.239 align:start position:0%
+run button.
+ 
+
+00:04:18.239 --> 00:04:21.030 align:start position:0%
+run button.
+And<00:04:18.720><c> this</c><00:04:18.920><c> run</c><00:04:19.118><c> button</c><00:04:19.480><c> is</c><00:04:19.678><c> created</c><00:04:20.398><c> by</c><00:04:20.720><c> the</c>
+
+00:04:21.030 --> 00:04:21.040 align:start position:0%
+And this run button is created by the
+ 
+
+00:04:21.040 --> 00:04:23.470 align:start position:0%
+And this run button is created by the
+Rust<00:04:21.359><c> Analyzer</c><00:04:21.920><c> plugin.</c><00:04:22.760><c> To</c><00:04:22.880><c> install</c><00:04:23.279><c> that</c>
+
+00:04:23.470 --> 00:04:23.480 align:start position:0%
+Rust Analyzer plugin. To install that
+ 
+
+00:04:23.480 --> 00:04:26.990 align:start position:0%
+Rust Analyzer plugin. To install that
+plugin,<00:04:24.359><c> you</c><00:04:24.480><c> can</c><00:04:24.679><c> go</c><00:04:24.880><c> here</c><00:04:25.519><c> to</c><00:04:25.839><c> extensions</c>
+
+00:04:26.990 --> 00:04:27.000 align:start position:0%
+plugin, you can go here to extensions
+ 
+
+00:04:27.000 --> 00:04:29.870 align:start position:0%
+plugin, you can go here to extensions
+and<00:04:27.160><c> just</c><00:04:27.519><c> search</c><00:04:27.959><c> for</c><00:04:28.160><c> Rust</c><00:04:28.440><c> Analyzer.</c>
+
+00:04:29.870 --> 00:04:29.880 align:start position:0%
+and just search for Rust Analyzer.
+ 
+
+00:04:29.880 --> 00:04:33.269 align:start position:0%
+and just search for Rust Analyzer.
+Um<00:04:30.799><c> we</c><00:04:30.919><c> have</c><00:04:31.200><c> also</c><00:04:32.399><c> the</c><00:04:32.519><c> QML</c><00:04:32.880><c> plugin</c>
+
+00:04:33.269 --> 00:04:33.279 align:start position:0%
+Um we have also the QML plugin
+ 
+
+00:04:33.279 --> 00:04:35.630 align:start position:0%
+Um we have also the QML plugin
+installed,<00:04:34.040><c> which</c><00:04:34.320><c> you</c><00:04:34.440><c> see</c>
+
+00:04:35.630 --> 00:04:35.640 align:start position:0%
+installed, which you see
+ 
+
+00:04:35.640 --> 00:04:39.430 align:start position:0%
+installed, which you see
+uh<00:04:36.279><c> by</c><00:04:36.959><c> the</c><00:04:37.080><c> QML</c><00:04:37.519><c> code</c><00:04:37.839><c> being</c><00:04:38.080><c> highlighted.</c>
+
+00:04:39.430 --> 00:04:39.440 align:start position:0%
+uh by the QML code being highlighted.
+ 
+
+00:04:39.440 --> 00:04:42.750 align:start position:0%
+uh by the QML code being highlighted.
+Um<00:04:39.880><c> to</c><00:04:40.000><c> install</c><00:04:40.519><c> the</c><00:04:40.679><c> cute</c><00:04:41.640><c> QML</c><00:04:42.119><c> plugin,</c><00:04:42.640><c> you</c>
+
+00:04:42.750 --> 00:04:42.760 align:start position:0%
+Um to install the cute QML plugin, you
+ 
+
+00:04:42.760 --> 00:04:45.750 align:start position:0%
+Um to install the cute QML plugin, you
+can<00:04:43.000><c> just</c><00:04:43.239><c> search</c><00:04:43.640><c> for</c><00:04:43.839><c> cute</c><00:04:44.399><c> QML.</c>
+
+00:04:45.750 --> 00:04:45.760 align:start position:0%
+can just search for cute QML.
+ 
+
+00:04:45.760 --> 00:04:47.549 align:start position:0%
+can just search for cute QML.
+Make<00:04:46.080><c> sure</c><00:04:46.399><c> that</c><00:04:46.600><c> you</c><00:04:46.679><c> install</c><00:04:47.200><c> the</c><00:04:47.320><c> right</c>
+
+00:04:47.549 --> 00:04:47.559 align:start position:0%
+Make sure that you install the right
+ 
+
+00:04:47.559 --> 00:04:49.669 align:start position:0%
+Make sure that you install the right
+thing<00:04:47.880><c> from</c><00:04:48.239><c> the</c><00:04:48.359><c> cute</c><00:04:48.679><c> group.</c><00:04:49.399><c> And</c><00:04:49.519><c> if</c><00:04:49.640><c> you</c>
+
+00:04:49.669 --> 00:04:49.679 align:start position:0%
+thing from the cute group. And if you
+ 
+
+00:04:49.679 --> 00:04:52.229 align:start position:0%
+thing from the cute group. And if you
+install<00:04:50.080><c> that,</c><00:04:50.679><c> you</c><00:04:50.799><c> have</c><00:04:51.000><c> also</c><00:04:51.480><c> nice</c><00:04:51.919><c> code</c>
+
+00:04:52.229 --> 00:04:52.239 align:start position:0%
+install that, you have also nice code
+ 
+
+00:04:52.239 --> 00:04:55.549 align:start position:0%
+install that, you have also nice code
+highlighting<00:04:52.880><c> and</c><00:04:53.080><c> error</c><00:04:53.399><c> reporting</c><00:04:53.959><c> on</c><00:04:54.160><c> QML.</c>
+
+00:04:55.549 --> 00:04:55.559 align:start position:0%
+highlighting and error reporting on QML.
+ 
+
+00:04:55.559 --> 00:04:58.590 align:start position:0%
+highlighting and error reporting on QML.
+And<00:04:56.080><c> with</c><00:04:56.200><c> that,</c><00:04:56.600><c> we</c><00:04:56.799><c> can</c><00:04:57.720><c> start</c><00:04:58.160><c> building</c><00:04:58.480><c> our</c>
+
+00:04:58.590 --> 00:04:58.600 align:start position:0%
+And with that, we can start building our
+ 
+
+00:04:58.600 --> 00:04:59.789 align:start position:0%
+And with that, we can start building our
+own<00:04:58.839><c> app.</c>
+
+00:04:59.789 --> 00:04:59.799 align:start position:0%
+own app.
+ 
+
+00:04:59.799 --> 00:05:02.949 align:start position:0%
+own app.
+Um<00:05:01.080><c> this</c><00:05:01.320><c> app</c><00:05:01.519><c> here</c><00:05:01.799><c> is</c><00:05:01.959><c> a</c><00:05:02.040><c> little</c><00:05:02.279><c> bit</c><00:05:02.480><c> bigger.</c>
+
+00:05:02.949 --> 00:05:02.959 align:start position:0%
+Um this app here is a little bit bigger.
+ 
+
+00:05:02.959 --> 00:05:04.710 align:start position:0%
+Um this app here is a little bit bigger.
+We<00:05:03.119><c> don't</c><00:05:03.399><c> have</c><00:05:03.600><c> time</c><00:05:03.880><c> to</c><00:05:04.000><c> go</c><00:05:04.160><c> through</c><00:05:04.399><c> all</c><00:05:04.600><c> of</c>
+
+00:05:04.710 --> 00:05:04.720 align:start position:0%
+We don't have time to go through all of
+ 
+
+00:05:04.720 --> 00:05:07.109 align:start position:0%
+We don't have time to go through all of
+this.<00:05:05.440><c> What</c><00:05:05.559><c> this</c><00:05:05.760><c> app</c><00:05:05.880><c> is</c><00:05:06.080><c> doing,</c><00:05:06.519><c> it's</c><00:05:06.799><c> using</c>
+
+00:05:07.109 --> 00:05:07.119 align:start position:0%
+this. What this app is doing, it's using
+ 
+
+00:05:07.119 --> 00:05:09.310 align:start position:0%
+this. What this app is doing, it's using
+Tokio<00:05:07.679><c> to</c><00:05:07.839><c> download</c><00:05:08.279><c> the</c><00:05:08.399><c> weather</c><00:05:08.679><c> data</c><00:05:09.080><c> from</c>
+
+00:05:09.310 --> 00:05:09.320 align:start position:0%
+Tokio to download the weather data from
+ 
+
+00:05:09.320 --> 00:05:12.190 align:start position:0%
+Tokio to download the weather data from
+your<00:05:09.440><c> current</c><00:05:09.760><c> position.</c><00:05:10.839><c> It</c><00:05:11.119><c> is</c><00:05:11.559><c> exposing</c>
+
+00:05:12.190 --> 00:05:12.200 align:start position:0%
+your current position. It is exposing
+ 
+
+00:05:12.200 --> 00:05:14.949 align:start position:0%
+your current position. It is exposing
+that<00:05:12.399><c> data</c><00:05:12.799><c> to</c><00:05:12.919><c> QML</c><00:05:13.799><c> and</c><00:05:13.919><c> in</c><00:05:14.040><c> QML,</c><00:05:14.559><c> we</c><00:05:14.679><c> are</c><00:05:14.760><c> then</c>
+
+00:05:14.949 --> 00:05:14.959 align:start position:0%
+that data to QML and in QML, we are then
+ 
+
+00:05:14.959 --> 00:05:17.109 align:start position:0%
+that data to QML and in QML, we are then
+building<00:05:15.799><c> our</c><00:05:15.959><c> user</c><00:05:16.320><c> interface</c><00:05:16.919><c> with</c>
+
+00:05:17.109 --> 00:05:17.119 align:start position:0%
+building our user interface with
+ 
+
+00:05:17.119 --> 00:05:23.590 align:start position:0%
+building our user interface with
+buttons,<00:05:17.679><c> images,</c><00:05:18.320><c> text,</c><00:05:18.720><c> and</c><00:05:18.880><c> so</c><00:05:19.080><c> on.</c>
+
+00:05:23.590 --> 00:05:23.600 align:start position:0%
+ 
+ 
+
+00:05:23.600 --> 00:05:25.789 align:start position:0%
+ 
+We<00:05:23.919><c> will</c><00:05:24.080><c> build</c><00:05:24.959><c> uh</c><00:05:25.119><c> a</c><00:05:25.160><c> little</c><00:05:25.399><c> bit</c><00:05:25.600><c> of</c><00:05:25.720><c> a</c>
+
+00:05:25.789 --> 00:05:25.799 align:start position:0%
+We will build uh a little bit of a
+ 
+
+00:05:25.799 --> 00:05:27.150 align:start position:0%
+We will build uh a little bit of a
+smaller<00:05:26.200><c> app.</c>
+
+00:05:27.150 --> 00:05:27.160 align:start position:0%
+smaller app.
+ 
+
+00:05:27.160 --> 00:05:27.829 align:start position:0%
+smaller app.
+Um
+
+00:05:27.829 --> 00:05:27.839 align:start position:0%
+Um
+ 
+
+00:05:27.839 --> 00:05:30.710 align:start position:0%
+Um
+but<00:05:28.399><c> all</c><00:05:28.600><c> the</c><00:05:28.720><c> concepts</c><00:05:29.760><c> that</c>
+
+00:05:30.710 --> 00:05:30.720 align:start position:0%
+but all the concepts that
+ 
+
+00:05:30.720 --> 00:05:32.669 align:start position:0%
+but all the concepts that
+were<00:05:30.880><c> used</c><00:05:31.160><c> in</c><00:05:31.239><c> the</c><00:05:31.320><c> weather</c><00:05:31.640><c> app</c><00:05:32.119><c> will</c><00:05:32.320><c> also</c>
+
+00:05:32.669 --> 00:05:32.679 align:start position:0%
+were used in the weather app will also
+ 
+
+00:05:32.679 --> 00:05:35.430 align:start position:0%
+were used in the weather app will also
+be<00:05:32.919><c> shown</c><00:05:33.640><c> in</c><00:05:33.760><c> the</c><00:05:33.880><c> hello</c><00:05:34.119><c> world.</c>
+
+00:05:35.430 --> 00:05:35.440 align:start position:0%
+be shown in the hello world.
+ 
+
+00:05:35.440 --> 00:05:36.549 align:start position:0%
+be shown in the hello world.
+Uh
+
+00:05:36.549 --> 00:05:36.559 align:start position:0%
+Uh
+ 
+
+00:05:36.559 --> 00:05:39.070 align:start position:0%
+Uh
+So,<00:05:36.799><c> for</c><00:05:36.959><c> that,</c><00:05:37.480><c> I</c><00:05:37.600><c> prepared</c>
+
+00:05:39.070 --> 00:05:39.080 align:start position:0%
+So, for that, I prepared
+ 
+
+00:05:39.080 --> 00:05:41.710 align:start position:0%
+So, for that, I prepared
+a<00:05:39.239><c> small</c><00:05:39.720><c> application</c><00:05:40.399><c> here.</c>
+
+00:05:41.710 --> 00:05:41.720 align:start position:0%
+a small application here.
+ 
+
+00:05:41.720 --> 00:05:44.470 align:start position:0%
+a small application here.
+And<00:05:42.279><c> here</c><00:05:42.519><c> we</c><00:05:42.640><c> have</c><00:05:42.839><c> just</c><00:05:43.279><c> a</c><00:05:43.359><c> small</c><00:05:44.200><c> Rust</c>
+
+00:05:44.470 --> 00:05:44.480 align:start position:0%
+And here we have just a small Rust
+ 
+
+00:05:44.480 --> 00:05:48.069 align:start position:0%
+And here we have just a small Rust
+backend.<00:05:45.480><c> So,</c><00:05:45.640><c> it's</c><00:05:46.119><c> a</c><00:05:46.480><c> struct</c><00:05:47.000><c> person</c><00:05:47.839><c> which</c>
+
+00:05:48.069 --> 00:05:48.079 align:start position:0%
+backend. So, it's a struct person which
+ 
+
+00:05:48.079 --> 00:05:50.910 align:start position:0%
+backend. So, it's a struct person which
+has<00:05:48.559><c> a</c><00:05:49.279><c> which</c><00:05:49.440><c> has</c><00:05:49.600><c> a</c><00:05:49.679><c> field</c><00:05:50.040><c> name.</c><00:05:50.440><c> It's</c><00:05:50.640><c> just</c>
+
+00:05:50.910 --> 00:05:50.920 align:start position:0%
+has a which has a field name. It's just
+ 
+
+00:05:50.920 --> 00:05:52.669 align:start position:0%
+has a which has a field name. It's just
+a<00:05:50.959><c> string.</c><00:05:51.799><c> And</c><00:05:51.959><c> we</c><00:05:52.079><c> have</c><00:05:52.239><c> a</c><00:05:52.279><c> function</c>
+
+00:05:52.669 --> 00:05:52.679 align:start position:0%
+a string. And we have a function
+ 
+
+00:05:52.679 --> 00:05:56.069 align:start position:0%
+a string. And we have a function
+implemented<00:05:53.359><c> on</c><00:05:53.480><c> this</c><00:05:53.799><c> person,</c><00:05:54.519><c> greet.</c><00:05:55.519><c> And</c>
+
+00:05:56.069 --> 00:05:56.079 align:start position:0%
+implemented on this person, greet. And
+ 
+
+00:05:56.079 --> 00:05:57.389 align:start position:0%
+implemented on this person, greet. And
+in<00:05:56.200><c> this</c><00:05:56.359><c> function,</c><00:05:56.720><c> we</c><00:05:56.799><c> will</c><00:05:56.920><c> just</c><00:05:57.160><c> print</c>
+
+00:05:57.389 --> 00:05:57.399 align:start position:0%
+in this function, we will just print
+ 
+
+00:05:57.399 --> 00:05:59.310 align:start position:0%
+in this function, we will just print
+something<00:05:57.760><c> on</c><00:05:57.880><c> the</c><00:05:57.959><c> command</c><00:05:58.399><c> line.</c><00:05:59.079><c> So,</c><00:05:59.239><c> a</c>
+
+00:05:59.310 --> 00:05:59.320 align:start position:0%
+something on the command line. So, a
+ 
+
+00:05:59.320 --> 00:06:02.549 align:start position:0%
+something on the command line. So, a
+very<00:05:59.600><c> simple</c><00:06:00.079><c> hello</c><00:06:00.320><c> world</c><00:06:00.679><c> application.</c>
+
+00:06:02.549 --> 00:06:02.559 align:start position:0%
+very simple hello world application.
+ 
+
+00:06:02.559 --> 00:06:05.269 align:start position:0%
+very simple hello world application.
+And<00:06:03.359><c> again,</c><00:06:03.679><c> if</c><00:06:03.839><c> I</c><00:06:03.959><c> press</c><00:06:04.359><c> on</c><00:06:04.519><c> run</c><00:06:04.760><c> here,</c><00:06:05.119><c> you</c>
+
+00:06:05.269 --> 00:06:05.279 align:start position:0%
+And again, if I press on run here, you
+ 
+
+00:06:05.279 --> 00:06:08.789 align:start position:0%
+And again, if I press on run here, you
+see<00:06:05.760><c> that</c><00:06:06.359><c> Matthias,</c><00:06:07.040><c> me,</c><00:06:07.559><c> I'm</c><00:06:07.880><c> saying</c><00:06:08.320><c> hello</c>
+
+00:06:08.789 --> 00:06:08.799 align:start position:0%
+see that Matthias, me, I'm saying hello
+ 
+
+00:06:08.799 --> 00:06:10.509 align:start position:0%
+see that Matthias, me, I'm saying hello
+on<00:06:09.079><c> the</c><00:06:09.160><c> command</c><00:06:09.559><c> line.</c>
+
+00:06:10.509 --> 00:06:10.519 align:start position:0%
+on the command line.
+ 
+
+00:06:10.519 --> 00:06:13.910 align:start position:0%
+on the command line.
+And<00:06:10.720><c> now</c><00:06:10.959><c> we</c><00:06:11.079><c> want</c><00:06:11.600><c> to</c><00:06:11.760><c> cutify</c><00:06:12.320><c> this.</c><00:06:13.079><c> We</c><00:06:13.239><c> want</c>
+
+00:06:13.910 --> 00:06:13.920 align:start position:0%
+And now we want to cutify this. We want
+ 
+
+00:06:13.920 --> 00:06:18.349 align:start position:0%
+And now we want to cutify this. We want
+to<00:06:14.679><c> expose</c><00:06:15.679><c> this</c><00:06:15.920><c> struct</c><00:06:16.600><c> to</c><00:06:16.720><c> QML</c><00:06:17.440><c> and</c><00:06:18.119><c> do</c>
+
+00:06:18.349 --> 00:06:18.359 align:start position:0%
+to expose this struct to QML and do
+ 
+
+00:06:18.359 --> 00:06:20.269 align:start position:0%
+to expose this struct to QML and do
+stuff<00:06:18.679><c> with</c><00:06:18.839><c> it</c><00:06:19.000><c> from</c><00:06:19.160><c> QML</c><00:06:19.519><c> interact</c><00:06:19.919><c> from</c><00:06:20.119><c> it</c>
+
+00:06:20.269 --> 00:06:20.279 align:start position:0%
+stuff with it from QML interact from it
+ 
+
+00:06:20.279 --> 00:06:21.590 align:start position:0%
+stuff with it from QML interact from it
+from<00:06:20.440><c> QML.</c>
+
+00:06:21.590 --> 00:06:21.600 align:start position:0%
+from QML.
+ 
+
+00:06:21.600 --> 00:06:23.509 align:start position:0%
+from QML.
+Uh<00:06:21.880><c> for</c><00:06:22.080><c> that,</c><00:06:22.519><c> the</c><00:06:22.679><c> first</c><00:06:22.959><c> thing</c><00:06:23.119><c> we</c><00:06:23.200><c> need</c><00:06:23.399><c> to</c>
+
+00:06:23.509 --> 00:06:23.519 align:start position:0%
+Uh for that, the first thing we need to
+ 
+
+00:06:23.519 --> 00:06:26.949 align:start position:0%
+Uh for that, the first thing we need to
+do<00:06:24.119><c> is</c><00:06:24.359><c> we</c><00:06:24.720><c> need</c><00:06:25.239><c> to</c><00:06:25.359><c> add</c><00:06:25.679><c> cute</c><00:06:26.080><c> bridge</c><00:06:26.480><c> to</c><00:06:26.720><c> our</c>
+
+00:06:26.949 --> 00:06:26.959 align:start position:0%
+do is we need to add cute bridge to our
+ 
+
+00:06:26.959 --> 00:06:28.430 align:start position:0%
+do is we need to add cute bridge to our
+dependencies.
+
+00:06:28.430 --> 00:06:28.440 align:start position:0%
+dependencies.
+ 
+
+00:06:28.440 --> 00:06:30.470 align:start position:0%
+dependencies.
+And<00:06:28.760><c> for</c><00:06:28.880><c> that,</c><00:06:29.160><c> you</c><00:06:29.279><c> can</c><00:06:29.519><c> just</c><00:06:29.880><c> add</c><00:06:30.080><c> cute</c>
+
+00:06:30.470 --> 00:06:30.480 align:start position:0%
+And for that, you can just add cute
+ 
+
+00:06:30.480 --> 00:06:34.310 align:start position:0%
+And for that, you can just add cute
+bridge<00:06:31.519><c> uh</c><00:06:31.720><c> to</c><00:06:31.839><c> your</c><00:06:32.000><c> cargo</c><00:06:32.359><c> file</c><00:06:32.880><c> like</c><00:06:33.160><c> so.</c>
+
+00:06:34.310 --> 00:06:34.320 align:start position:0%
+bridge uh to your cargo file like so.
+ 
+
+00:06:34.320 --> 00:06:36.190 align:start position:0%
+bridge uh to your cargo file like so.
+And<00:06:34.679><c> with</c><00:06:34.799><c> that,</c><00:06:35.040><c> you</c><00:06:35.160><c> can</c><00:06:35.399><c> just</c><00:06:35.679><c> use</c><00:06:35.880><c> cute</c>
+
+00:06:36.190 --> 00:06:36.200 align:start position:0%
+And with that, you can just use cute
+ 
+
+00:06:36.200 --> 00:06:37.430 align:start position:0%
+And with that, you can just use cute
+bridge.
+
+00:06:37.430 --> 00:06:37.440 align:start position:0%
+bridge.
+ 
+
+00:06:37.440 --> 00:06:40.590 align:start position:0%
+bridge.
+And<00:06:38.480><c> with</c><00:06:38.640><c> that,</c><00:06:38.919><c> we</c><00:06:39.040><c> can</c><00:06:39.239><c> start.</c>
+
+00:06:40.590 --> 00:06:40.600 align:start position:0%
+And with that, we can start.
+ 
+
+00:06:40.600 --> 00:06:42.549 align:start position:0%
+And with that, we can start.
+And<00:06:40.880><c> the</c><00:06:41.000><c> first</c><00:06:41.279><c> thing</c><00:06:41.399><c> that</c><00:06:41.600><c> we</c><00:06:41.720><c> need</c><00:06:42.200><c> is</c><00:06:42.320><c> an</c>
+
+00:06:42.549 --> 00:06:42.559 align:start position:0%
+And the first thing that we need is an
+ 
+
+00:06:42.559 --> 00:06:45.710 align:start position:0%
+And the first thing that we need is an
+entry<00:06:43.000><c> point</c><00:06:43.440><c> from</c><00:06:43.799><c> Rust</c><00:06:44.200><c> into</c><00:06:44.440><c> QML.</c><00:06:45.600><c> For</c>
+
+00:06:45.710 --> 00:06:45.720 align:start position:0%
+entry point from Rust into QML. For
+ 
+
+00:06:45.720 --> 00:06:49.710 align:start position:0%
+entry point from Rust into QML. For
+that,<00:06:45.959><c> we</c><00:06:46.080><c> will</c><00:06:46.959><c> import</c><00:06:47.919><c> cute</c><00:06:48.200><c> bridge</c><00:06:48.519><c> Q</c><00:06:48.839><c> app</c>
+
+00:06:49.710 --> 00:06:49.720 align:start position:0%
+that, we will import cute bridge Q app
+ 
+
+00:06:49.720 --> 00:06:51.909 align:start position:0%
+that, we will import cute bridge Q app
+and<00:06:49.880><c> start</c><00:06:50.519><c> a</c><00:06:50.600><c> Q</c><00:06:50.959><c> app</c><00:06:51.200><c> here</c><00:06:51.399><c> in</c><00:06:51.519><c> our</c><00:06:51.679><c> main</c>
+
+00:06:51.909 --> 00:06:51.919 align:start position:0%
+and start a Q app here in our main
+ 
+
+00:06:51.919 --> 00:06:54.829 align:start position:0%
+and start a Q app here in our main
+function.
+
+00:06:54.829 --> 00:06:54.839 align:start position:0%
+ 
+ 
+
+00:06:54.839 --> 00:06:58.269 align:start position:0%
+ 
+We<00:06:54.959><c> create</c><00:06:56.000><c> a</c><00:06:56.080><c> new</c><00:06:56.760><c> Q</c><00:06:57.000><c> app,</c><00:06:57.559><c> and</c><00:06:57.720><c> then</c><00:06:57.959><c> we</c><00:06:58.080><c> will</c>
+
+00:06:58.269 --> 00:06:58.279 align:start position:0%
+We create a new Q app, and then we will
+ 
+
+00:06:58.279 --> 00:07:00.590 align:start position:0%
+We create a new Q app, and then we will
+load<00:06:58.600><c> some</c><00:06:58.760><c> QML</c><00:06:59.200><c> file</c>
+
+00:07:00.590 --> 00:07:00.600 align:start position:0%
+load some QML file
+ 
+
+00:07:00.600 --> 00:07:03.669 align:start position:0%
+load some QML file
+with<00:07:01.000><c> load</c><00:07:01.359><c> QML.</c><00:07:02.399><c> I</c><00:07:02.480><c> can</c><00:07:02.720><c> then</c><00:07:02.880><c> use</c><00:07:03.160><c> the</c>
+
+00:07:03.669 --> 00:07:03.679 align:start position:0%
+with load QML. I can then use the
+ 
+
+00:07:03.679 --> 00:07:07.549 align:start position:0%
+with load QML. I can then use the
+built-in<00:07:04.279><c> macro</c><00:07:05.000><c> include</c><00:07:05.559><c> bytes</c><00:07:06.320><c> from</c><00:07:06.600><c> Rust</c>
+
+00:07:07.549 --> 00:07:07.559 align:start position:0%
+built-in macro include bytes from Rust
+ 
+
+00:07:07.559 --> 00:07:09.870 align:start position:0%
+built-in macro include bytes from Rust
+to<00:07:07.679><c> load</c><00:07:08.160><c> my</c><00:07:08.279><c> QML</c><00:07:08.720><c> file.</c><00:07:09.279><c> I</c><00:07:09.399><c> called</c><00:07:09.760><c> it</c>
+
+00:07:09.870 --> 00:07:09.880 align:start position:0%
+to load my QML file. I called it
+ 
+
+00:07:09.880 --> 00:07:13.549 align:start position:0%
+to load my QML file. I called it
+main.qml<00:07:10.720><c> here.</c><00:07:11.640><c> And</c><00:07:11.760><c> then</c><00:07:11.919><c> I</c><00:07:12.040><c> will</c><00:07:12.519><c> run</c>
+
+00:07:13.549 --> 00:07:13.559 align:start position:0%
+main.qml here. And then I will run
+ 
+
+00:07:13.559 --> 00:07:15.949 align:start position:0%
+main.qml here. And then I will run
+whatever<00:07:14.000><c> is</c><00:07:14.160><c> in</c><00:07:14.239><c> this</c><00:07:14.399><c> QML</c><00:07:14.880><c> file.</c>
+
+00:07:15.949 --> 00:07:15.959 align:start position:0%
+whatever is in this QML file.
+ 
+
+00:07:15.959 --> 00:07:18.949 align:start position:0%
+whatever is in this QML file.
+Uh<00:07:16.320><c> so</c><00:07:16.559><c> far</c><00:07:16.880><c> in</c><00:07:17.000><c> this</c><00:07:17.119><c> QML</c><00:07:17.519><c> file,</c><00:07:18.119><c> we</c><00:07:18.720><c> don't</c>
+
+00:07:18.949 --> 00:07:18.959 align:start position:0%
+Uh so far in this QML file, we don't
+ 
+
+00:07:18.959 --> 00:07:21.229 align:start position:0%
+Uh so far in this QML file, we don't
+have<00:07:19.119><c> a</c><00:07:19.160><c> lot.</c><00:07:19.880><c> We</c><00:07:20.000><c> have</c><00:07:20.160><c> a</c><00:07:20.200><c> couple</c><00:07:20.519><c> of</c><00:07:20.679><c> imports,</c>
+
+00:07:21.229 --> 00:07:21.239 align:start position:0%
+have a lot. We have a couple of imports,
+ 
+
+00:07:21.239 --> 00:07:23.870 align:start position:0%
+have a lot. We have a couple of imports,
+cute<00:07:21.600><c> quick</c><00:07:22.080><c> and</c><00:07:22.279><c> cute</c><00:07:22.519><c> quick</c><00:07:22.760><c> controls.</c>
+
+00:07:23.870 --> 00:07:23.880 align:start position:0%
+cute quick and cute quick controls.
+ 
+
+00:07:23.880 --> 00:07:26.590 align:start position:0%
+cute quick and cute quick controls.
+These<00:07:24.200><c> are</c><00:07:24.399><c> buttons,</c><00:07:25.000><c> lists,</c><00:07:25.399><c> and</c><00:07:25.600><c> so</c><00:07:25.839><c> on.</c><00:07:26.399><c> And</c>
+
+00:07:26.590 --> 00:07:26.600 align:start position:0%
+These are buttons, lists, and so on. And
+ 
+
+00:07:26.600 --> 00:07:28.509 align:start position:0%
+These are buttons, lists, and so on. And
+I<00:07:26.640><c> import</c><00:07:27.000><c> them</c><00:07:27.200><c> in</c><00:07:27.359><c> a</c><00:07:27.440><c> specific</c><00:07:28.040><c> style.</c><00:07:28.440><c> I</c>
+
+00:07:28.509 --> 00:07:28.519 align:start position:0%
+I import them in a specific style. I
+ 
+
+00:07:28.519 --> 00:07:30.509 align:start position:0%
+I import them in a specific style. I
+import<00:07:28.839><c> them</c><00:07:28.959><c> in</c><00:07:29.040><c> a</c><00:07:29.119><c> fusion</c><00:07:29.480><c> style</c><00:07:30.119><c> because</c>
+
+00:07:30.509 --> 00:07:30.519 align:start position:0%
+import them in a fusion style because
+ 
+
+00:07:30.519 --> 00:07:32.669 align:start position:0%
+import them in a fusion style because
+that<00:07:30.720><c> style</c><00:07:31.000><c> supports</c><00:07:31.600><c> dark</c><00:07:31.959><c> and</c><00:07:32.119><c> light</c><00:07:32.399><c> mode</c>
+
+00:07:32.669 --> 00:07:32.679 align:start position:0%
+that style supports dark and light mode
+ 
+
+00:07:32.679 --> 00:07:34.870 align:start position:0%
+that style supports dark and light mode
+on<00:07:32.799><c> Windows,</c><00:07:33.200><c> which</c><00:07:33.399><c> I</c><00:07:33.440><c> find</c><00:07:33.679><c> very</c><00:07:33.880><c> nice.</c><00:07:34.799><c> And</c>
+
+00:07:34.870 --> 00:07:34.880 align:start position:0%
+on Windows, which I find very nice. And
+ 
+
+00:07:34.880 --> 00:07:37.509 align:start position:0%
+on Windows, which I find very nice. And
+then<00:07:35.040><c> I</c><00:07:35.119><c> also</c><00:07:35.359><c> import</c><00:07:35.720><c> layouts.</c><00:07:36.519><c> And</c><00:07:37.279><c> I</c><00:07:37.359><c> will</c>
+
+00:07:37.509 --> 00:07:37.519 align:start position:0%
+then I also import layouts. And I will
+ 
+
+00:07:37.519 --> 00:07:39.949 align:start position:0%
+then I also import layouts. And I will
+use<00:07:37.760><c> the</c><00:07:37.839><c> layouts</c><00:07:38.279><c> here</c><00:07:38.839><c> within</c><00:07:39.399><c> a</c><00:07:39.519><c> simple</c>
+
+00:07:39.949 --> 00:07:39.959 align:start position:0%
+use the layouts here within a simple
+ 
+
+00:07:39.959 --> 00:07:42.430 align:start position:0%
+use the layouts here within a simple
+application<00:07:40.600><c> window</c><00:07:41.320><c> which</c><00:07:41.519><c> has</c><00:07:41.839><c> a</c><00:07:41.919><c> specific</c>
+
+00:07:42.430 --> 00:07:42.440 align:start position:0%
+application window which has a specific
+ 
+
+00:07:42.440 --> 00:07:44.829 align:start position:0%
+application window which has a specific
+size,<00:07:43.079><c> and</c><00:07:43.239><c> I</c><00:07:43.320><c> set</c><00:07:43.559><c> visibility</c><00:07:44.160><c> to</c><00:07:44.279><c> true,</c><00:07:44.640><c> so</c>
+
+00:07:44.829 --> 00:07:44.839 align:start position:0%
+size, and I set visibility to true, so
+ 
+
+00:07:44.839 --> 00:07:47.109 align:start position:0%
+size, and I set visibility to true, so
+we<00:07:44.959><c> see</c><00:07:45.200><c> actually</c><00:07:45.679><c> something.</c>
+
+00:07:47.109 --> 00:07:47.119 align:start position:0%
+we see actually something.
+ 
+
+00:07:47.119 --> 00:07:50.269 align:start position:0%
+we see actually something.
+And<00:07:47.200><c> again,</c><00:07:47.640><c> I</c><00:07:47.760><c> can</c><00:07:48.559><c> run</c><00:07:48.839><c> it</c><00:07:49.040><c> here</c><00:07:49.600><c> directly</c>
+
+00:07:50.269 --> 00:07:50.279 align:start position:0%
+And again, I can run it here directly
+ 
+
+00:07:50.279 --> 00:07:53.310 align:start position:0%
+And again, I can run it here directly
+from<00:07:50.720><c> my</c><00:07:51.519><c> IDE.</c>
+
+00:07:53.310 --> 00:07:53.320 align:start position:0%
+from my IDE.
+ 
+
+00:07:53.320 --> 00:07:55.030 align:start position:0%
+from my IDE.
+I<00:07:53.399><c> have</c><00:07:53.600><c> to</c><00:07:53.720><c> wait</c><00:07:53.959><c> a</c><00:07:54.000><c> little</c><00:07:54.239><c> bit</c><00:07:54.640><c> until</c><00:07:54.959><c> the</c>
+
+00:07:55.030 --> 00:07:55.040 align:start position:0%
+I have to wait a little bit until the
+ 
+
+00:07:55.040 --> 00:07:57.190 align:start position:0%
+I have to wait a little bit until the
+program<00:07:55.359><c> is</c><00:07:55.440><c> compiled.</c><00:07:56.559><c> I</c><00:07:56.640><c> see</c><00:07:56.880><c> again</c><00:07:57.119><c> the</c>
+
+00:07:57.190 --> 00:07:57.200 align:start position:0%
+program is compiled. I see again the
+ 
+
+00:07:57.200 --> 00:08:00.069 align:start position:0%
+program is compiled. I see again the
+Hello<00:07:57.480><c> World</c><00:07:57.839><c> and</c><00:07:58.000><c> here</c><00:07:58.559><c> the</c><00:07:58.679><c> window</c><00:07:59.079><c> pops</c><00:07:59.440><c> up.</c>
+
+00:08:00.069 --> 00:08:00.079 align:start position:0%
+Hello World and here the window pops up.
+ 
+
+00:08:00.079 --> 00:08:02.750 align:start position:0%
+Hello World and here the window pops up.
+So,<00:08:00.200><c> you</c><00:08:00.320><c> see</c><00:08:00.959><c> tapping</c><00:08:01.320><c> into</c><00:08:01.640><c> QML</c><00:08:02.119><c> from</c><00:08:02.399><c> Rust,</c>
+
+00:08:02.750 --> 00:08:02.760 align:start position:0%
+So, you see tapping into QML from Rust,
+ 
+
+00:08:02.760 --> 00:08:05.509 align:start position:0%
+So, you see tapping into QML from Rust,
+it<00:08:02.920><c> takes</c><00:08:03.279><c> not</c><00:08:03.519><c> more</c><00:08:03.799><c> than</c><00:08:03.959><c> a</c><00:08:04.040><c> minute.</c>
+
+00:08:05.509 --> 00:08:05.519 align:start position:0%
+it takes not more than a minute.
+ 
+
+00:08:05.519 --> 00:08:09.190 align:start position:0%
+it takes not more than a minute.
+Of<00:08:05.640><c> course,</c><00:08:06.040><c> we</c><00:08:06.200><c> want</c><00:08:06.600><c> to</c><00:08:06.720><c> then</c><00:08:07.440><c> interact</c><00:08:08.679><c> with</c>
+
+00:08:09.190 --> 00:08:09.200 align:start position:0%
+Of course, we want to then interact with
+ 
+
+00:08:09.200 --> 00:08:11.549 align:start position:0%
+Of course, we want to then interact with
+this<00:08:09.399><c> person</c><00:08:09.839><c> struct</c><00:08:10.519><c> with</c><00:08:10.760><c> our</c><00:08:11.000><c> Rust</c><00:08:11.279><c> back</c>
+
+00:08:11.549 --> 00:08:11.559 align:start position:0%
+this person struct with our Rust back
+ 
+
+00:08:11.559 --> 00:08:13.190 align:start position:0%
+this person struct with our Rust back
+and<00:08:11.799><c> from</c><00:08:12.040><c> QML.</c>
+
+00:08:13.190 --> 00:08:13.200 align:start position:0%
+and from QML.
+ 
+
+00:08:13.200 --> 00:08:15.509 align:start position:0%
+and from QML.
+And<00:08:13.359><c> for</c><00:08:13.480><c> that,</c><00:08:13.720><c> we</c><00:08:13.839><c> can</c><00:08:14.080><c> use</c><00:08:14.559><c> the</c><00:08:14.679><c> Q</c><00:08:15.000><c> object</c>
+
+00:08:15.509 --> 00:08:15.519 align:start position:0%
+And for that, we can use the Q object
+ 
+
+00:08:15.519 --> 00:08:17.549 align:start position:0%
+And for that, we can use the Q object
+macro,
+
+00:08:17.549 --> 00:08:17.559 align:start position:0%
+macro,
+ 
+
+00:08:17.559 --> 00:08:19.789 align:start position:0%
+macro,
+which<00:08:17.839><c> is</c><00:08:17.959><c> provided</c><00:08:18.480><c> in</c><00:08:18.559><c> the</c><00:08:18.640><c> cute</c><00:08:18.959><c> bridge.</c>
+
+00:08:19.789 --> 00:08:19.799 align:start position:0%
+which is provided in the cute bridge.
+ 
+
+00:08:19.799 --> 00:08:22.750 align:start position:0%
+which is provided in the cute bridge.
+And<00:08:19.919><c> the</c><00:08:20.040><c> Q</c><00:08:20.399><c> object</c><00:08:20.839><c> macro</c><00:08:21.160><c> has</c><00:08:21.480><c> to</c><00:08:21.559><c> be</c><00:08:21.720><c> added</c>
+
+00:08:22.750 --> 00:08:22.760 align:start position:0%
+And the Q object macro has to be added
+ 
+
+00:08:22.760 --> 00:08:26.669 align:start position:0%
+And the Q object macro has to be added
+to<00:08:23.000><c> the</c><00:08:23.160><c> implementation</c><00:08:24.679><c> of</c><00:08:25.160><c> your</c><00:08:25.359><c> struct.</c>
+
+00:08:26.669 --> 00:08:26.679 align:start position:0%
+to the implementation of your struct.
+ 
+
+00:08:26.679 --> 00:08:29.909 align:start position:0%
+to the implementation of your struct.
+And<00:08:27.080><c> you</c><00:08:27.239><c> can</c><00:08:27.519><c> then</c><00:08:28.080><c> use</c>
+
+00:08:29.909 --> 00:08:29.919 align:start position:0%
+And you can then use
+ 
+
+00:08:29.919 --> 00:08:33.310 align:start position:0%
+And you can then use
+the<00:08:30.040><c> Q</c><00:08:30.320><c> slot</c><00:08:30.640><c> macro</c><00:08:31.679><c> to</c><00:08:31.799><c> mark</c><00:08:32.400><c> all</c><00:08:32.719><c> functions</c>
+
+00:08:33.310 --> 00:08:33.320 align:start position:0%
+the Q slot macro to mark all functions
+ 
+
+00:08:33.320 --> 00:08:35.549 align:start position:0%
+the Q slot macro to mark all functions
+that<00:08:33.520><c> you</c><00:08:33.599><c> want</c><00:08:33.840><c> to</c><00:08:33.919><c> call</c><00:08:34.200><c> from</c><00:08:34.400><c> QML</c>
+
+00:08:35.549 --> 00:08:35.559 align:start position:0%
+that you want to call from QML
+ 
+
+00:08:35.559 --> 00:08:37.070 align:start position:0%
+that you want to call from QML
+as<00:08:36.119><c> such.</c>
+
+00:08:37.070 --> 00:08:37.080 align:start position:0%
+as such.
+ 
+
+00:08:37.080 --> 00:08:40.589 align:start position:0%
+as such.
+And<00:08:37.799><c> with</c><00:08:37.960><c> that,</c><00:08:38.440><c> I</c><00:08:38.559><c> can</c><00:08:38.799><c> go</c><00:08:38.960><c> back</c><00:08:39.320><c> to</c><00:08:39.400><c> my</c><00:08:39.520><c> QML.</c>
+
+00:08:40.589 --> 00:08:40.599 align:start position:0%
+And with that, I can go back to my QML.
+ 
+
+00:08:40.599 --> 00:08:43.229 align:start position:0%
+And with that, I can go back to my QML.
+I<00:08:40.719><c> can</c><00:08:41.080><c> import</c><00:08:41.919><c> the</c><00:08:42.039><c> module</c><00:08:42.640><c> that</c><00:08:42.840><c> was</c><00:08:43.039><c> is</c>
+
+00:08:43.229 --> 00:08:43.239 align:start position:0%
+I can import the module that was is
+ 
+
+00:08:43.239 --> 00:08:45.109 align:start position:0%
+I can import the module that was is
+generated<00:08:43.919><c> by</c><00:08:44.080><c> Rust.</c>
+
+00:08:45.109 --> 00:08:45.119 align:start position:0%
+generated by Rust.
+ 
+
+00:08:45.119 --> 00:08:47.669 align:start position:0%
+generated by Rust.
+And<00:08:45.559><c> that</c><00:08:45.760><c> module</c><00:08:46.200><c> will</c><00:08:46.359><c> have</c><00:08:46.599><c> the</c><00:08:46.719><c> same</c><00:08:47.160><c> name</c>
+
+00:08:47.669 --> 00:08:47.679 align:start position:0%
+And that module will have the same name
+ 
+
+00:08:47.679 --> 00:08:49.589 align:start position:0%
+And that module will have the same name
+as<00:08:47.880><c> your</c><00:08:48.000><c> project.</c><00:08:48.520><c> So,</c><00:08:48.599><c> I</c><00:08:48.679><c> go</c><00:08:48.919><c> to</c><00:08:49.039><c> my</c><00:08:49.200><c> cargo</c>
+
+00:08:49.589 --> 00:08:49.599 align:start position:0%
+as your project. So, I go to my cargo
+ 
+
+00:08:49.599 --> 00:08:53.150 align:start position:0%
+as your project. So, I go to my cargo
+file<00:08:49.839><c> here,</c><00:08:50.679><c> look</c><00:08:51.479><c> at</c><00:08:51.799><c> the</c><00:08:51.919><c> package</c><00:08:52.320><c> name,</c><00:08:53.000><c> and</c>
+
+00:08:53.150 --> 00:08:53.160 align:start position:0%
+file here, look at the package name, and
+ 
+
+00:08:53.160 --> 00:08:55.990 align:start position:0%
+file here, look at the package name, and
+I<00:08:53.200><c> will</c><00:08:53.359><c> copy</c><00:08:53.679><c> that</c><00:08:54.080><c> into</c><00:08:54.400><c> my</c><00:08:54.559><c> QML</c><00:08:55.000><c> file.</c>
+
+00:08:55.990 --> 00:08:56.000 align:start position:0%
+I will copy that into my QML file.
+ 
+
+00:08:56.000 --> 00:08:58.709 align:start position:0%
+I will copy that into my QML file.
+So,<00:08:56.080><c> I</c><00:08:56.160><c> import</c><00:08:57.160><c> this</c><00:08:57.359><c> Hello</c><00:08:57.599><c> World</c><00:08:58.440><c> and</c><00:08:58.559><c> with</c>
+
+00:08:58.709 --> 00:08:58.719 align:start position:0%
+So, I import this Hello World and with
+ 
+
+00:08:58.719 --> 00:09:03.630 align:start position:0%
+So, I import this Hello World and with
+that,<00:08:59.160><c> I</c><00:08:59.280><c> can</c><00:08:59.799><c> create</c><00:09:00.320><c> a</c><00:09:00.440><c> person</c><00:09:00.919><c> here</c>
+
+00:09:03.630 --> 00:09:03.640 align:start position:0%
+ 
+ 
+
+00:09:03.640 --> 00:09:05.549 align:start position:0%
+ 
+in<00:09:03.839><c> QML.</c>
+
+00:09:05.549 --> 00:09:05.559 align:start position:0%
+in QML.
+ 
+
+00:09:05.559 --> 00:09:08.789 align:start position:0%
+in QML.
+And<00:09:05.839><c> I</c><00:09:05.880><c> will</c><00:09:06.039><c> give</c><00:09:06.160><c> it</c><00:09:06.359><c> an</c><00:09:06.599><c> ID</c>
+
+00:09:08.789 --> 00:09:08.799 align:start position:0%
+And I will give it an ID
+ 
+
+00:09:08.799 --> 00:09:12.669 align:start position:0%
+And I will give it an ID
+in<00:09:09.039><c> order</c><00:09:09.679><c> to</c><00:09:10.200><c> access</c><00:09:10.640><c> it</c><00:09:10.839><c> in</c><00:09:10.960><c> QML</c><00:09:11.320><c> code.</c>
+
+00:09:12.669 --> 00:09:12.679 align:start position:0%
+in order to access it in QML code.
+ 
+
+00:09:12.679 --> 00:09:14.709 align:start position:0%
+in order to access it in QML code.
+And<00:09:13.200><c> that</c><00:09:13.400><c> allows</c><00:09:13.799><c> me</c><00:09:13.960><c> to</c><00:09:14.119><c> create</c><00:09:14.440><c> a</c><00:09:14.479><c> new</c>
+
+00:09:14.709 --> 00:09:14.719 align:start position:0%
+And that allows me to create a new
+ 
+
+00:09:14.719 --> 00:09:17.669 align:start position:0%
+And that allows me to create a new
+button<00:09:15.239><c> here</c><00:09:15.559><c> in</c><00:09:15.719><c> the</c><00:09:15.799><c> column</c><00:09:16.440><c> layout.</c>
+
+00:09:17.669 --> 00:09:17.679 align:start position:0%
+button here in the column layout.
+ 
+
+00:09:17.679 --> 00:09:19.109 align:start position:0%
+button here in the column layout.
+And
+
+00:09:19.109 --> 00:09:19.119 align:start position:0%
+And
+ 
+
+00:09:19.119 --> 00:09:23.150 align:start position:0%
+And
+I<00:09:19.160><c> will</c><00:09:19.320><c> give</c><00:09:19.640><c> the</c><00:09:19.799><c> button</c><00:09:20.160><c> the</c><00:09:20.280><c> text</c><00:09:21.039><c> Matthias</c>
+
+00:09:23.150 --> 00:09:23.160 align:start position:0%
+I will give the button the text Matthias
+ 
+
+00:09:23.160 --> 00:09:28.589 align:start position:0%
+I will give the button the text Matthias
+say<00:09:23.359><c> something.</c>
+
+00:09:28.589 --> 00:09:28.599 align:start position:0%
+ 
+ 
+
+00:09:28.599 --> 00:09:30.270 align:start position:0%
+ 
+And
+
+00:09:30.270 --> 00:09:30.280 align:start position:0%
+And
+ 
+
+00:09:30.280 --> 00:09:34.789 align:start position:0%
+And
+when<00:09:30.599><c> I</c><00:09:30.679><c> click</c><00:09:31.000><c> this</c><00:09:31.160><c> button,</c>
+
+00:09:34.789 --> 00:09:34.799 align:start position:0%
+ 
+ 
+
+00:09:34.799 --> 00:09:37.190 align:start position:0%
+ 
+Matthias
+
+00:09:37.190 --> 00:09:37.200 align:start position:0%
+Matthias
+ 
+
+00:09:37.200 --> 00:09:39.630 align:start position:0%
+Matthias
+should<00:09:37.559><c> greet</c><00:09:37.880><c> you.</c>
+
+00:09:39.630 --> 00:09:39.640 align:start position:0%
+should greet you.
+ 
+
+00:09:39.640 --> 00:09:42.909 align:start position:0%
+should greet you.
+And<00:09:40.520><c> again,</c><00:09:40.919><c> I</c><00:09:41.000><c> can</c><00:09:41.320><c> go</c><00:09:41.440><c> back</c><00:09:41.840><c> to</c><00:09:41.960><c> my</c><00:09:42.119><c> rest</c><00:09:42.479><c> file</c>
+
+00:09:42.909 --> 00:09:42.919 align:start position:0%
+And again, I can go back to my rest file
+ 
+
+00:09:42.919 --> 00:09:47.109 align:start position:0%
+And again, I can go back to my rest file
+and<00:09:43.280><c> recompile</c><00:09:43.840><c> my</c><00:09:44.000><c> rust</c><00:09:44.280><c> code.</c>
+
+00:09:47.109 --> 00:09:47.119 align:start position:0%
+ 
+ 
+
+00:09:47.119 --> 00:09:48.709 align:start position:0%
+ 
+And<00:09:47.320><c> I</c><00:09:47.400><c> will</c><00:09:47.559><c> get</c>
+
+00:09:48.709 --> 00:09:48.719 align:start position:0%
+And I will get
+ 
+
+00:09:48.719 --> 00:09:51.830 align:start position:0%
+And I will get
+a<00:09:48.799><c> window</c><00:09:49.280><c> with</c><00:09:49.479><c> now</c><00:09:49.719><c> a</c><00:09:49.799><c> single</c><00:09:50.119><c> button</c><00:09:51.080><c> and</c><00:09:51.679><c> in</c>
+
+00:09:51.830 --> 00:09:51.840 align:start position:0%
+a window with now a single button and in
+ 
+
+00:09:51.840 --> 00:09:53.909 align:start position:0%
+a window with now a single button and in
+the<00:09:51.960><c> button</c><00:09:52.280><c> is</c><00:09:52.880><c> is</c><00:09:53.039><c> named</c><00:09:53.440><c> at</c><00:09:53.559><c> the</c><00:09:53.679><c> say</c>
+
+00:09:53.909 --> 00:09:53.919 align:start position:0%
+the button is is named at the say
+ 
+
+00:09:53.919 --> 00:09:56.229 align:start position:0%
+the button is is named at the say
+something<00:09:54.440><c> and</c><00:09:54.559><c> if</c><00:09:54.719><c> I</c><00:09:54.760><c> press</c><00:09:55.080><c> it,</c><00:09:55.679><c> I</c><00:09:55.760><c> see</c><00:09:56.119><c> on</c>
+
+00:09:56.229 --> 00:09:56.239 align:start position:0%
+something and if I press it, I see on
+ 
+
+00:09:56.239 --> 00:09:58.750 align:start position:0%
+something and if I press it, I see on
+the<00:09:56.359><c> command</c><00:09:56.840><c> line</c><00:09:57.559><c> that</c><00:09:58.000><c> Matthias</c><00:09:58.479><c> said</c>
+
+00:09:58.750 --> 00:09:58.760 align:start position:0%
+the command line that Matthias said
+ 
+
+00:09:58.760 --> 00:10:01.349 align:start position:0%
+the command line that Matthias said
+something.<00:09:59.520><c> But</c><00:09:59.760><c> the</c><00:09:59.840><c> name</c><00:10:00.080><c> is</c><00:10:00.239><c> missing.</c>
+
+00:10:01.349 --> 00:10:01.359 align:start position:0%
+something. But the name is missing.
+ 
+
+00:10:01.359 --> 00:10:03.349 align:start position:0%
+something. But the name is missing.
+And<00:10:01.719><c> of</c><00:10:01.840><c> course,</c><00:10:02.119><c> this</c><00:10:02.359><c> name</c><00:10:02.679><c> was</c><00:10:02.880><c> never</c><00:10:03.119><c> set</c>
+
+00:10:03.349 --> 00:10:03.359 align:start position:0%
+And of course, this name was never set
+ 
+
+00:10:03.359 --> 00:10:06.589 align:start position:0%
+And of course, this name was never set
+from<00:10:03.520><c> QML.</c><00:10:04.039><c> So,</c><00:10:04.640><c> we</c><00:10:04.760><c> need</c><00:10:05.080><c> to</c><00:10:05.280><c> also</c><00:10:06.200><c> enable</c>
+
+00:10:06.589 --> 00:10:06.599 align:start position:0%
+from QML. So, we need to also enable
+ 
+
+00:10:06.599 --> 00:10:08.630 align:start position:0%
+from QML. So, we need to also enable
+that<00:10:06.880><c> one.</c><00:10:07.559><c> And</c><00:10:07.679><c> for</c><00:10:07.799><c> that,</c><00:10:08.039><c> we</c><00:10:08.119><c> have</c><00:10:08.280><c> the</c><00:10:08.400><c> Q</c>
+
+00:10:08.630 --> 00:10:08.640 align:start position:0%
+that one. And for that, we have the Q
+ 
+
+00:10:08.640 --> 00:10:12.310 align:start position:0%
+that one. And for that, we have the Q
+property<00:10:09.119><c> macro.</c><00:10:10.200><c> So,</c><00:10:10.719><c> I</c><00:10:10.840><c> will</c>
+
+00:10:12.310 --> 00:10:12.320 align:start position:0%
+property macro. So, I will
+ 
+
+00:10:12.320 --> 00:10:14.669 align:start position:0%
+property macro. So, I will
+use<00:10:12.760><c> here</c><00:10:13.000><c> the</c><00:10:13.119><c> Q</c><00:10:13.359><c> property</c><00:10:13.760><c> macro</c><00:10:14.159><c> to</c><00:10:14.359><c> create</c>
+
+00:10:14.669 --> 00:10:14.679 align:start position:0%
+use here the Q property macro to create
+ 
+
+00:10:14.679 --> 00:10:16.270 align:start position:0%
+use here the Q property macro to create
+a<00:10:14.719><c> new</c><00:10:14.880><c> property.</c>
+
+00:10:16.270 --> 00:10:16.280 align:start position:0%
+a new property.
+ 
+
+00:10:16.280 --> 00:10:18.469 align:start position:0%
+a new property.
+I<00:10:16.520><c> call</c><00:10:16.840><c> it</c><00:10:17.239><c> name.</c>
+
+00:10:18.469 --> 00:10:18.479 align:start position:0%
+I call it name.
+ 
+
+00:10:18.479 --> 00:10:21.310 align:start position:0%
+I call it name.
+I<00:10:18.640><c> will</c><00:10:19.280><c> refer</c><00:10:19.799><c> to</c><00:10:19.919><c> a</c><00:10:20.000><c> member</c><00:10:20.640><c> which</c><00:10:20.840><c> is</c><00:10:21.000><c> also</c>
+
+00:10:21.310 --> 00:10:21.320 align:start position:0%
+I will refer to a member which is also
+ 
+
+00:10:21.320 --> 00:10:23.950 align:start position:0%
+I will refer to a member which is also
+called<00:10:21.599><c> name</c><00:10:22.280><c> and</c><00:10:22.440><c> I</c><00:10:22.520><c> need</c><00:10:22.799><c> to</c><00:10:23.080><c> specify</c><00:10:23.880><c> a</c>
+
+00:10:23.950 --> 00:10:23.960 align:start position:0%
+called name and I need to specify a
+ 
+
+00:10:23.960 --> 00:10:26.789 align:start position:0%
+called name and I need to specify a
+notify<00:10:24.520><c> signal.</c>
+
+00:10:26.789 --> 00:10:26.799 align:start position:0%
+notify signal.
+ 
+
+00:10:26.799 --> 00:10:34.109 align:start position:0%
+notify signal.
+Uh<00:10:27.119><c> in</c><00:10:27.280><c> this</c><00:10:27.559><c> case,</c><00:10:28.359><c> name</c><00:10:28.840><c> changed.</c>
+
+00:10:34.109 --> 00:10:34.119 align:start position:0%
+ 
+ 
+
+00:10:34.119 --> 00:10:37.750 align:start position:0%
+ 
+And
+
+00:10:37.750 --> 00:10:37.760 align:start position:0%
+ 
+ 
+
+00:10:37.760 --> 00:10:41.029 align:start position:0%
+ 
+the<00:10:37.919><c> signal</c><00:10:38.960><c> needs</c><00:10:39.440><c> to</c><00:10:39.520><c> be</c><00:10:39.640><c> defined</c><00:10:40.160><c> as</c><00:10:40.359><c> well</c>
+
+00:10:41.029 --> 00:10:41.039 align:start position:0%
+the signal needs to be defined as well
+ 
+
+00:10:41.039 --> 00:10:43.549 align:start position:0%
+the signal needs to be defined as well
+with<00:10:41.359><c> Q</c><00:10:41.640><c> signal.</c>
+
+00:10:43.549 --> 00:10:43.559 align:start position:0%
+with Q signal.
+ 
+
+00:10:43.559 --> 00:10:48.510 align:start position:0%
+with Q signal.
+And<00:10:43.960><c> a</c><00:10:44.039><c> signal</c><00:10:45.080><c> will</c><00:10:45.599><c> always</c><00:10:46.520><c> be</c>
+
+00:10:48.510 --> 00:10:48.520 align:start position:0%
+And a signal will always be
+ 
+
+00:10:48.520 --> 00:10:50.750 align:start position:0%
+And a signal will always be
+a<00:10:48.599><c> mutable</c><00:10:49.160><c> function</c><00:10:49.719><c> without</c><00:10:50.160><c> any</c><00:10:50.359><c> function</c>
+
+00:10:50.750 --> 00:10:50.760 align:start position:0%
+a mutable function without any function
+ 
+
+00:10:50.760 --> 00:10:52.390 align:start position:0%
+a mutable function without any function
+body.<00:10:51.080><c> We</c><00:10:51.359><c> are</c><00:10:51.440><c> adding</c><00:10:51.719><c> the</c><00:10:51.799><c> function</c><00:10:52.160><c> body</c>
+
+00:10:52.390 --> 00:10:52.400 align:start position:0%
+body. We are adding the function body
+ 
+
+00:10:52.400 --> 00:10:53.669 align:start position:0%
+body. We are adding the function body
+for<00:10:52.679><c> you.</c>
+
+00:10:53.669 --> 00:10:53.679 align:start position:0%
+for you.
+ 
+
+00:10:53.679 --> 00:10:56.109 align:start position:0%
+for you.
+And<00:10:53.839><c> with</c><00:10:53.960><c> that,</c><00:10:54.400><c> I</c><00:10:54.479><c> can</c><00:10:54.719><c> go</c><00:10:54.880><c> back</c><00:10:55.160><c> to</c><00:10:55.280><c> QML</c><00:10:56.000><c> and</c>
+
+00:10:56.109 --> 00:10:56.119 align:start position:0%
+And with that, I can go back to QML and
+ 
+
+00:10:56.119 --> 00:10:59.829 align:start position:0%
+And with that, I can go back to QML and
+give<00:10:56.359><c> now</c><00:10:56.520><c> my</c><00:10:56.719><c> person</c><00:10:57.440><c> an</c><00:10:57.599><c> actual</c><00:10:58.000><c> name.</c>
+
+00:10:59.829 --> 00:10:59.839 align:start position:0%
+give now my person an actual name.
+ 
+
+00:10:59.839 --> 00:11:02.990 align:start position:0%
+give now my person an actual name.
+And<00:11:00.000><c> the</c><00:11:00.080><c> name</c><00:11:00.760><c> will</c><00:11:00.919><c> be</c><00:11:01.039><c> Matthias.</c>
+
+00:11:02.990 --> 00:11:03.000 align:start position:0%
+And the name will be Matthias.
+ 
+
+00:11:03.000 --> 00:11:05.990 align:start position:0%
+And the name will be Matthias.
+Again,<00:11:04.039><c> going</c><00:11:04.280><c> back</c><00:11:04.599><c> to</c><00:11:04.719><c> rust,</c><00:11:05.520><c> running</c><00:11:05.919><c> the</c>
+
+00:11:05.990 --> 00:11:06.000 align:start position:0%
+Again, going back to rust, running the
+ 
+
+00:11:06.000 --> 00:11:09.669 align:start position:0%
+Again, going back to rust, running the
+application<00:11:06.640><c> again.</c>
+
+00:11:09.669 --> 00:11:09.679 align:start position:0%
+ 
+ 
+
+00:11:09.679 --> 00:11:11.709 align:start position:0%
+ 
+And<00:11:09.839><c> now</c><00:11:10.039><c> we</c><00:11:10.160><c> have</c><00:11:10.359><c> the</c><00:11:10.479><c> button.</c>
+
+00:11:11.709 --> 00:11:11.719 align:start position:0%
+And now we have the button.
+ 
+
+00:11:11.719 --> 00:11:13.870 align:start position:0%
+And now we have the button.
+And<00:11:11.919><c> now</c><00:11:12.239><c> if</c><00:11:12.400><c> I</c><00:11:12.440><c> press</c><00:11:12.679><c> the</c><00:11:12.799><c> button,</c><00:11:13.359><c> you</c><00:11:13.479><c> see</c>
+
+00:11:13.870 --> 00:11:13.880 align:start position:0%
+And now if I press the button, you see
+ 
+
+00:11:13.880 --> 00:11:16.109 align:start position:0%
+And now if I press the button, you see
+my<00:11:14.039><c> name</c><00:11:14.640><c> Matthias</c><00:11:15.119><c> has</c><00:11:15.320><c> hello</c><00:11:15.719><c> on</c><00:11:16.000><c> the</c>
+
+00:11:16.109 --> 00:11:16.119 align:start position:0%
+my name Matthias has hello on the
+ 
+
+00:11:16.119 --> 00:11:17.829 align:start position:0%
+my name Matthias has hello on the
+command<00:11:16.520><c> line.</c>
+
+00:11:17.829 --> 00:11:17.839 align:start position:0%
+command line.
+ 
+
+00:11:17.839 --> 00:11:22.070 align:start position:0%
+command line.
+And<00:11:18.440><c> this</c><00:11:18.640><c> covers</c><00:11:19.080><c> already</c><00:11:19.960><c> a</c><00:11:20.039><c> large</c><00:11:21.200><c> a</c><00:11:21.280><c> large</c>
+
+00:11:22.070 --> 00:11:22.080 align:start position:0%
+And this covers already a large a large
+ 
+
+00:11:22.080 --> 00:11:25.310 align:start position:0%
+And this covers already a large a large
+part<00:11:22.719><c> of</c><00:11:22.919><c> what</c><00:11:23.119><c> you</c><00:11:23.239><c> will</c><00:11:23.440><c> do</c><00:11:24.359><c> uh</c><00:11:24.440><c> in</c><00:11:24.599><c> Q</c><00:11:24.919><c> bridges</c>
+
+00:11:25.310 --> 00:11:25.320 align:start position:0%
+part of what you will do uh in Q bridges
+ 
+
+00:11:25.320 --> 00:11:29.190 align:start position:0%
+part of what you will do uh in Q bridges
+and<00:11:25.479><c> QML.</c><00:11:26.520><c> Um</c><00:11:27.239><c> you</c><00:11:27.400><c> also</c><00:11:27.799><c> can</c><00:11:28.200><c> interact</c><00:11:29.039><c> with</c>
+
+00:11:29.190 --> 00:11:29.200 align:start position:0%
+and QML. Um you also can interact with
+ 
+
+00:11:29.200 --> 00:11:31.789 align:start position:0%
+and QML. Um you also can interact with
+these<00:11:29.400><c> Q</c><00:11:29.719><c> objects</c><00:11:30.640><c> themselves</c><00:11:31.239><c> and</c><00:11:31.359><c> for</c><00:11:31.479><c> that,</c>
+
+00:11:31.789 --> 00:11:31.799 align:start position:0%
+these Q objects themselves and for that,
+ 
+
+00:11:31.799 --> 00:11:34.270 align:start position:0%
+these Q objects themselves and for that,
+I<00:11:31.839><c> will</c><00:11:32.159><c> add</c><00:11:32.359><c> a</c><00:11:32.440><c> new</c><00:11:32.719><c> struct.</c>
+
+00:11:34.270 --> 00:11:34.280 align:start position:0%
+I will add a new struct.
+ 
+
+00:11:34.280 --> 00:11:37.029 align:start position:0%
+I will add a new struct.
+And<00:11:34.440><c> I</c><00:11:34.520><c> will</c><00:11:34.719><c> call</c><00:11:35.239><c> that</c>
+
+00:11:37.029 --> 00:11:37.039 align:start position:0%
+And I will call that
+ 
+
+00:11:37.039 --> 00:11:39.109 align:start position:0%
+And I will call that
+party.
+
+00:11:39.109 --> 00:11:39.119 align:start position:0%
+party.
+ 
+
+00:11:39.119 --> 00:11:41.549 align:start position:0%
+party.
+Struct<00:11:40.039><c> party.</c>
+
+00:11:41.549 --> 00:11:41.559 align:start position:0%
+Struct party.
+ 
+
+00:11:41.559 --> 00:11:46.109 align:start position:0%
+Struct party.
+And<00:11:41.719><c> party</c><00:11:42.080><c> will</c><00:11:42.280><c> have</c><00:11:42.719><c> a</c><00:11:42.799><c> vector</c><00:11:43.440><c> of</c><00:11:43.640><c> person.</c>
+
+00:11:46.109 --> 00:11:46.119 align:start position:0%
+And party will have a vector of person.
+ 
+
+00:11:46.119 --> 00:11:47.669 align:start position:0%
+And party will have a vector of person.
+Um
+
+00:11:47.669 --> 00:11:47.679 align:start position:0%
+Um
+ 
+
+00:11:47.679 --> 00:11:48.789 align:start position:0%
+Um
+but
+
+00:11:48.789 --> 00:11:48.799 align:start position:0%
+but
+ 
+
+00:11:48.799 --> 00:11:51.310 align:start position:0%
+but
+I<00:11:48.880><c> need</c><00:11:49.479><c> to</c><00:11:49.599><c> share</c><00:11:49.960><c> all</c><00:11:50.119><c> these</c><00:11:50.359><c> persons</c><00:11:51.039><c> with</c>
+
+00:11:51.310 --> 00:11:51.320 align:start position:0%
+I need to share all these persons with
+ 
+
+00:11:51.320 --> 00:11:53.349 align:start position:0%
+I need to share all these persons with
+QML.<00:11:51.919><c> They</c><00:11:52.039><c> need</c><00:11:52.239><c> to</c><00:11:52.320><c> be</c><00:11:52.440><c> shared</c><00:11:52.760><c> between</c><00:11:53.119><c> Rust</c>
+
+00:11:53.349 --> 00:11:53.359 align:start position:0%
+QML. They need to be shared between Rust
+ 
+
+00:11:53.359 --> 00:11:55.510 align:start position:0%
+QML. They need to be shared between Rust
+and<00:11:53.479><c> QML</c><00:11:54.320><c> and</c><00:11:54.479><c> therefore</c><00:11:54.799><c> I</c><00:11:54.840><c> need</c><00:11:55.080><c> to</c><00:11:55.200><c> pack</c>
+
+00:11:55.510 --> 00:11:55.520 align:start position:0%
+and QML and therefore I need to pack
+ 
+
+00:11:55.520 --> 00:11:59.630 align:start position:0%
+and QML and therefore I need to pack
+them<00:11:56.159><c> in</c><00:11:56.320><c> an</c><00:11:56.520><c> RC</c><00:11:57.119><c> ref</c><00:11:57.400><c> cell.</c>
+
+00:11:59.630 --> 00:11:59.640 align:start position:0%
+them in an RC ref cell.
+ 
+
+00:11:59.640 --> 00:12:03.109 align:start position:0%
+them in an RC ref cell.
+Which<00:11:59.960><c> is</c><00:12:00.280><c> the</c><00:12:00.440><c> Rust</c><00:12:01.239><c> way</c><00:12:01.599><c> of</c><00:12:01.760><c> sharing</c><00:12:02.119><c> stuff.</c>
+
+00:12:03.109 --> 00:12:03.119 align:start position:0%
+Which is the Rust way of sharing stuff.
+ 
+
+00:12:03.119 --> 00:12:06.229 align:start position:0%
+Which is the Rust way of sharing stuff.
+And<00:12:03.200><c> then</c><00:12:03.400><c> I</c><00:12:03.440><c> can</c><00:12:03.679><c> make</c><00:12:04.159><c> a</c><00:12:04.239><c> Q</c><00:12:04.599><c> object</c>
+
+00:12:06.229 --> 00:12:06.239 align:start position:0%
+And then I can make a Q object
+ 
+
+00:12:06.239 --> 00:12:10.149 align:start position:0%
+And then I can make a Q object
+implementation<00:12:07.760><c> for</c><00:12:07.880><c> party.</c>
+
+00:12:10.149 --> 00:12:10.159 align:start position:0%
+implementation for party.
+ 
+
+00:12:10.159 --> 00:12:14.109 align:start position:0%
+implementation for party.
+And<00:12:10.320><c> I</c><00:12:10.359><c> can</c><00:12:10.599><c> add</c><00:12:11.119><c> a</c><00:12:11.239><c> property</c>
+
+00:12:14.109 --> 00:12:14.119 align:start position:0%
+ 
+ 
+
+00:12:14.119 --> 00:12:22.990 align:start position:0%
+ 
+uh<00:12:14.760><c> people.</c>
+
+00:12:22.990 --> 00:12:23.000 align:start position:0%
+ 
+ 
+
+00:12:23.000 --> 00:12:27.029 align:start position:0%
+ 
+And<00:12:23.159><c> again,</c><00:12:23.840><c> I</c><00:12:23.960><c> will</c>
+
+00:12:27.029 --> 00:12:27.039 align:start position:0%
+ 
+ 
+
+00:12:27.039 --> 00:12:28.669 align:start position:0%
+ 
+I<00:12:27.119><c> will</c><00:12:27.320><c> refer</c>
+
+00:12:28.669 --> 00:12:28.679 align:start position:0%
+I will refer
+ 
+
+00:12:28.679 --> 00:12:32.190 align:start position:0%
+I will refer
+to<00:12:28.760><c> the</c><00:12:28.880><c> member</c><00:12:29.880><c> uh</c><00:12:30.400><c> to</c><00:12:30.479><c> the</c><00:12:30.559><c> member</c><00:12:30.880><c> variable</c>
+
+00:12:32.190 --> 00:12:32.200 align:start position:0%
+to the member uh to the member variable
+ 
+
+00:12:32.200 --> 00:12:34.469 align:start position:0%
+to the member uh to the member variable
+people.
+
+00:12:34.469 --> 00:12:34.479 align:start position:0%
+people.
+ 
+
+00:12:34.479 --> 00:12:38.950 align:start position:0%
+people.
+I<00:12:34.520><c> need</c><00:12:34.760><c> a</c><00:12:34.839><c> notify</c><00:12:35.359><c> signal</c><00:12:36.280><c> people</c><00:12:36.599><c> changed.</c>
+
+00:12:38.950 --> 00:12:38.960 align:start position:0%
+I need a notify signal people changed.
+ 
+
+00:12:38.960 --> 00:12:40.829 align:start position:0%
+I need a notify signal people changed.
+And<00:12:39.359><c> I</c><00:12:39.440><c> want</c><00:12:39.719><c> this</c><00:12:39.919><c> to</c><00:12:40.039><c> be</c><00:12:40.239><c> the</c><00:12:40.359><c> default</c>
+
+00:12:40.829 --> 00:12:40.839 align:start position:0%
+And I want this to be the default
+ 
+
+00:12:40.839 --> 00:12:43.109 align:start position:0%
+And I want this to be the default
+property.<00:12:41.320><c> So,</c><00:12:41.479><c> if</c><00:12:41.760><c> I</c><00:12:41.880><c> add</c><00:12:42.280><c> a</c><00:12:42.359><c> person</c><00:12:42.919><c> to</c><00:12:43.039><c> a</c>
+
+00:12:43.109 --> 00:12:43.119 align:start position:0%
+property. So, if I add a person to a
+ 
+
+00:12:43.119 --> 00:12:45.750 align:start position:0%
+property. So, if I add a person to a
+party,<00:12:43.599><c> I</c><00:12:43.679><c> don't</c><00:12:44.000><c> have</c><00:12:44.239><c> to</c><00:12:44.359><c> specify</c>
+
+00:12:45.750 --> 00:12:45.760 align:start position:0%
+party, I don't have to specify
+ 
+
+00:12:45.760 --> 00:12:48.070 align:start position:0%
+party, I don't have to specify
+uh<00:12:45.839><c> this</c><00:12:46.080><c> field</c><00:12:46.440><c> over</c><00:12:46.599><c> and</c><00:12:46.760><c> over</c><00:12:47.000><c> again.</c>
+
+00:12:48.070 --> 00:12:48.080 align:start position:0%
+uh this field over and over again.
+ 
+
+00:12:48.080 --> 00:12:49.630 align:start position:0%
+uh this field over and over again.
+Um
+
+00:12:49.630 --> 00:12:49.640 align:start position:0%
+Um
+ 
+
+00:12:49.640 --> 00:12:51.510 align:start position:0%
+Um
+I<00:12:49.719><c> get</c><00:12:49.960><c> immediately</c><00:12:50.400><c> the</c><00:12:50.520><c> highlighting</c><00:12:51.239><c> that</c>
+
+00:12:51.510 --> 00:12:51.520 align:start position:0%
+I get immediately the highlighting that
+ 
+
+00:12:51.520 --> 00:12:53.950 align:start position:0%
+I get immediately the highlighting that
+the<00:12:51.640><c> signal</c><00:12:52.239><c> is</c><00:12:52.479><c> not</c><00:12:52.679><c> defined.</c><00:12:53.440><c> So,</c><00:12:53.640><c> let</c><00:12:53.880><c> me</c>
+
+00:12:53.950 --> 00:12:53.960 align:start position:0%
+the signal is not defined. So, let me
+ 
+
+00:12:53.960 --> 00:12:56.190 align:start position:0%
+the signal is not defined. So, let me
+define<00:12:54.440><c> that</c><00:12:54.640><c> signal</c>
+
+00:12:56.190 --> 00:12:56.200 align:start position:0%
+define that signal
+ 
+
+00:12:56.200 --> 00:13:03.789 align:start position:0%
+define that signal
+as<00:12:56.479><c> function</c><00:12:57.599><c> people</c><00:12:58.160><c> changed.</c>
+
+00:13:03.789 --> 00:13:03.799 align:start position:0%
+ 
+ 
+
+00:13:03.799 --> 00:13:07.229 align:start position:0%
+ 
+And<00:13:04.799><c> I</c><00:13:04.960><c> also</c><00:13:05.320><c> need</c><00:13:05.520><c> to</c><00:13:05.599><c> include</c><00:13:06.200><c> RC</c><00:13:06.760><c> and</c><00:13:06.960><c> ref</c>
+
+00:13:07.229 --> 00:13:07.239 align:start position:0%
+And I also need to include RC and ref
+ 
+
+00:13:07.239 --> 00:13:08.430 align:start position:0%
+And I also need to include RC and ref
+cell
+
+00:13:08.430 --> 00:13:08.440 align:start position:0%
+cell
+ 
+
+00:13:08.440 --> 00:13:18.109 align:start position:0%
+cell
+from<00:13:09.000><c> the</c><00:13:09.119><c> standard</c><00:13:09.599><c> library.</c>
+
+00:13:18.109 --> 00:13:18.119 align:start position:0%
+ 
+ 
+
+00:13:18.119 --> 00:13:20.750 align:start position:0%
+ 
+Uh<00:13:18.599><c> like</c><00:13:19.119><c> this.</c>
+
+00:13:20.750 --> 00:13:20.760 align:start position:0%
+Uh like this.
+ 
+
+00:13:20.760 --> 00:13:23.990 align:start position:0%
+Uh like this.
+And<00:13:20.880><c> with</c><00:13:21.000><c> this</c><00:13:21.239><c> I</c><00:13:21.280><c> can</c><00:13:21.559><c> go</c><00:13:22.119><c> back</c><00:13:22.760><c> to</c><00:13:22.919><c> QML</c><00:13:23.679><c> and</c><00:13:23.880><c> I</c>
+
+00:13:23.990 --> 00:13:24.000 align:start position:0%
+And with this I can go back to QML and I
+ 
+
+00:13:24.000 --> 00:13:27.789 align:start position:0%
+And with this I can go back to QML and I
+can<00:13:24.239><c> define</c><00:13:24.960><c> a</c><00:13:25.080><c> party.</c>
+
+00:13:27.789 --> 00:13:27.799 align:start position:0%
+can define a party.
+ 
+
+00:13:27.799 --> 00:13:30.430 align:start position:0%
+can define a party.
+Um<00:13:28.799><c> I</c><00:13:28.880><c> will</c><00:13:29.119><c> already</c><00:13:29.479><c> up</c><00:13:29.679><c> myself</c><00:13:30.119><c> to</c><00:13:30.239><c> that</c>
+
+00:13:30.430 --> 00:13:30.440 align:start position:0%
+Um I will already up myself to that
+ 
+
+00:13:30.440 --> 00:13:35.270 align:start position:0%
+Um I will already up myself to that
+party
+
+00:13:35.270 --> 00:13:35.280 align:start position:0%
+ 
+ 
+
+00:13:35.280 --> 00:13:37.789 align:start position:0%
+ 
+as<00:13:35.599><c> well</c><00:13:36.080><c> as</c><00:13:36.320><c> our</c><00:13:36.599><c> project</c><00:13:37.119><c> lead</c><00:13:37.320><c> for</c><00:13:37.440><c> cute</c>
+
+00:13:37.789 --> 00:13:37.799 align:start position:0%
+as well as our project lead for cute
+ 
+
+00:13:37.799 --> 00:13:46.750 align:start position:0%
+as well as our project lead for cute
+widgets<00:13:38.520><c> and</c><00:13:38.760><c> Christian.</c>
+
+00:13:46.750 --> 00:13:46.760 align:start position:0%
+ 
+ 
+
+00:13:46.760 --> 00:13:49.390 align:start position:0%
+ 
+I<00:13:46.840><c> can</c><00:13:47.200><c> first</c><00:13:47.679><c> check</c><00:13:48.239><c> if</c><00:13:48.440><c> my</c><00:13:48.599><c> application</c><00:13:49.280><c> is</c>
+
+00:13:49.390 --> 00:13:49.400 align:start position:0%
+I can first check if my application is
+ 
+
+00:13:49.400 --> 00:13:52.950 align:start position:0%
+I can first check if my application is
+still<00:13:49.599><c> compiling.</c>
+
+00:13:52.950 --> 00:13:52.960 align:start position:0%
+ 
+ 
+
+00:13:52.960 --> 00:13:55.109 align:start position:0%
+ 
+And<00:13:53.119><c> yes,</c><00:13:53.400><c> it's</c><00:13:53.559><c> still</c><00:13:53.719><c> compiling.</c><00:13:54.760><c> And</c><00:13:54.880><c> now</c><00:13:55.039><c> I</c>
+
+00:13:55.109 --> 00:13:55.119 align:start position:0%
+And yes, it's still compiling. And now I
+ 
+
+00:13:55.119 --> 00:13:59.469 align:start position:0%
+And yes, it's still compiling. And now I
+can<00:13:55.359><c> add</c><00:13:55.760><c> a</c><00:13:55.840><c> second</c><00:13:56.320><c> button</c>
+
+00:13:59.469 --> 00:13:59.479 align:start position:0%
+ 
+ 
+
+00:13:59.479 --> 00:14:00.789 align:start position:0%
+ 
+um
+
+00:14:00.789 --> 00:14:00.799 align:start position:0%
+um
+ 
+
+00:14:00.799 --> 00:14:02.510 align:start position:0%
+um
+with<00:14:00.960><c> the</c><00:14:01.080><c> text</c>
+
+00:14:02.510 --> 00:14:02.520 align:start position:0%
+with the text
+ 
+
+00:14:02.520 --> 00:14:05.589 align:start position:0%
+with the text
+I'll<00:14:02.719><c> say</c><00:14:02.919><c> something.</c>
+
+00:14:05.589 --> 00:14:05.599 align:start position:0%
+ 
+ 
+
+00:14:05.599 --> 00:14:09.270 align:start position:0%
+ 
+And<00:14:05.719><c> now</c><00:14:05.960><c> on</c><00:14:06.159><c> click</c><00:14:06.559><c> it</c>
+
+00:14:09.270 --> 00:14:09.280 align:start position:0%
+ 
+ 
+
+00:14:09.280 --> 00:14:11.349 align:start position:0%
+ 
+I<00:14:09.359><c> want</c><00:14:09.679><c> to</c><00:14:09.799><c> iterate</c><00:14:10.479><c> to</c><00:14:10.640><c> all</c><00:14:10.840><c> people</c><00:14:11.159><c> in</c><00:14:11.239><c> the</c>
+
+00:14:11.349 --> 00:14:11.359 align:start position:0%
+I want to iterate to all people in the
+ 
+
+00:14:11.359 --> 00:14:14.270 align:start position:0%
+I want to iterate to all people in the
+party<00:14:11.840><c> and</c><00:14:12.039><c> let</c><00:14:12.159><c> them</c><00:14:12.359><c> all</c><00:14:12.599><c> speak</c><00:14:13.080><c> something.</c>
+
+00:14:14.270 --> 00:14:14.280 align:start position:0%
+party and let them all speak something.
+ 
+
+00:14:14.280 --> 00:14:16.830 align:start position:0%
+party and let them all speak something.
+So<00:14:14.520><c> for</c>
+
+00:14:16.830 --> 00:14:16.840 align:start position:0%
+So for
+ 
+
+00:14:16.840 --> 00:14:18.270 align:start position:0%
+So for
+person
+
+00:14:18.270 --> 00:14:18.280 align:start position:0%
+person
+ 
+
+00:14:18.280 --> 00:14:20.190 align:start position:0%
+person
+of
+
+00:14:20.190 --> 00:14:20.200 align:start position:0%
+of
+ 
+
+00:14:20.200 --> 00:14:22.750 align:start position:0%
+of
+Let<00:14:20.400><c> me</c><00:14:20.520><c> give</c><00:14:20.679><c> my</c><00:14:20.840><c> party</c><00:14:21.400><c> an</c><00:14:21.719><c> ID</c><00:14:22.200><c> so</c><00:14:22.359><c> I</c><00:14:22.440><c> can't</c>
+
+00:14:22.750 --> 00:14:22.760 align:start position:0%
+Let me give my party an ID so I can't
+ 
+
+00:14:22.760 --> 00:14:25.270 align:start position:0%
+Let me give my party an ID so I can't
+address<00:14:23.239><c> it.</c>
+
+00:14:25.270 --> 00:14:25.280 align:start position:0%
+address it.
+ 
+
+00:14:25.280 --> 00:14:34.630 align:start position:0%
+address it.
+So<00:14:25.520><c> for</c><00:14:25.880><c> person</c><00:14:26.599><c> of</c><00:14:27.239><c> party</c>
+
+00:14:34.630 --> 00:14:34.640 align:start position:0%
+ 
+ 
+
+00:14:34.640 --> 00:14:36.310 align:start position:0%
+ 
+person
+
+00:14:36.310 --> 00:14:36.320 align:start position:0%
+person
+ 
+
+00:14:36.320 --> 00:14:39.829 align:start position:0%
+person
+with
+
+00:14:39.829 --> 00:14:39.839 align:start position:0%
+ 
+ 
+
+00:14:39.839 --> 00:14:42.190 align:start position:0%
+ 
+um
+
+00:14:42.190 --> 00:14:42.200 align:start position:0%
+um
+ 
+
+00:14:42.200 --> 00:14:46.750 align:start position:0%
+um
+Let's<00:14:42.400><c> compile</c><00:14:42.799><c> it</c><00:14:42.919><c> again.</c>
+
+00:14:46.750 --> 00:14:46.760 align:start position:0%
+ 
+ 
+
+00:14:46.760 --> 00:14:48.430 align:start position:0%
+ 
+Still<00:14:47.039><c> compiling.</c>
+
+00:14:48.430 --> 00:14:48.440 align:start position:0%
+Still compiling.
+ 
+
+00:14:48.440 --> 00:14:51.109 align:start position:0%
+Still compiling.
+This<00:14:48.599><c> button</c><00:14:48.919><c> still</c><00:14:49.160><c> works.</c>
+
+00:14:51.109 --> 00:14:51.119 align:start position:0%
+This button still works.
+ 
+
+00:14:51.119 --> 00:14:55.789 align:start position:0%
+This button still works.
+And<00:14:52.119><c> on</c><00:14:52.359><c> this</c><00:14:52.640><c> button</c><00:14:53.160><c> I</c><00:14:53.239><c> get</c><00:14:53.520><c> an</c><00:14:54.039><c> error</c>
+
+00:14:55.789 --> 00:14:55.799 align:start position:0%
+And on this button I get an error
+ 
+
+00:14:55.799 --> 00:15:00.829 align:start position:0%
+And on this button I get an error
+in<00:14:56.039><c> line</c><00:14:56.359><c> 35</c><00:14:57.239><c> in</c><00:14:57.359><c> my</c><00:14:57.520><c> QML.</c><00:14:59.039><c> I</c><00:14:59.200><c> think</c><00:14:59.799><c> we</c><00:14:59.919><c> have</c><00:15:00.160><c> to</c>
+
+00:15:00.829 --> 00:15:00.839 align:start position:0%
+in line 35 in my QML. I think we have to
+ 
+
+00:15:00.839 --> 00:15:05.070 align:start position:0%
+in line 35 in my QML. I think we have to
+add<00:15:01.200><c> a</c><00:15:01.320><c> let</c><00:15:01.799><c> here</c><00:15:02.039><c> to</c><00:15:02.280><c> be</c><00:15:02.719><c> valid</c><00:15:03.200><c> JavaScript.</c>
+
+00:15:05.070 --> 00:15:05.080 align:start position:0%
+add a let here to be valid JavaScript.
+ 
+
+00:15:05.080 --> 00:15:11.950 align:start position:0%
+add a let here to be valid JavaScript.
+So<00:15:05.280><c> let</c><00:15:05.559><c> me</c><00:15:05.640><c> try</c><00:15:05.880><c> it</c><00:15:05.960><c> again.</c>
+
+00:15:11.950 --> 00:15:11.960 align:start position:0%
+ 
+ 
+
+00:15:11.960 --> 00:15:15.035 align:start position:0%
+ 
+Still<00:15:12.479><c> not</c><00:15:12.919><c> correct.</c>
+
+00:15:15.035 --> 00:15:15.045 align:start position:0%
+Still not correct.
+ 
+
+00:15:15.045 --> 00:15:18.829 align:start position:0%
+Still not correct.
+[music]
+
+00:15:18.829 --> 00:15:18.839 align:start position:0%
+ 
+ 
+
+00:15:18.839 --> 00:15:21.430 align:start position:0%
+ 
+Um<00:15:19.359><c> yes,</c><00:15:19.760><c> so</c><00:15:19.919><c> party</c><00:15:20.239><c> is</c><00:15:20.359><c> just</c><00:15:20.599><c> a</c><00:15:20.640><c> party,</c><00:15:21.119><c> but</c><00:15:21.359><c> we</c>
+
+00:15:21.430 --> 00:15:21.440 align:start position:0%
+Um yes, so party is just a party, but we
+ 
+
+00:15:21.440 --> 00:15:23.510 align:start position:0%
+Um yes, so party is just a party, but we
+want<00:15:21.760><c> the</c><00:15:21.880><c> people</c><00:15:22.280><c> within</c><00:15:22.640><c> the</c><00:15:22.760><c> party.</c><00:15:23.200><c> So,</c><00:15:23.359><c> we</c>
+
+00:15:23.510 --> 00:15:23.520 align:start position:0%
+want the people within the party. So, we
+ 
+
+00:15:23.520 --> 00:15:26.349 align:start position:0%
+want the people within the party. So, we
+want<00:15:23.880><c> this</c><00:15:24.080><c> property.</c><00:15:25.119><c> So,</c><00:15:25.280><c> I</c><00:15:25.359><c> need</c><00:15:25.840><c> to</c><00:15:25.960><c> write</c>
+
+00:15:26.349 --> 00:15:26.359 align:start position:0%
+want this property. So, I need to write
+ 
+
+00:15:26.359 --> 00:15:29.070 align:start position:0%
+want this property. So, I need to write
+here<00:15:26.799><c> party</c><00:15:27.719><c> people.</c>
+
+00:15:29.070 --> 00:15:29.080 align:start position:0%
+here party people.
+ 
+
+00:15:29.080 --> 00:15:33.630 align:start position:0%
+here party people.
+All<00:15:29.320><c> party</c><00:15:29.640><c> people</c><00:15:30.119><c> say</c><00:15:30.359><c> something.</c>
+
+00:15:33.630 --> 00:15:33.640 align:start position:0%
+ 
+ 
+
+00:15:33.640 --> 00:15:37.950 align:start position:0%
+ 
+Trying<00:15:33.960><c> again.</c>
+
+00:15:37.950 --> 00:15:37.960 align:start position:0%
+ 
+ 
+
+00:15:37.960 --> 00:15:39.549 align:start position:0%
+ 
+And<00:15:38.119><c> now</c><00:15:38.400><c> it</c><00:15:38.520><c> works.</c>
+
+00:15:39.549 --> 00:15:39.559 align:start position:0%
+And now it works.
+ 
+
+00:15:39.559 --> 00:15:42.070 align:start position:0%
+And now it works.
+And<00:15:39.760><c> this</c><00:15:39.960><c> is</c><00:15:40.320><c> the</c><00:15:40.479><c> way</c><00:15:40.799><c> how</c><00:15:41.119><c> you</c><00:15:41.280><c> interact</c>
+
+00:15:42.070 --> 00:15:42.080 align:start position:0%
+And this is the way how you interact
+ 
+
+00:15:42.080 --> 00:15:45.070 align:start position:0%
+And this is the way how you interact
+between<00:15:42.719><c> QML</c><00:15:43.479><c> and</c><00:15:43.760><c> Rust.</c>
+
+00:15:45.070 --> 00:15:45.080 align:start position:0%
+between QML and Rust.
+ 
+
+00:15:45.080 --> 00:15:47.549 align:start position:0%
+between QML and Rust.
+Every<00:15:45.960><c> Rust</c><00:15:46.320><c> object</c><00:15:46.799><c> that</c><00:15:46.960><c> you</c><00:15:47.080><c> want</c><00:15:47.280><c> to</c><00:15:47.359><c> share</c>
+
+00:15:47.549 --> 00:15:47.559 align:start position:0%
+Every Rust object that you want to share
+ 
+
+00:15:47.559 --> 00:15:50.270 align:start position:0%
+Every Rust object that you want to share
+with<00:15:47.719><c> QML</c><00:15:48.599><c> has</c><00:15:48.880><c> to</c><00:15:49.000><c> be</c><00:15:49.320><c> marked</c><00:15:49.799><c> with</c><00:15:49.960><c> the</c><00:15:50.039><c> Q</c>
+
+00:15:50.270 --> 00:15:50.280 align:start position:0%
+with QML has to be marked with the Q
+ 
+
+00:15:50.280 --> 00:15:53.109 align:start position:0%
+with QML has to be marked with the Q
+object<00:15:50.760><c> macro</c><00:15:51.520><c> and</c><00:15:51.760><c> has</c><00:15:52.000><c> to</c><00:15:52.119><c> be</c><00:15:52.239><c> put</c><00:15:52.559><c> within</c><00:15:52.880><c> an</c>
+
+00:15:53.109 --> 00:15:53.119 align:start position:0%
+object macro and has to be put within an
+ 
+
+00:15:53.119 --> 00:15:55.630 align:start position:0%
+object macro and has to be put within an
+RC<00:15:53.479><c> ref</c><00:15:53.760><c> cell,</c><00:15:54.359><c> so</c><00:15:54.479><c> you</c><00:15:54.599><c> can</c><00:15:54.760><c> share</c><00:15:55.080><c> it</c><00:15:55.200><c> between</c>
+
+00:15:55.630 --> 00:15:55.640 align:start position:0%
+RC ref cell, so you can share it between
+ 
+
+00:15:55.640 --> 00:15:57.430 align:start position:0%
+RC ref cell, so you can share it between
+Rust<00:15:55.960><c> and</c><00:15:56.080><c> QML</c><00:15:56.310><c> [music].</c>
+
+00:15:57.430 --> 00:15:57.440 align:start position:0%
+Rust and QML [music].
+ 
+
+00:15:57.440 --> 00:16:00.589 align:start position:0%
+Rust and QML [music].
+And<00:15:58.200><c> all</c><00:15:58.320><c> of</c><00:15:58.440><c> this</c><00:15:58.640><c> is</c><00:15:58.760><c> memory</c><00:15:59.239><c> safe.</c><00:15:59.919><c> Um</c><00:16:00.440><c> you</c>
+
+00:16:00.589 --> 00:16:00.599 align:start position:0%
+And all of this is memory safe. Um you
+ 
+
+00:16:00.599 --> 00:16:02.789 align:start position:0%
+And all of this is memory safe. Um you
+can<00:16:00.880><c> use</c><00:16:01.159><c> still</c><00:16:01.559><c> still</c><00:16:01.919><c> use</c><00:16:02.280><c> the</c><00:16:02.400><c> same</c>
+
+00:16:02.789 --> 00:16:02.799 align:start position:0%
+can use still still use the same
+ 
+
+00:16:02.799 --> 00:16:05.510 align:start position:0%
+can use still still use the same
+concepts<00:16:03.359><c> in</c><00:16:03.520><c> Rust</c><00:16:03.840><c> that</c><00:16:04.119><c> you</c><00:16:04.239><c> know</c><00:16:04.479><c> of.</c><00:16:05.239><c> And</c>
+
+00:16:05.510 --> 00:16:05.520 align:start position:0%
+concepts in Rust that you know of. And
+ 
+
+00:16:05.520 --> 00:16:08.549 align:start position:0%
+concepts in Rust that you know of. And
+the<00:16:05.599><c> same</c><00:16:06.000><c> is</c><00:16:06.159><c> the</c><00:16:06.280><c> case</c><00:16:06.599><c> in</c><00:16:06.679><c> QML.</c><00:16:07.520><c> So,</c><00:16:07.640><c> QML</c><00:16:08.200><c> has</c>
+
+00:16:08.549 --> 00:16:08.559 align:start position:0%
+the same is the case in QML. So, QML has
+ 
+
+00:16:08.559 --> 00:16:10.669 align:start position:0%
+the same is the case in QML. So, QML has
+a<00:16:08.760><c> garbage</c><00:16:09.159><c> collection,</c><00:16:09.960><c> is</c><00:16:10.119><c> therefore</c><00:16:10.440><c> also</c>
+
+00:16:10.669 --> 00:16:10.679 align:start position:0%
+a garbage collection, is therefore also
+ 
+
+00:16:10.679 --> 00:16:13.190 align:start position:0%
+a garbage collection, is therefore also
+memory<00:16:11.080><c> safe.</c><00:16:11.960><c> You</c><00:16:12.119><c> cannot</c><00:16:12.520><c> do</c><00:16:12.640><c> anything</c><00:16:13.080><c> in</c>
+
+00:16:13.190 --> 00:16:13.200 align:start position:0%
+memory safe. You cannot do anything in
+ 
+
+00:16:13.200 --> 00:16:15.190 align:start position:0%
+memory safe. You cannot do anything in
+QML<00:16:13.840><c> that</c><00:16:14.119><c> will</c>
+
+00:16:15.190 --> 00:16:15.200 align:start position:0%
+QML that will
+ 
+
+00:16:15.200 --> 00:16:18.029 align:start position:0%
+QML that will
+uh<00:16:15.320><c> interfere</c><00:16:16.000><c> with</c><00:16:16.239><c> Rust.</c><00:16:17.159><c> So,</c><00:16:17.926><c> [music]</c>
+
+00:16:18.029 --> 00:16:18.039 align:start position:0%
+uh interfere with Rust. So, [music]
+ 
+
+00:16:18.039 --> 00:16:24.829 align:start position:0%
+uh interfere with Rust. So, [music]
+really<00:16:18.320><c> a</c><00:16:18.400><c> nice</c><00:16:18.840><c> system</c><00:16:19.479><c> to</c><00:16:19.640><c> hide</c><00:16:19.880><c> your</c><00:16:20.039><c> code.</c>
+
+00:16:24.829 --> 00:16:24.839 align:start position:0%
+ 
+ 
+
+00:16:24.839 --> 00:16:27.109 align:start position:0%
+ 
+That<00:16:25.039><c> is</c><00:16:25.479><c> it</c><00:16:25.839><c> for</c><00:16:26.000><c> today.</c>
+
+00:16:27.109 --> 00:16:27.119 align:start position:0%
+That is it for today.
+ 
+
+00:16:27.119 --> 00:16:29.510 align:start position:0%
+That is it for today.
+If<00:16:27.479><c> you</c><00:16:27.599><c> have</c><00:16:27.839><c> feedback,</c><00:16:28.559><c> um</c><00:16:28.880><c> we</c><00:16:29.000><c> have</c><00:16:29.160><c> a</c><00:16:29.239><c> bug</c>
+
+00:16:29.510 --> 00:16:29.520 align:start position:0%
+If you have feedback, um we have a bug
+ 
+
+00:16:29.520 --> 00:16:33.070 align:start position:0%
+If you have feedback, um we have a bug
+tracker.<00:16:30.320><c> We</c><00:16:30.440><c> have</c><00:16:30.599><c> a</c><00:16:30.679><c> forum</c><00:16:31.440><c> on</c><00:16:31.760><c> cute.io.</c><00:16:32.960><c> We</c>
+
+00:16:33.070 --> 00:16:33.080 align:start position:0%
+tracker. We have a forum on cute.io. We
+ 
+
+00:16:33.080 --> 00:16:35.270 align:start position:0%
+tracker. We have a forum on cute.io. We
+have<00:16:33.200><c> a</c><00:16:33.239><c> Discord</c><00:16:33.679><c> channel.</c><00:16:34.520><c> Feel</c><00:16:34.760><c> free</c><00:16:35.119><c> to</c>
+
+00:16:35.270 --> 00:16:35.280 align:start position:0%
+have a Discord channel. Feel free to
+ 
+
+00:16:35.280 --> 00:16:38.229 align:start position:0%
+have a Discord channel. Feel free to
+comment<00:16:35.919><c> on</c><00:16:36.479><c> this</c><00:16:36.640><c> video.</c><00:16:37.559><c> I</c><00:16:37.640><c> will</c><00:16:37.799><c> try</c><00:16:38.039><c> to</c>
+
+00:16:38.229 --> 00:16:38.239 align:start position:0%
+comment on this video. I will try to
+ 
+
+00:16:38.239 --> 00:16:41.229 align:start position:0%
+comment on this video. I will try to
+answer<00:16:38.760><c> as</c><00:16:38.919><c> much</c><00:16:39.160><c> as</c><00:16:39.239><c> possible.</c><00:16:40.320><c> And</c><00:16:40.719><c> have</c><00:16:40.919><c> fun</c>
+
+00:16:41.229 --> 00:16:41.239 align:start position:0%
+answer as much as possible. And have fun
+ 
+
+00:16:41.239 --> 00:16:44.679 align:start position:0%
+answer as much as possible. And have fun
+with<00:16:41.400><c> cute</c><00:16:41.640><c> bridge</c><00:16:41.960><c> for</c><00:16:42.119><c> Rust.</c>
+

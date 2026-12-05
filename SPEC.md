@@ -13,7 +13,7 @@ A native Signal desktop client with Telegram Desktop's speed and feel.
   your own backups.
 - Linux, macOS and Windows. **Installs in seconds, with no compiling:** Flatpak and
   **AUR, always**.
-- Open source, **AGPL-3.0** (forced by libsignal; chosen by Nico 05/12/2026). No CLA or copyright assignment, so the project can never be relicensed as closed source.
+- Open source, **AGPL-3.0-only** (forced by libsignal; chosen by Nico 05/12/2026; `-only` to match presage). No CLA or copyright assignment, so the project can never be relicensed as closed source.
 
 ## Not in v1
 
@@ -43,11 +43,16 @@ payments, registering as a primary device, group admin, sticker creator.
 crates/lunfa-core   Rust only, no Qt: Signal backend, accounts, app database, keyring, startup
 crates/lunfa-cli    headless client on the core: link, send, receive, import, backup, --diagnose
 crates/lunfa-qt     the only crate that knows the Qt binding: a few facade objects and models
-qml/                  the UI; talks only to the facades
+crates/lunfa-qt/src/qml/   the UI; talks only to the facades
+xtask               repo checks: layer rules, generated docs, offscreen smoke run
 ```
 
 - **Core API:** a `Command` enum goes in, an `Event` enum comes out, and read queries
-  return plain structs. The core runs on its own tokio runtime.
+  return plain structs. The core runs on its own thread (tokio `LocalSet`).
+- **Every action is a `Command`.** The UI has no private path into the core. `lunfa-cli
+  session` takes any command as a JSON line, and the MCP server will wrap the same
+  dispatch, so agents and CI can check everything the UI can do. The list is generated:
+  `docs/commands.md`.
 - **Accounts:** one `Account` per Signal account, each with its own linked device,
   databases and keyring entry. They all run at once and share the UI, an account
   switcher, the tray and notifications.

@@ -263,7 +263,15 @@ fn smoke(screenshot: &Path) -> Result<()> {
         exe.display(),
         shot.display()
     ));
-    let mut child = Command::new(&exe)
+    let mut cmd = Command::new(&exe);
+    if cfg!(windows) && std::env::var_os("QT_QPA_FONTDIR").is_none() {
+        // The offscreen platform has its own font database, which looks in Qt's lib/fonts
+        // (empty: Qt ships no fonts) instead of the system fonts. A real window uses
+        // DirectWrite and is unaffected; this is only for the offscreen run.
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        cmd.env("QT_QPA_FONTDIR", Path::new(&windir).join("Fonts"));
+    }
+    let mut child = cmd
         .arg("--screenshot")
         .arg(&shot)
         .env("QT_QPA_PLATFORM", "offscreen")
@@ -327,7 +335,8 @@ fn smoke(screenshot: &Path) -> Result<()> {
 }
 
 /// QML warnings and errors in the app's stderr. Production QML has no console.log, so any
-/// `qml:` line is a problem too.
+/// `qml:` line is a problem too. Font database warnings count: without fonts the window
+/// renders boxes instead of text and still "works" (seen on Windows CI, 05/12/2026).
 fn qml_problems(stderr: &str) -> Vec<String> {
     stderr
         .lines()
@@ -336,6 +345,7 @@ fn qml_problems(stderr: &str) -> Vec<String> {
                 || l.trim_start().starts_with("qml:")
                 || l.contains("QQmlApplicationEngine failed")
                 || l.contains("<Unknown File>")
+                || l.contains("QFontDatabase")
         })
         .map(|l| format!("QML problem: {l}"))
         .collect()
@@ -354,6 +364,12 @@ mod tests {
         let log = "INFO core started\nqrc:/qt/qml/Lunfa/Main.qml:12:5: ReferenceError: x is not defined\nqml: hi\n";
         assert_eq!(qml_problems(log).len(), 2);
         assert!(qml_problems("INFO core started\n").is_empty());
+        let no_fonts = "QFontDatabase: Cannot find font directory D:/Qt/lib/fonts.\n";
+        assert_eq!(
+            qml_problems(no_fonts).len(),
+            1,
+            "missing fonts must fail the smoke run"
+        );
     }
 
     #[test]

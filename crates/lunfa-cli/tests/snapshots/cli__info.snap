@@ -1,0 +1,7 @@
+---
+source: crates/lunfa-cli/tests/cli.rs
+expression: "run(&[\"info\"], \"\")"
+---
+lunfa-cli 0.1.0
+core 0.1.0, protocol 1
+backend: fake (no Signal connection)

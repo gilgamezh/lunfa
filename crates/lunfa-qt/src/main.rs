@@ -1,0 +1,171 @@
+//! `lunfa`: the desktop app.
+//!
+//! Startup follows qtbridge's `apps/host_monitor/src/main.rs` (thread handles) and
+//! `apps/color_palette/src/main.rs` (QML embedded as Qt resources), at qtbridge-rust
+//! b6c0d91, with one change from research/qt-bridges-best-practices.md §5: the core runs
+//! on its own thread, outside every QML object, and events reach the UI in batches.
+
+mod hub;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use lunfa_core::{Core, Event, FakeBackend};
+use qtbridge::qtbridge_type_lib::QString;
+use qtbridge::{QApp, QmlObject, include_bytes_qml};
+use tokio::sync::mpsc;
+
+use crate::hub::UiHub;
+
+/// The most events handed to the UI in one Qt-thread call.
+const MAX_BATCH: usize = 256;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "lunfa",
+    version,
+    about = "Lunfa, an unofficial Signal desktop client"
+)]
+struct Args {
+    /// Render the window once, save it as a PNG at this path, and quit.
+    /// Use with QT_QPA_PLATFORM=offscreen to run without a display.
+    #[arg(long, value_name = "PATH")]
+    screenshot: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    init_logging();
+    let args = Args::parse();
+    match run(&args) {
+        Ok(code) => code,
+        Err(err) => {
+            tracing::error!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Logs go to stderr. Filter with `LUNFA_LOG`.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .init();
+}
+
+fn run(args: &Args) -> Result<ExitCode> {
+    let (core, events) = Core::spawn(FakeBackend::new).context("could not start the core")?;
+
+    let mut app = QApp::new();
+    app.application_name("Lunfa");
+
+    let hub = Rc::new(RefCell::new(UiHub::new(core.sender())));
+    UiHub::attach_qobject(&hub);
+    let handle = hub.borrow().get_thread_handle();
+
+    let pump = std::thread::Builder::new()
+        .name("lunfa-ui-pump".to_owned())
+        .spawn(move || {
+            pump_events(events, |batch| {
+                handle.invoke_mut(move |hub| hub.apply_events(batch))
+            })
+        })
+        .context("could not start the event pump")?;
+
+    let screenshot = match &args.screenshot {
+        Some(path) => absolute(path)?.display().to_string(),
+        None => String::new(),
+    };
+    app.set_initial_object("hub", Rc::clone(&hub));
+    app.set_initial_property("screenshotPath", &QString::from(screenshot.as_str()));
+    load_main_qml(&mut app)?;
+
+    let code = app.run();
+    tracing::info!(code, "Qt event loop finished");
+
+    core.shutdown().context("the core did not stop cleanly")?;
+    pump.join()
+        .map_err(|_| anyhow::anyhow!("the event pump panicked"))?;
+
+    Ok(match u8::try_from(code) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
+        Err(_) => ExitCode::FAILURE,
+    })
+}
+
+/// Moves core events to the Qt thread: waits for one, takes whatever else is already
+/// queued, and delivers the batch in one call. Ends when the core stops.
+fn pump_events(mut events: mpsc::Receiver<Event>, deliver: impl Fn(Vec<Event>)) {
+    while let Some(first) = events.blocking_recv() {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            match events.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(_) => break,
+            }
+        }
+        deliver(batch);
+    }
+}
+
+/// Loads `Main.qml`: from disk when `LUNFA_QML_DIR` is set (edit QML without rebuilding,
+/// `make run-dev`), otherwise from the copy embedded in the binary.
+fn load_main_qml(app: &mut QApp) -> Result<()> {
+    if let Some(dir) = std::env::var_os("LUNFA_QML_DIR") {
+        let main = absolute(Path::new(&dir))?.join("Lunfa").join("Main.qml");
+        tracing::info!(path = %main.display(), "loading QML from disk");
+        app.load_qml_from_file(&file_url(&main));
+    } else {
+        // Registers src/qml/** under qrc:/qt/qml/**.
+        include_bytes_qml!("qml", "qt");
+        app.add_import_path("qrc:/qt/qml");
+        app.load_qml_from_file("qrc:/qt/qml/Lunfa/Main.qml");
+    }
+    Ok(())
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("bad path {}", path.display()))
+}
+
+/// `file:///...` for an absolute path, on Unix and Windows.
+fn file_url(path: &Path) -> String {
+    let path = path.display().to_string().replace('\\', "/");
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunfa_core::RequestId;
+    use std::cell::RefCell;
+
+    #[test]
+    fn pump_batches_what_is_queued_and_stops_with_the_core() {
+        let (tx, rx) = mpsc::channel(8);
+        for i in 0..3 {
+            tx.try_send(Event::Pong {
+                request_id: RequestId(i),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let batches = RefCell::new(Vec::new());
+        pump_events(rx, |batch| batches.borrow_mut().push(batch.len()));
+        assert_eq!(batches.into_inner(), vec![3]);
+    }
+
+    #[test]
+    fn file_urls() {
+        assert_eq!(file_url(Path::new("/a/b.qml")), "file:///a/b.qml");
+        assert_eq!(file_url(Path::new(r"C:\a\b.qml")), "file:///C:/a/b.qml");
+    }
+}

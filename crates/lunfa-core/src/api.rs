@@ -1,0 +1,322 @@
+//! The core's whole API: [`Command`]s go in, [`Event`]s come out.
+//!
+//! Every action anyone can take (the Qt UI, `lunfa-cli`, tests, later the MCP server) is a
+//! `Command`. There is no other way in. That is what lets an agent or CI check everything
+//! the UI can do without clicking (see `AGENTS.md`).
+//!
+//! Each command gets exactly one answering event carrying the same [`RequestId`]: its
+//! [`CommandInfo::reply`] on success, or [`Event::Error`]. Events with no request id are
+//! pushed by the core on its own (for example startup progress).
+
+use serde::{Deserialize, Serialize};
+use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
+
+use crate::ids::{AccountId, RequestId};
+
+/// Version of the JSON command protocol. Bump it when a change would break a script or an
+/// agent written against the previous version.
+pub const API_VERSION: u32 = 1;
+
+/// Something the core is asked to do.
+///
+/// On the wire (JSON) the variant name goes in a `type` field, in snake case:
+///
+/// ```
+/// use lunfa_core::{Command, RequestId};
+///
+/// let cmd: Command = serde_json::from_str(r#"{"type":"ping","request_id":7}"#)?;
+/// assert_eq!(cmd, Command::Ping { request_id: RequestId(7) });
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, EnumDiscriminants)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[strum_discriminants(
+    name(CommandKind),
+    derive(Hash, EnumIter, IntoStaticStr, Serialize),
+    strum(serialize_all = "snake_case"),
+    serde(rename_all = "snake_case")
+)]
+pub enum Command {
+    /// Check that the core is alive and answering.
+    Ping {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// Ask for the core's version, protocol version and backend.
+    GetInfo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// Ask where startup is (keyring, database, connection, ...).
+    GetStartupState {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// List the Signal accounts Lunfa has linked.
+    ListAccounts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+}
+
+impl Command {
+    /// The id the answer will carry.
+    #[must_use]
+    pub fn request_id(&self) -> RequestId {
+        match self {
+            Self::Ping { request_id }
+            | Self::GetInfo { request_id }
+            | Self::GetStartupState { request_id }
+            | Self::ListAccounts { request_id } => *request_id,
+        }
+    }
+
+    /// Which command this is.
+    #[must_use]
+    pub fn kind(&self) -> CommandKind {
+        self.into()
+    }
+}
+
+/// Something the core reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, EnumDiscriminants)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[strum_discriminants(
+    name(EventKind),
+    derive(Hash, EnumIter, IntoStaticStr, Serialize),
+    strum(serialize_all = "snake_case"),
+    serde(rename_all = "snake_case")
+)]
+pub enum Event {
+    /// Answer to [`Command::Ping`].
+    Pong {
+        /// From the command.
+        request_id: RequestId,
+    },
+    /// Answer to [`Command::GetInfo`].
+    Info {
+        /// From the command.
+        request_id: RequestId,
+        /// The core's crate version.
+        core_version: String,
+        /// [`API_VERSION`].
+        api_version: u32,
+        /// The backend's name; says plainly when it is not a real Signal connection.
+        backend: String,
+    },
+    /// Where startup is. Answers [`Command::GetStartupState`], and is also pushed with no
+    /// request id whenever the state changes.
+    StartupState {
+        /// From the command, or `None` when the core pushed it.
+        request_id: Option<RequestId>,
+        /// The current state.
+        state: StartupState,
+    },
+    /// Answer to [`Command::ListAccounts`].
+    Accounts {
+        /// From the command.
+        request_id: RequestId,
+        /// Every linked account, in a stable order.
+        accounts: Vec<AccountSummary>,
+    },
+    /// A command failed, or a line could not be read as a command.
+    Error {
+        /// From the command, when it could be read.
+        request_id: Option<RequestId>,
+        /// What kind of failure, for code to match on.
+        code: ErrorCode,
+        /// For people. Never contains secrets or message content.
+        message: String,
+    },
+}
+
+impl Event {
+    /// The request this event answers, if any.
+    #[must_use]
+    pub fn request_id(&self) -> Option<RequestId> {
+        match self {
+            Self::Pong { request_id }
+            | Self::Info { request_id, .. }
+            | Self::Accounts { request_id, .. } => Some(*request_id),
+            Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
+        }
+    }
+
+    /// Which event this is.
+    #[must_use]
+    pub fn kind(&self) -> EventKind {
+        self.into()
+    }
+}
+
+/// The startup steps from `SPEC.md` ("Startup"), in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum StartupState {
+    /// The core thread is up; the backend is not yet.
+    Starting,
+    /// Reading the database key from the OS keyring.
+    Keyring,
+    /// Opening the encrypted database.
+    OpenDatabase,
+    /// Showing the UI from the database, before the network.
+    ShowCachedUi,
+    /// Connecting to Signal.
+    Connect,
+    /// Receiving what arrived while Lunfa was closed.
+    DrainQueue,
+    /// Everything is up.
+    Ready,
+}
+
+impl StartupState {
+    /// The snake-case name, as used on the wire.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// One linked account, as listed by [`Command::ListAccounts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    /// Lunfa's local id for it.
+    pub id: AccountId,
+}
+
+/// Why a command failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ErrorCode {
+    /// The input was not a valid command.
+    InvalidCommand,
+    /// The input was longer than [`crate::session::MAX_LINE_BYTES`].
+    TooLarge,
+    /// The core's queue is full; try again.
+    Busy,
+    /// The core is shutting down or gone.
+    Unavailable,
+    /// The Signal backend reported a failure.
+    Backend,
+}
+
+/// What the registry says about one command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandInfo {
+    /// Which command.
+    pub kind: CommandKind,
+    /// The wire name (the JSON `type`).
+    pub name: &'static str,
+    /// One line for people.
+    pub summary: &'static str,
+    /// The event that answers it on success. Any command can get [`Event::Error`] instead.
+    pub reply: EventKind,
+}
+
+impl CommandKind {
+    /// The registry entry for this command. The match is exhaustive, so a new command does
+    /// not compile until it has one.
+    #[must_use]
+    pub fn info(self) -> CommandInfo {
+        let (summary, reply) = match self {
+            Self::Ping => (
+                "Check that the core is alive and answering.",
+                EventKind::Pong,
+            ),
+            Self::GetInfo => (
+                "Ask for the core's version, protocol version and backend.",
+                EventKind::Info,
+            ),
+            Self::GetStartupState => (
+                "Ask where startup is (keyring, database, connection, ...).",
+                EventKind::StartupState,
+            ),
+            Self::ListAccounts => (
+                "List the Signal accounts Lunfa has linked.",
+                EventKind::Accounts,
+            ),
+        };
+        CommandInfo {
+            kind: self,
+            name: self.into(),
+            summary,
+            reply,
+        }
+    }
+
+    /// A valid example of this command, for docs and tests.
+    #[must_use]
+    pub fn example(self, request_id: RequestId) -> Command {
+        match self {
+            Self::Ping => Command::Ping { request_id },
+            Self::GetInfo => Command::GetInfo { request_id },
+            Self::GetStartupState => Command::GetStartupState { request_id },
+            Self::ListAccounts => Command::ListAccounts { request_id },
+        }
+    }
+}
+
+impl EventKind {
+    /// The wire name (the JSON `type`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// Every command, in declaration order.
+pub fn registry() -> impl Iterator<Item = CommandInfo> {
+    CommandKind::iter().map(CommandKind::info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_command_kind_is_in_the_registry_once() {
+        let names: Vec<_> = registry().map(|info| info.name).collect();
+        let unique: HashSet<_> = names.iter().collect();
+        assert_eq!(names.len(), unique.len(), "duplicate names: {names:?}");
+        for kind in CommandKind::iter() {
+            assert!(registry().any(|info| info.kind == kind), "{kind:?} missing");
+        }
+    }
+
+    #[test]
+    fn examples_match_their_kind_and_round_trip_through_json() {
+        for info in registry() {
+            let example = info.kind.example(RequestId(42));
+            assert_eq!(example.kind(), info.kind);
+            assert_eq!(example.request_id(), RequestId(42));
+
+            let json = serde_json::to_value(&example).unwrap();
+            assert_eq!(json["type"], info.name, "wire name must match the registry");
+            let back: Command = serde_json::from_value(json).unwrap();
+            assert_eq!(back, example);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let res = serde_json::from_str::<Command>(r#"{"type":"ping","request_id":1,"x":2}"#);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn event_request_ids() {
+        let ev = Event::StartupState {
+            request_id: None,
+            state: StartupState::Ready,
+        };
+        assert_eq!(ev.request_id(), None);
+        assert_eq!(ev.kind(), EventKind::StartupState);
+        let ev = Event::Pong {
+            request_id: RequestId(3),
+        };
+        assert_eq!(ev.request_id(), Some(RequestId(3)));
+    }
+}

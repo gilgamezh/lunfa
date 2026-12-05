@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e9203b8cbe71f9fdd6aa7901ad456d79109e8877e805bcfa83a993b3820a4dc5 # shrinks to kind = Ping, id = 10343335265613113047, failing = false

@@ -169,6 +169,22 @@ an **MCP server** all call the same commands.
     sends are an explicit opt-in, limited to chosen chats and rate-limited.
   - No bulk sends, and never to new contacts (also Signal's rules: no spam tooling).
   - Never expose view-once or disappearing messages.
+- **Throttling and limits (Nico, 05/12/2026).** Agents get budgets, not open access:
+  - **Sends:** token bucket per agent session, with low defaults (e.g. 5 a minute,
+    50 a day, 10 a day per chat). Hitting a limit pauses the session and asks the
+    user; it never queues silently.
+  - **Reads:** caps per call and per minute, so a hijacked agent can't dump a whole
+    history. No bulk export through MCP; exports stay a human action.
+  - **Attachments** aren't exposed or forwarded unless the grant says so.
+  - **Grants are narrow and expire:** a chat allow-list, and they end after a set
+    time or when signaal closes.
+  - **Taint check:** sending into a chat right after reading untrusted text from
+    another chat, or sending links or attachments, always needs a click to confirm.
+  - **Out of reach for agents:** settings, linking devices, safety numbers, blocking,
+    and contact or group changes.
+  - **Transport:** stdio first; loopback only with a per-client token; never on a
+    network interface.
+  - **Kill switch:** one click, or a shortcut, drops every agent connection.
 - **Visible and auditable.**
   - A tray and window indicator shows while an agent is connected.
   - Every tool call is written to an encrypted, local audit log the user can read.

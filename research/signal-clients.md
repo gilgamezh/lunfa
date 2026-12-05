@@ -19,8 +19,8 @@ read from its build files. Stars and dates are as of 05/12/2026.
 | Client | Stack | Backend | Since | ★ | Notes |
 |---|---|---|---|---|---|
 | [Flare](https://gitlab.com/schmiddi-on-mobile/flare) | Rust + GTK4/libadwaita | presage | 2022 | (GitLab) | The most established native client; on Flathub and AUR (`flare`, 9 votes) |
-| [vernam](https://github.com/knpwrs/vernam) | Rust + GPUI | presage | 10/2026 | 3 | 337 commits; the closest to signaal's goal (native, fast, desktop) |
-| [petunia](https://github.com/apothecary103/petunia) | Rust + GPUI | presage | 07/2026 | 2 | 132 commits; GPL-3.0 |
+| [vernam](https://github.com/knpwrs/vernam) | Rust + GPUI | presage (vendored, patched) | 10/2026 | 3 | 337 commits; the closest to signaal's goal, but macOS only; see below |
+| [petunia](https://github.com/apothecary103/petunia) | Rust + GPUI (Zed's look) | presage | 07/2026 | 2 | 132 commits; GPL-3.0; macOS build (Metal, Nix); quiet since 02/08/2026 |
 | [foghorn](https://github.com/foghorn-rs/foghorn) | Rust + Iced | presage | 04/2025 | 26 | 171 commits |
 | [piccione](https://github.com/calibrae/piccione) | Rust + Tauri 2 + Svelte | presage | 05/2026 | 2 | A web view, so not native |
 | [Corvus](https://github.com/ada-h00k/Corvus) | **C++ + Qt** (Breeze) | its own signal-cli fork (`corvus-cli`) | 10/2026 | 5 | 543 commits; encrypted local history; Linux, Windows and macOS |
@@ -90,6 +90,36 @@ read from its build files. Stars and dates are as of 05/12/2026.
     net while testing with a real account.
   - At-rest encryption with a passphrase (`faro encrypt`).
   - Optional Whisper transcription, sent to a remote server only after consent.
+
+## vernam in detail (cloned at 671cd81, 04/12/2026)
+
+- **Who and how:** Ken Powers (knpwrs), AGPL-3.0, 337 commits since 14/10/2026,
+  agent-built (`AGENTS.md`, `CLAUDE.md`). It was called "Signal GPUI", then "Ziggy".
+- **Goal:** parity with Signal Desktop, following Desktop's source file by file.
+- **Already done:**
+  - 1:1 and group calls with screen sharing, through RingRTC.
+  - Stories.
+  - Link-and-sync history import.
+  - Storage Service write-back.
+  - Multiple accounts, each with its own backend thread and encrypted database.
+  - Scheduled messages.
+  - SQLCipher with full-text search.
+  - Reply from a notification, lossless image optimisation, tracking removal from
+    links.
+- **Memory:** 121 MB, against Signal Desktop's 1,038 MB.
+- **Architecture:** `app` (GPUI), `backend` (presage on its own tokio thread, commands
+  and events), `store` (SQLCipher), `calls`, and a **vendored presage and
+  libsignal-service-rs** carrying its own changes (stories, for example).
+- **Limit:** macOS only in practice. The code has 104 `target_os = "macos"` blocks and
+  no Linux or Windows code paths; it uses Keychain and Metal. GPUI itself runs on
+  Linux, so a port is possible.
+- **For signaal:** it's the strongest evidence that the plan is feasible, and the
+  biggest overlap. What it lacks is everything signaal adds:
+  - Linux and Windows.
+  - Flatpak and AUR.
+  - Telegram's UX.
+  - MCP.
+  - Local backups in Signal's format.
 
 ## What this means for signaal
 

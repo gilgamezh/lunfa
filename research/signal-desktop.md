@@ -1,9 +1,9 @@
-# Signal-Desktop: research notes for lunfa
+# Signal-Desktop: research notes for Lunfa
 
 - Source: `github.com/signalapp/Signal-Desktop` at `c1bd1e308ca5339577d55b7380f183ab3040bdcc`
   (v8.40.0-alpha.1, committed 03/12/2026). Shallow clone in `~/code/Signal-Desktop`.
 - Paths are relative to that repo unless a URL is given. Researched 05/12/2026.
-- Licence: AGPL-3.0 (Desktop, libsignal, RingRTC). Anything copied from them makes lunfa AGPL too.
+- Licence: AGPL-3.0 (Desktop, libsignal, RingRTC). Anything copied from them makes Lunfa AGPL too.
 
 ## 1. Architecture
 
@@ -27,7 +27,7 @@
 - Protocol stores are TS classes over SQL (`ts/LibSignalStores.node.ts`, `ts/SignalProtocolStore.preload.ts`).
 - Plain HTTPS still covers groups (`v2/groups*`), storage service (`v1/storage/*`), attachment upload forms,
   profiles, transfer archive and backups (`ts/textsecure/WebAPI.preload.ts`).
-- For lunfa: use libsignal's Rust crates directly, pinned to a git tag (not on crates.io). Its README says
+- For Lunfa: use libsignal's Rust crates directly, pinned to a git tag (not on crates.io). Its README says
   "Use outside of Signal is unsupported" and APIs change "without notice". Latest tag v0.109.1 (04/12/2026).
 
 ### Storage
@@ -142,7 +142,7 @@ Legend: **M** = must-have for v1, **L** = later, **S** = skip for v1.
   - L: calls (1:1, group, call links, screen share) need RingRTC and a WebRTC fork. Big job.
     v1 should show "incoming call, answer on phone", missed calls and call-log sync.
   - S: stories (hide them; respect "stories off"), payments (MobileCoin), donations and badges.
-- Where lunfa can beat Signal (Telegram UX): app passcode, multiple accounts, scheduled/silent sends,
+- Where Lunfa can beat Signal (Telegram UX): app passcode, multiple accounts, scheduled/silent sends,
   search filters, pop-out chats, compact layout, proxy UI. Desktop has none of these.
 
 ## 3. What to keep, and what users complain about
@@ -219,7 +219,7 @@ Legend: **M** = must-have for v1, **L** = later, **S** = skip for v1.
     contact sync broke on `aci_binary` (#437); SPQR link parameters (#415).
   - Molly went 3 months without a release (to 11/2026) and missed Signal's security fixes
     ([AlternativeTo](https://alternativeto.net/news/2026/11/signal-fork-molly-goes-3-months-without-updates-leaving-users-exposed-to-vulnerabilities/)).
-- Consequences for lunfa:
+- Consequences for Lunfa:
   - "signaal" (the old code name) is Dutch for "signal": the LibreSignal case applies. Treat it as a codename. Pick a distinct public name
     before release. Don't use Signal's logo or blue bubble. Say "unofficial, not affiliated with Signal".
   - Send our own user agent (`lunfa/<version>`). Never pose as `Signal-Desktop`: that misrepresents the client,
@@ -227,7 +227,7 @@ Legend: **M** = must-have for v1, **L** = later, **S** = skip for v1.
   - Budget for following libsignal and server changes every few weeks, permanently.
   - The project must be AGPL-3.0 (libsignal is). Qt 6 under LGPL is compatible.
 
-## Top 10 things lunfa must get right
+## Top 10 things Lunfa must get right
 
 1. **ACK only after commit.** Commit ratchet state and plaintext in one transaction before ACKing.
    Process idempotently. Park edits, reactions and deletes that arrive before their target.

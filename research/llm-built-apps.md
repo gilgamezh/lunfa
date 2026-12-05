@@ -84,7 +84,7 @@ into every repo:
   - The clean-room claim hasn't been audited.
   - Funding comes from the parent company's token sales.
 
-## Lessons for lunfa
+## Lessons for Lunfa
 
 1. **Verification is the bottleneck, not writing code.** Invest in oracles first:
    - A test Signal account pair.
@@ -112,7 +112,7 @@ into every repo:
 7. **Don't let issue volume run away.** 7k open issues is a maintenance debt one person
    can't carry. Triage rules and claims matter from day one.
 8. **Licence note:** ArtCraft forbids reading AGPL code because it's permissively
-   licensed. lunfa is AGPL itself, so it can learn from Signal-Desktop, Flare and
+   licensed. Lunfa is AGPL itself, so it can learn from Signal-Desktop, Flare and
    Whisperfish directly.
 
 ## Sources

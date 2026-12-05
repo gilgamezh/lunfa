@@ -1,4 +1,4 @@
-# Rust + Qt/QML stack for lunfa
+# Rust + Qt/QML stack for Lunfa
 
 Research date: 05/12/2026. Repos read (shallow clones in `~/code`): presage, libsignal-service-rs,
 flare, flare-backend, gurk-rs, whisperfish, cxx-qt, qtbridge-rust. One example from each Qt binding
@@ -40,11 +40,11 @@ was built and run here (Arch, Qt 6.12.1).
 ### How often Signal breaks it
 - Flare hotfixes for Signal-side changes in 2026: 01/03 (app would not start), 02/03 (receive loop kept restarting), 09/03 (linking "broken since a few days ago"), 15/10 (sending failed on websocket errors), 05/11 (attachment upload failed).
 - Forced relinks: Flare 0.17.1 (10/2025). gurk has needed several.
-- presage usually has a fix within 1–7 days. A lunfa build a few weeks old may stop working.
+- presage usually has a fix within 1–7 days. A Lunfa build a few weeks old may stop working.
 - So: a daily canary build against presage `main`, and a release path that ships a dependency bump to all three OSes the same day.
 
 ### Licence and policy
-- Everything above is AGPL-3.0, so lunfa must be AGPL-3.0. That is compatible with Qt (LGPL-3/GPL-3), CXX-Qt (MIT/Apache) and Qt Bridges (LGPL-3).
+- Everything above is AGPL-3.0, so Lunfa must be AGPL-3.0. That is compatible with Qt (LGPL-3/GPL-3), CXX-Qt (MIT/Apache) and Qt Bridges (LGPL-3).
 - Publish the source of every binary. The Microsoft Store takes GPL apps (GIMP is there).
 - Signal does not support third-party clients. Flare, gurk, Whisperfish and signal-cli are tolerated, not endorsed.
 
@@ -158,7 +158,7 @@ qml/                 the UI; talks only to the facades
 ### Database
 - Use SQLCipher, as Signal Desktop does. presage-store-sqlite already uses it through sqlx. Build it with `bundled-sqlcipher-custom-crypto` (whisperfish or boxdot rusqlite fork). That removes OpenSSL on Windows and macOS and avoids a clash with BoringSSL if you enable `cdsi`.
 - Plain SQLite plus field encryption is worse: no search on encrypted fields, more code, and plaintext leaks into indexes and the WAL.
-- Two schemas. Keep presage's protocol store as it is. Add lunfa's app store (chats, messages with text, reactions, attachments, FTS5 search, unread counters), fed from backend events.
+- Two schemas. Keep presage's protocol store as it is. Add Lunfa's app store (chats, messages with text, reactions, attachments, FTS5 search, unread counters), fed from backend events.
 - Key: a random 256-bit data key. presage passes it as `PRAGMA key='…'`, so SQLCipher runs PBKDF2 (256,000 iterations) on every open. Upstream a raw-key (`x'…'`) option.
 - Attachments: encrypt at rest with a key derived from the data key, and decrypt in memory in an async image provider. Never write plaintext temp files.
 
@@ -175,7 +175,7 @@ qml/                 the UI; talks only to the facades
 
 ## Gaps and risks
 - History transfer on link is the biggest UX gap against Signal Desktop. libsignal ships `message-backup`; adding the import to presage is a large but valuable upstream contribution.
-- No storage-service write-back: archive, pin and mute set in lunfa will not reach the phone.
+- No storage-service write-back: archive, pin and mute set in Lunfa will not reach the phone.
 - Calls are out of scope for v1. RingRTC needs a WebRTC build.
 - Group admin needs direct libsignal-service-rs calls or upstream work.
 - Signal unlinks idle linked devices, so a clear relink flow is needed (Flare 0.22.7 added one).

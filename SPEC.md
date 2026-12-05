@@ -1,4 +1,4 @@
-# lunfa: design spec
+# Lunfa: design spec
 
 Version 1, 05/12/2026. Short on purpose. The case for the project is in `WHY.md`;
 background and evidence are in `research/`.
@@ -69,7 +69,7 @@ qml/                  the UI; talks only to the facades
 
 - **Two encrypted SQLite databases (SQLCipher) per account:**
   - presage's protocol store, used as presage ships it.
-  - lunfa's own app store: chats, messages with real columns, reactions, attachments,
+  - Lunfa's own app store: chats, messages with real columns, reactions, attachments,
     transcripts, schedules and unread counters, plus full-text search.
 - **The key** is a random 256-bit value, kept in the OS keyring: Secret Service or the
   Secret portal on Linux, Keychain on macOS, Credential Manager on Windows.
@@ -83,22 +83,22 @@ qml/                  the UI; talks only to the facades
 ## History: import and backups
 
 Signal uses one backup format everywhere: Backups.proto frames, used by link-time sync
-and by on-device backups on Android, iOS and Desktop since 09/2026. lunfa has **one
+and by on-device backups on Android, iOS and Desktop since 09/2026. Lunfa has **one
 importer** for that format and feeds it from these sources:
 
 1. **Link & Sync.** At linking, the phone uploads an encrypted archive through Signal's
-   server, and lunfa downloads and imports it. That brings all text plus the last 45
+   server, and Lunfa downloads and imports it. That brings all text plus the last 45
    days of media. presage can't do this yet (issue #396): build it with libsignal and
    offer it upstream.
 2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
-   by lunfa itself. Media sits in a separate, deduplicated folder.
+   by Lunfa itself. Media sits in a separate, deduplicated folder.
 3. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
    only during a phone's first-time setup. Re-check when that changes.
 
 How imports work:
 - **Merge, never duplicate.** A message's identity is (author, sent timestamp). A later
   import only fills gaps.
-- **Backups lunfa writes:** scheduled, encrypted, in Signal's on-device format, with
+- **Backups Lunfa writes:** scheduled, encrypted, in Signal's on-device format, with
   rotation (keep the last N).
   - Every backup is checked with libsignal's backup validator before it's kept, so the
     official apps can restore it.
@@ -115,12 +115,12 @@ How imports work:
 
 ## Scheduled and quiet sends
 
-- **Scheduled sends.** Signal's servers can't hold scheduled messages, so lunfa sends
+- **Scheduled sends.** Signal's servers can't hold scheduled messages, so Lunfa sends
   them only while it's running.
   - A send missed while the app was closed asks at the next start: send now, edit or
     drop.
   - Schedules are stored encrypted, per account.
-  - Later: a headless lunfa on an always-on machine could fire them.
+  - Later: a headless Lunfa on an always-on machine could fire them.
 - **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
   lever is the `urgent=false` delivery hint, which delays the recipient's notification
   instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
@@ -128,7 +128,7 @@ How imports work:
 
 ## Voice-to-text and AI (opt-in)
 
-- **Voice-note transcription** is Telegram Premium's headline feature; lunfa includes
+- **Voice-note transcription** is Telegram Premium's headline feature; Lunfa includes
   it free.
 - **Engines, in order:**
   1. Local **whisper.cpp**, the default. The model downloads on first use, and the size
@@ -148,12 +148,12 @@ How imports work:
   - Results are stored encrypted and deleted with their message, and anything processed
     in the cloud carries a visible marker.
 
-## MCP: let your own AI agents use lunfa (Nico's idea, 05/12/2026)
+## MCP: let your own AI agents use Lunfa (Nico's idea, 05/12/2026)
 
 Following ArtCraft: every action is a registered command, and the UI, `lunfa-cli` and
 an **MCP server** all call the same commands.
 
-- **Off by default.** It runs only while lunfa is open, or headless through
+- **Off by default.** It runs only while Lunfa is open, or headless through
   `lunfa-cli mcp`. It's local only: stdio, or loopback with a token.
 - **An AI-safety layer with role-based access (Nico, 05/12/2026).** Every MCP call goes
   through one policy engine in `lunfa-core`, never around it.
@@ -186,7 +186,7 @@ an **MCP server** all call the same commands.
     history. No bulk export through MCP; exports stay a human action.
   - **Attachments** aren't exposed or forwarded unless the grant says so.
   - **Grants are narrow and expire:** a chat allow-list, and they end after a set
-    time or when lunfa closes.
+    time or when Lunfa closes.
   - **Taint check:** sending into a chat right after reading untrusted text from
     another chat, or sending links or attachments, always needs a click to confirm.
   - **Out of reach for agents:** settings, linking devices, safety numbers, blocking,
@@ -203,7 +203,7 @@ an **MCP server** all call the same commands.
 
 ## Telegram Premium features, free
 
-All of these run on the client, so lunfa can offer them to everyone:
+All of these run on the client, so Lunfa can offer them to everyone:
 - Voice-to-text and translation.
 - Advanced chat management: a default folder, auto-archive, and tidy message requests.
 - Message tags and folder tags.

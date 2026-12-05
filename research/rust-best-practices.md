@@ -1,6 +1,6 @@
-# Rust best practices for lunfa
+# Rust best practices for Lunfa
 
-What the Rust community treats as MUST-follow, applied to lunfa: a Rust workspace
+What the Rust community treats as MUST-follow, applied to Lunfa: a Rust workspace
 (`lunfa-core` with tokio + presage + SQLCipher, `lunfa-cli`, `lunfa-qt` with CXX-Qt)
 and a QML UI. Written for an owner new to Rust who will write much of the code with an
 LLM, so each section also lists the mistakes LLM-written Rust makes most often.
@@ -35,13 +35,13 @@ subtle 2.6.1, rand 0.10.4, keyring 4.2.0, cxx-qt 0.10.0.
   **unstable**: rustfmt on stable ignores them. [rustfmt Configurations.md](https://github.com/rust-lang/rustfmt/blob/main/Configurations.md)
 - Both have an `AGENTS.md` asking for short PR descriptions with upstream links. Follow it
   when sending patches upstream.
-- **Consequences for lunfa (MUST):**
+- **Consequences for Lunfa (MUST):**
   - Copy presage's `[patch.crates-io]` entries and the `libcrux-ml-kem` profile into
-    lunfa's **root** `Cargo.toml`. Cargo ignores `[patch]` and `[profile]` in dependencies.
+    Lunfa's **root** `Cargo.toml`. Cargo ignores `[patch]` and `[profile]` in dependencies.
     Why: without them the SQLCipher build or PQXDH decryption breaks. [Cargo: patch](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section), [profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides)
   - Set `rust-version` to at least 1.93.1 (libsignal's MSRV). Why: lower is a lie. [Cargo: rust-version](https://doc.rust-lang.org/cargo/reference/rust-version.html)
   - Pin presage by git `rev`, not branch. Why: reproducible builds; a branch moves under you. [Cargo: git deps](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#specifying-dependencies-from-git-repositories)
-  - Git dependencies mean lunfa crates cannot go to crates.io. Mark them `publish = false`. [Cargo: publish](https://doc.rust-lang.org/cargo/reference/manifest.html#the-publish-field)
+  - Git dependencies mean Lunfa crates cannot go to crates.io. Mark them `publish = false`. [Cargo: publish](https://doc.rust-lang.org/cargo/reference/manifest.html#the-publish-field)
   - Never commit a `[patch]` to a local path (presage says so in its Cargo.toml).
 
 ## 1. Workspace and Cargo
@@ -199,7 +199,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - Use `tracing` in all crates; only binaries install a subscriber (`tracing-subscriber` + `EnvFilter`). Why: libraries must not decide output. [tracing](https://docs.rs/tracing), [tracing-subscriber](https://docs.rs/tracing-subscriber)
 - Never log message bodies, phone numbers, contact names, keys, tokens or attachment URLs. Log IDs (hashed if needed). Why: logs leak and get pasted into bug reports.
 - Use `#[instrument(skip_all, fields(...))]` and add fields deliberately. Why: plain `#[instrument]` records every argument as a span field (via `Debug` if not a `Value`), secrets included. [tracing: instrument skip](https://docs.rs/tracing/latest/tracing/attr.instrument.html)
-- Default level `info` for lunfa, `warn` for dependencies. No `println!` outside `lunfa-cli` output.
+- Default level `info` for Lunfa, `warn` for dependencies. No `println!` outside `lunfa-cli` output.
 - LLM traps: `println!("{:?}", msg)` debugging left in; `log` and `tracing` mixed; `#[instrument]` on functions taking a key.
 
 ## 9. Testing
@@ -230,7 +230,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - Run `cargo semver-checks` before releasing a library crate. Unpublished crates need `--baseline-rev <git tag>` (crates.io is the default baseline). [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks)
 - Keep a `CHANGELOG.md` (Keep a Changelog format), tagged releases, reproducible builds from `--locked`. [Keep a Changelog](https://keepachangelog.com/)
 - AGPL: every file or the crate declares `license = "AGPL-3.0-or-later"` (SPDX); ship the license and source offer; check dependency licenses with cargo-deny. [SPDX](https://spdx.org/licenses/AGPL-3.0-or-later.html), [Cargo: license](https://doc.rust-lang.org/cargo/reference/manifest.html#the-license-and-license-file-fields)
-- Note: presage and libsignal-service are `AGPL-3.0-only`. Pick lunfa's licence so it is compatible (`-only` or `-or-later` both combine with `-only` deps, but the combined work is effectively AGPL-3.0).
+- Note: presage and libsignal-service are `AGPL-3.0-only`. Pick Lunfa's licence so it is compatible (`-only` or `-or-later` both combine with `-only` deps, but the combined work is effectively AGPL-3.0).
 - Sign release tags and artifacts; publish checksums. **[unverified: general practice]**
 
 ## 12. CI checklist (every PR, all required to merge)

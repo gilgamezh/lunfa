@@ -12,14 +12,14 @@ read from its build files. Stars and dates are as of 05/12/2026.
   clients. Everyone patches the same gaps alone, which is the real waste in this
   ecosystem.
 - **Two Qt clients already exist,** and four native desktop clients overlap with
-  signaal.
+  lunfa.
 
 ## Desktop GUI clients
 
 | Client | Stack | Backend | Since | ★ | Notes |
 |---|---|---|---|---|---|
 | [Flare](https://gitlab.com/schmiddi-on-mobile/flare) | Rust + GTK4/libadwaita | presage | 2022 | (GitLab) | The most established native client; on Flathub and AUR (`flare`, 9 votes) |
-| [vernam](https://github.com/knpwrs/vernam) | Rust + GPUI | presage (vendored, patched) | 10/2026 | 3 | 337 commits; the closest to signaal's goal, but macOS only; see below |
+| [vernam](https://github.com/knpwrs/vernam) | Rust + GPUI | presage (vendored, patched) | 10/2026 | 3 | 337 commits; the closest to lunfa's goal, but macOS only; see below |
 | [petunia](https://github.com/apothecary103/petunia) | Rust + GPUI (Zed's look) | presage | 07/2026 | 2 | 132 commits; GPL-3.0; macOS build (Metal, Nix); quiet since 02/08/2026 |
 | [foghorn](https://github.com/foghorn-rs/foghorn) | Rust + Iced | presage | 04/2025 | 26 | 171 commits |
 | [piccione](https://github.com/calibrae/piccione) | Rust + Tauri 2 + Svelte | presage | 05/2026 | 2 | A web view, so not native |
@@ -113,15 +113,15 @@ read from its build files. Stars and dates are as of 05/12/2026.
 - **Limit:** macOS only in practice. The code has 104 `target_os = "macos"` blocks and
   no Linux or Windows code paths; it uses Keychain and Metal. GPUI itself runs on
   Linux, so a port is possible.
-- **For signaal:** it's the strongest evidence that the plan is feasible, and the
-  biggest overlap. What it lacks is everything signaal adds:
+- **For lunfa:** it's the strongest evidence that the plan is feasible, and the
+  biggest overlap. What it lacks is everything lunfa adds:
   - Linux and Windows.
   - Flatpak and AUR.
   - Telegram's UX.
   - MCP.
   - Local backups in Signal's format.
 
-## What this means for signaal
+## What this means for lunfa
 
 1. **The niche is still open but narrowing.**
    - Nobody ships a Telegram-style Qt/QML desktop client with multiple accounts,

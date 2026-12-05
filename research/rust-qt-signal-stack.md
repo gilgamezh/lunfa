@@ -1,4 +1,4 @@
-# Rust + Qt/QML stack for signaal
+# Rust + Qt/QML stack for lunfa
 
 Research date: 05/12/2026. Repos read (shallow clones in `~/code`): presage, libsignal-service-rs,
 flare, flare-backend, gurk-rs, whisperfish, cxx-qt, qtbridge-rust. One example from each Qt binding
@@ -40,11 +40,11 @@ was built and run here (Arch, Qt 6.12.1).
 ### How often Signal breaks it
 - Flare hotfixes for Signal-side changes in 2026: 01/03 (app would not start), 02/03 (receive loop kept restarting), 09/03 (linking "broken since a few days ago"), 15/10 (sending failed on websocket errors), 05/11 (attachment upload failed).
 - Forced relinks: Flare 0.17.1 (10/2025). gurk has needed several.
-- presage usually has a fix within 1–7 days. A signaal build a few weeks old may stop working.
+- presage usually has a fix within 1–7 days. A lunfa build a few weeks old may stop working.
 - So: a daily canary build against presage `main`, and a release path that ships a dependency bump to all three OSes the same day.
 
 ### Licence and policy
-- Everything above is AGPL-3.0, so signaal must be AGPL-3.0. That is compatible with Qt (LGPL-3/GPL-3), CXX-Qt (MIT/Apache) and Qt Bridges (LGPL-3).
+- Everything above is AGPL-3.0, so lunfa must be AGPL-3.0. That is compatible with Qt (LGPL-3/GPL-3), CXX-Qt (MIT/Apache) and Qt Bridges (LGPL-3).
 - Publish the source of every binary. The Microsoft Store takes GPL apps (GIMP is there).
 - Signal does not support third-party clients. Flare, gurk, Whisperfish and signal-cli are tolerated, not endorsed.
 
@@ -56,7 +56,7 @@ was built and run here (Arch, Qt 6.12.1).
   - `fmanager`: a `Manager` loop calls your `SignalClient` trait (setup choice, QR code, `queue_empty`, `on_message`). A cloneable `ManagerHandle` sends messages and fetches attachments.
   - `fstore`: wraps the presage store; a relational store is planned. `flare-repl` is a CLI example.
 - It blocks sending before `queue_empty` and documents presage's other gotchas (hold notifications until then: the message may already be read on the phone).
-- It is UI-agnostic, which makes it the most reusable piece for signaal. Risk: one maintainer wrote 99 of the last 100 commits.
+- It is UI-agnostic, which makes it the most reusable piece for lunfa. Risk: one maintainer wrote 99 of the last 100 commits.
 - The hang: `src/backend/manager.rs` calls oo7 `Keyring::new()`, `unlock()`, `search_items()` and `create_item()` with no timeout. A Secret Service that never answers blocks setup forever.
 - Flathub build: a release tarball with vendored crates (no network), a protobuf module for `protoc`, GNOME 50 runtime + rust-stable. The app is a 15 MB download.
 
@@ -113,15 +113,15 @@ was built and run here (Arch, Qt 6.12.1).
 
 ### Keep it swappable
 ```
-crates/signaal-core  pure Rust, no Qt: flare-backend/presage, app DB, keyring, startup state machine
-crates/signaal-cli   headless client on the core (link, send, receive, --diagnose)
-crates/signaal-qt    the only crate that knows the binding: 5-6 facade QObjects and models
+crates/lunfa-core  pure Rust, no Qt: flare-backend/presage, app DB, keyring, startup state machine
+crates/lunfa-cli   headless client on the core (link, send, receive, --diagnose)
+crates/lunfa-qt    the only crate that knows the binding: 5-6 facade QObjects and models
 qml/                 the UI; talks only to the facades
 ```
 - Core API: a `Command` enum in (mpsc), an `Event` enum out (broadcast), and read queries that return plain structs.
 - Facades: `App` (startup phase, errors), `ChatList`, `Timeline` (one per open chat), `Composer`, `Media` (image provider), `Settings`.
-- Rules: no Qt types outside `signaal-qt`, and no logic inside it. camelCase names in QML (`#[cxx_name]` or `ConvertToCamelCase`). One QML contract file lists names, roles and signals.
-- Switching binding then means rewriting `signaal-qt` only. QML and the core stay as they are.
+- Rules: no Qt types outside `lunfa-qt`, and no logic inside it. camelCase names in QML (`#[cxx_name]` or `ConvertToCamelCase`). One QML contract file lists names, roles and signals.
+- Switching binding then means rewriting `lunfa-qt` only. QML and the core stay as they are.
 
 ## 4. Packaging and CI
 
@@ -133,11 +133,11 @@ qml/                 the UI; talks only to the facades
 - finish-args: `--share=network --share=ipc --socket=wayland --socket=fallback-x11 --device=dri --socket=pulseaudio`. Notifications and file dialogs go through portals. Add `--talk-name=org.freedesktop.secrets` only for the host keyring fallback. The tray needs `--talk-name=org.kde.StatusNotifierWatcher`.
 - Flathub rules that bite:
   - The app ID must match a domain you control. `io.gilgamezh.<App>` needs gilgamezh.io and a `.well-known` token; a GitHub-hosted project otherwise "must use" `io.github.gilgamezh.<App>`.
-  - Names "must not violate any trademarks" and must not imply affiliation (a WhatsApp client "cannot have WhatsApp in its name"). The README already treats "signaal" as a code name only; pick the real name before submitting.
+  - Names "must not violate any trademarks" and must not imply affiliation (a WhatsApp client "cannot have WhatsApp in its name"). The README treated "signaal" as a code name only; the real name, Lunfa, was picked on 05/12/2026.
   - No network during the build. Users still get prebuilt binaries.
 
 ### macOS
-- `macdeployqt signaal.app -qmldir=qml`, Developer ID signing with the hardened runtime, `xcrun notarytool submit --wait`, `xcrun stapler staple`, then a DMG. This needs the Apple Developer Program (99 USD a year).
+- `macdeployqt lunfa.app -qmldir=qml`, Developer ID signing with the hardened runtime, `xcrun notarytool submit --wait`, `xcrun stapler staple`, then a DMG. This needs the Apple Developer Program (99 USD a year).
 - Without notarization, macOS 15+ sends users to System Settings to open the app. Homebrew planned to disable casks that fail Gatekeeper from 01/09/2026.
 - Build arm64 first; Intel is optional.
 - Signal hotfixes need auto-update: Sparkle, or Velopack (a Rust crate plus the `vpk` .NET tool; all three OSes; delta updates).
@@ -151,14 +151,14 @@ qml/                 the UI; talks only to the facades
 - Linux: container `ghcr.io/flathub-infra/flatpak-github-actions:kde-6.11` with `flathub-infra/flatpak-github-actions/flatpak-builder`, producing a `.flatpak` artifact per PR. Releases go through a PR to the `flathub/<app-id>` repo.
 - macOS (`macos-15`) and Windows: `jurplel/install-qt-action` (Qt 6.12 LTS), `Swatinem/rust-cache` and `arduino/setup-protoc`, then deploy, sign, notarize or pack.
 - Secrets: an App Store Connect API key, the Developer ID `.p12`, and Partner Center credentials for the `msstore` CLI.
-- A scheduled job builds against presage `main` daily and runs `signaal-cli`, so Signal breakage shows up before users report it.
+- A scheduled job builds against presage `main` daily and runs `lunfa-cli`, so Signal breakage shows up before users report it.
 
 ## 5. Storage and keyring
 
 ### Database
 - Use SQLCipher, as Signal Desktop does. presage-store-sqlite already uses it through sqlx. Build it with `bundled-sqlcipher-custom-crypto` (whisperfish or boxdot rusqlite fork). That removes OpenSSL on Windows and macOS and avoids a clash with BoringSSL if you enable `cdsi`.
 - Plain SQLite plus field encryption is worse: no search on encrypted fields, more code, and plaintext leaks into indexes and the WAL.
-- Two schemas. Keep presage's protocol store as it is. Add signaal's app store (chats, messages with text, reactions, attachments, FTS5 search, unread counters), fed from backend events.
+- Two schemas. Keep presage's protocol store as it is. Add lunfa's app store (chats, messages with text, reactions, attachments, FTS5 search, unread counters), fed from backend events.
 - Key: a random 256-bit data key. presage passes it as `PRAGMA key='…'`, so SQLCipher runs PBKDF2 (256,000 iterations) on every open. Upstream a raw-key (`x'…'`) option.
 - Attachments: encrypt at rest with a key derived from the data key, and decrypt in memory in an async image provider. Never write plaintext temp files.
 
@@ -171,11 +171,11 @@ qml/                 the UI; talks only to the facades
 - Every keyring call runs off the UI thread inside `tokio::time::timeout` (5 s, or 60 s when an unlock prompt is expected).
 - Linux pre-flight: does `org.freedesktop.secrets` have an owner? Does `ReadAlias("default")` return `/`? That second case is KeePassXC with no exposed group. Say it plainly: "KeePassXC exposes no group. Enable one in Database Settings → Secret Service Integration, or use a passphrase."
 - Startup is a visible state machine: keyring → open DB → connect → drain queue → ready. Each step shows elapsed time, the last log line, and actions (Retry, Use passphrase, Show log). No spinner without a timeout.
-- `signaal-cli --diagnose` runs the same checks without a UI.
+- `lunfa-cli --diagnose` runs the same checks without a UI.
 
 ## Gaps and risks
 - History transfer on link is the biggest UX gap against Signal Desktop. libsignal ships `message-backup`; adding the import to presage is a large but valuable upstream contribution.
-- No storage-service write-back: archive, pin and mute set in signaal will not reach the phone.
+- No storage-service write-back: archive, pin and mute set in lunfa will not reach the phone.
 - Calls are out of scope for v1. RingRTC needs a WebRTC build.
 - Group admin needs direct libsignal-service-rs calls or upstream work.
 - Signal unlinks idle linked devices, so a clear relink flow is needed (Flare 0.22.7 added one).
@@ -191,10 +191,10 @@ qml/                 the UI; talks only to the facades
 ## Recommended v1 stack
 - **Protocol**: libsignal via libsignal-service-rs, at the rev presage pins.
 - **Signal client**: presage + presage-store-sqlite, driven through flare-backend (pinned rev).
-- **Core**: `signaal-core` crate: tokio on a backend thread, `Command`/`Event` channels, startup state machine.
+- **Core**: `lunfa-core` crate: tokio on a backend thread, `Command`/`Event` channels, startup state machine.
 - **App data**: SQLCipher (sqlx, custom-crypto build) with an own relational schema and FTS5.
 - **Secrets**: oo7 on Linux, keyring-core native stores on macOS and Windows, passphrase fallback, timeouts everywhere.
-- **UI binding**: CXX-Qt 0.10 in a thin `signaal-qt` crate; revisit Qt Bridges at 1.0.
+- **UI binding**: CXX-Qt 0.10 in a thin `lunfa-qt` crate; revisit Qt Bridges at 1.0.
 - **UI**: Qt Quick/QML on Qt 6.11+ (6.12 LTS on macOS and Windows); no Widgets.
 - **Linux**: Flathub, `org.kde.Platform//6.11` + rust-stable, vendored cargo tarball.
 - **macOS**: arm64 `.app` via macdeployqt, Developer ID + notarized DMG, Sparkle or Velopack updates.

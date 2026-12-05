@@ -1,4 +1,4 @@
-# signaal: design spec
+# lunfa: design spec
 
 Version 1, 05/12/2026. Short on purpose. The case for the project is in `WHY.md`;
 background and evidence are in `research/`.
@@ -40,9 +40,9 @@ payments, registering as a primary device, group admin, sticker creator.
 ## Architecture
 
 ```
-crates/signaal-core   Rust only, no Qt: Signal backend, accounts, app database, keyring, startup
-crates/signaal-cli    headless client on the core: link, send, receive, import, backup, --diagnose
-crates/signaal-qt     the only crate that knows the Qt binding: a few facade objects and models
+crates/lunfa-core   Rust only, no Qt: Signal backend, accounts, app database, keyring, startup
+crates/lunfa-cli    headless client on the core: link, send, receive, import, backup, --diagnose
+crates/lunfa-qt     the only crate that knows the Qt binding: a few facade objects and models
 qml/                  the UI; talks only to the facades
 ```
 
@@ -56,7 +56,7 @@ qml/                  the UI; talks only to the facades
 - **One object per id.** The core keeps a single store keyed by id; the UI holds ids,
   never pointers. Changes are flags collected per object and flushed to the UI once per
   frame, where they become model role updates (Telegram Desktop's `Data::Changes` idea).
-- **Facades in `signaal-qt`:** `App` (startup state, errors), `Accounts`, `ChatList`,
+- **Facades in `lunfa-qt`:** `App` (startup state, errors), `Accounts`, `ChatList`,
   `Timeline` (one per open chat), `Composer`, `Search`, `Media` (image provider) and
   `Settings`.
 - **The message list** is a QML `ListView` over a sliding window of message ids around
@@ -69,7 +69,7 @@ qml/                  the UI; talks only to the facades
 
 - **Two encrypted SQLite databases (SQLCipher) per account:**
   - presage's protocol store, used as presage ships it.
-  - signaal's own app store: chats, messages with real columns, reactions, attachments,
+  - lunfa's own app store: chats, messages with real columns, reactions, attachments,
     transcripts, schedules and unread counters, plus full-text search.
 - **The key** is a random 256-bit value, kept in the OS keyring: Secret Service or the
   Secret portal on Linux, Keychain on macOS, Credential Manager on Windows.
@@ -83,22 +83,22 @@ qml/                  the UI; talks only to the facades
 ## History: import and backups
 
 Signal uses one backup format everywhere: Backups.proto frames, used by link-time sync
-and by on-device backups on Android, iOS and Desktop since 09/2026. signaal has **one
+and by on-device backups on Android, iOS and Desktop since 09/2026. lunfa has **one
 importer** for that format and feeds it from these sources:
 
 1. **Link & Sync.** At linking, the phone uploads an encrypted archive through Signal's
-   server, and signaal downloads and imports it. That brings all text plus the last 45
+   server, and lunfa downloads and imports it. That brings all text plus the last 45
    days of media. presage can't do this yet (issue #396): build it with libsignal and
    offer it upstream.
 2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
-   by signaal itself. Media sits in a separate, deduplicated folder.
+   by lunfa itself. Media sits in a separate, deduplicated folder.
 3. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
    only during a phone's first-time setup. Re-check when that changes.
 
 How imports work:
 - **Merge, never duplicate.** A message's identity is (author, sent timestamp). A later
   import only fills gaps.
-- **Backups signaal writes:** scheduled, encrypted, in Signal's on-device format, with
+- **Backups lunfa writes:** scheduled, encrypted, in Signal's on-device format, with
   rotation (keep the last N).
   - Every backup is checked with libsignal's backup validator before it's kept, so the
     official apps can restore it.
@@ -115,12 +115,12 @@ How imports work:
 
 ## Scheduled and quiet sends
 
-- **Scheduled sends.** Signal's servers can't hold scheduled messages, so signaal sends
+- **Scheduled sends.** Signal's servers can't hold scheduled messages, so lunfa sends
   them only while it's running.
   - A send missed while the app was closed asks at the next start: send now, edit or
     drop.
   - Schedules are stored encrypted, per account.
-  - Later: a headless signaal on an always-on machine could fire them.
+  - Later: a headless lunfa on an always-on machine could fire them.
 - **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
   lever is the `urgent=false` delivery hint, which delays the recipient's notification
   instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
@@ -128,7 +128,7 @@ How imports work:
 
 ## Voice-to-text and AI (opt-in)
 
-- **Voice-note transcription** is Telegram Premium's headline feature; signaal includes
+- **Voice-note transcription** is Telegram Premium's headline feature; lunfa includes
   it free.
 - **Engines, in order:**
   1. Local **whisper.cpp**, the default. The model downloads on first use, and the size
@@ -148,15 +148,15 @@ How imports work:
   - Results are stored encrypted and deleted with their message, and anything processed
     in the cloud carries a visible marker.
 
-## MCP: let your own AI agents use signaal (Nico's idea, 05/12/2026)
+## MCP: let your own AI agents use lunfa (Nico's idea, 05/12/2026)
 
-Following ArtCraft: every action is a registered command, and the UI, `signaal-cli` and
+Following ArtCraft: every action is a registered command, and the UI, `lunfa-cli` and
 an **MCP server** all call the same commands.
 
-- **Off by default.** It runs only while signaal is open, or headless through
-  `signaal-cli mcp`. It's local only: stdio, or loopback with a token.
+- **Off by default.** It runs only while lunfa is open, or headless through
+  `lunfa-cli mcp`. It's local only: stdio, or loopback with a token.
 - **An AI-safety layer with role-based access (Nico, 05/12/2026).** Every MCP call goes
-  through one policy engine in `signaal-core`, never around it.
+  through one policy engine in `lunfa-core`, never around it.
   - **Deny by default.** A new agent sees nothing until the user grants it chats,
     one at a time or by folder. An "all chats" grant is possible but never the
     default.
@@ -186,7 +186,7 @@ an **MCP server** all call the same commands.
     history. No bulk export through MCP; exports stay a human action.
   - **Attachments** aren't exposed or forwarded unless the grant says so.
   - **Grants are narrow and expire:** a chat allow-list, and they end after a set
-    time or when signaal closes.
+    time or when lunfa closes.
   - **Taint check:** sending into a chat right after reading untrusted text from
     another chat, or sending links or attachments, always needs a click to confirm.
   - **Out of reach for agents:** settings, linking devices, safety numbers, blocking,
@@ -203,7 +203,7 @@ an **MCP server** all call the same commands.
 
 ## Telegram Premium features, free
 
-All of these run on the client, so signaal can offer them to everyone:
+All of these run on the client, so lunfa can offer them to everyone:
 - Voice-to-text and translation.
 - Advanced chat management: a default folder, auto-archive, and tidy message requests.
 - Message tags and folder tags.
@@ -233,7 +233,7 @@ keyring → open database → show UI from the database → connect → drain qu
   that made Flare hang; say so in plain words.
 - Notifications wait until the queue is drained, because the phone may already have
   read those messages.
-- `signaal-cli --diagnose` runs the same checks without a UI.
+- `lunfa-cli --diagnose` runs the same checks without a UI.
 
 ## The Telegram feel (must-haves)
 
@@ -264,7 +264,7 @@ keyring → open database → show UI from the database → connect → drain qu
 ## Milestones
 
 - **M0, spike.**
-  - `signaal-cli` links by QR code, receives and sends text, and downloads and parses
+  - `lunfa-cli` links by QR code, receives and sends text, and downloads and parses
     a Link & Sync archive (the riskiest v1 piece).
   - A hello-world QML app with the chosen binding builds in CI as a Flatpak, an AUR
     `-bin` package, a macOS app and a Windows app.
@@ -307,7 +307,7 @@ The aim is to beat Signal Desktop on all four.
 - A distinct public name that doesn't mean "Signal" in any language (the LibreSignal
   precedent). Pick it before anything is public.
 - No Signal logo, and a clear "unofficial, not affiliated with Signal" note.
-- Our own user agent, `signaal/<version>`, and never pretend to be Signal Desktop.
+- Our own user agent, `lunfa/<version>`, and never pretend to be Signal Desktop.
 - Declare only the capabilities we really implement, and keep up with protocol changes
   such as SPQR.
 - No spam tooling: no bulk sends, and no auto-replies to strangers. Respect rate limits
@@ -330,12 +330,15 @@ The aim is to beat Signal Desktop on all four.
       plaintext files.
     - Few types can cross into QML.
     - A panic in a slot can abort the app.
-  - Revisit if a gap blocks M1. Only `signaal-qt` changes if we switch.
+  - Revisit if a gap blocks M1. Only `lunfa-qt` changes if we switch.
 - **D2, backend layer.**
   - Use presage directly, or through Flare's new UI-independent `flare-backend`?
     flare-backend is cleaner, but has one maintainer.
   - Decide in M0.
-- **D3, public name and app id.** Decide this first.
+- **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
+  - Free on AUR, Flathub, GitHub and crates.io; the EUIPO/USPTO trademark search
+    is still to do.
+  - The app id is still open:
   - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
     `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
     `io.github.gilgamezh.<App>`.

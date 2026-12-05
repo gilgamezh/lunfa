@@ -1,16 +1,16 @@
-# Why signaal
+# Why lunfa
 
 Telegram Desktop is the best desktop chat app. Signal is the most private messenger.
 Signal's desktop app is built on Electron, is slow to start, and lacks basics Telegram has
-had for years. signaal aims to combine Signal's security with Telegram Desktop's speed and
+had for years. lunfa aims to combine Signal's security with Telegram Desktop's speed and
 feel, and to add features neither of them has.
 
-**Status: design.** Nothing is built yet; the signaal column is the plan in `SPEC.md`.
-"signaal" is a code name, and the public name will be different.
+**Status: design.** Nothing is built yet; the lunfa column is the plan in `SPEC.md`.
+The name is short for *lunfardo*, the Buenos Aires slang that began as a private code.
 
 ## The apps
 
-| | Telegram Desktop | Signal Desktop | signaal (planned) |
+| | Telegram Desktop | Signal Desktop | lunfa (planned) |
 |---|---|---|---|
 | Built with | C++ / Qt Widgets, native | Electron (Chromium + React), Rust libsignal inside | Rust + Qt Quick/QML, native |
 | Startup | Fast: draws from cache, then fetches chats | Slow after time offline (#6604) | Chat list from the local database before connecting |
@@ -21,7 +21,7 @@ feel, and to add features neither of them has.
 | Multiple accounts | 3 (6 with Premium) | No | Yes, all online at once |
 | App lock | Passcode | No | Passphrase lock |
 | Search | Global, with filters | Message text only, max 500 hits | Messages, people, files, links and voice transcripts, with filters and no cap |
-| Scheduled sends | Yes, kept on the server | No (#4676) | Yes, while signaal is running |
+| Scheduled sends | Yes, kept on the server | No (#4676) | Yes, while lunfa is running |
 | Silent sends | Yes | No | "Quiet send" (Signal's protocol has no silent flag) |
 | Voice-to-text | Premium | No | Free: local Whisper, or a provider you configure |
 | Translation | Premium | No | Free: local, or a provider you configure |
@@ -36,7 +36,7 @@ feel, and to add features neither of them has.
 
 ## Signal's security principles that Telegram lacks
 
-| Principle | Telegram | Signal Desktop | signaal |
+| Principle | Telegram | Signal Desktop | lunfa |
 |---|---|---|---|
 | End-to-end encryption by default, everywhere | Only opt-in 1:1 Secret Chats, which Telegram Desktop doesn't have; groups never | Every chat, including groups and desktop | Same (libsignal) |
 | Server keeps no message history | All cloud chats are stored on Telegram's servers | Messages live only on devices | Same |
@@ -51,7 +51,7 @@ feel, and to add features neither of them has.
 | **Data at rest** | `tdata` is a known infostealer target; its key isn't wrapped unless you set a passcode | Key in the OS keystore, but plaintext on the unofficial Flatpak or when there's no keyring | **Keyring or passphrase, never plaintext without asking; app lock** |
 | **Attack surface** | Native C++ | A browser engine renders messages (XSS-to-code-execution bugs in 2018) | **Native, Rust core, no web engine** |
 
-## What signaal adds on top of both
+## What lunfa adds on top of both
 
 - **Telegram Premium's best features, free.** Voice-to-text, translation, message tags,
   advanced folders, quick-reply templates and faster downloads.
@@ -63,12 +63,12 @@ feel, and to add features neither of them has.
 - **Multiple accounts,** all online at once.
 - **Stronger protection at rest** than either app, and no browser engine in the message path.
 
-## Where signaal will be behind
+## Where lunfa will be behind
 
-- **It's unofficial.** Signal doesn't vouch for third-party clients. signaal follows
+- **It's unofficial.** Signal doesn't vouch for third-party clients. lunfa follows
   Signal's rules: its own name, its own user agent, full protocol support.
 - **No calls in v1.**
-- **Scheduled sends need signaal running.** Telegram keeps scheduled messages on its
+- **Scheduled sends need lunfa running.** Telegram keeps scheduled messages on its
   servers; Signal's servers can't.
 - **Silent sends can't be guaranteed,** because the protocol has no flag for them.
 - **No access to Signal's hosted Secure Backups.** Signal restores them only during a
@@ -77,5 +77,5 @@ feel, and to add features neither of them has.
 
 ---
 
-signaal is not affiliated with Signal Messenger LLC or with Telegram. It talks to Signal's
+lunfa is not affiliated with Signal Messenger LLC or with Telegram. It talks to Signal's
 servers using the open-source libsignal. The evidence behind these tables is in `research/`.

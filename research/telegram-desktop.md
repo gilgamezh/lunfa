@@ -1,6 +1,6 @@
 # Telegram Desktop: why it is fast, what to copy
 
-Research for signaal (Rust core + Qt 6/QML UI). Source: `telegramdesktop/tdesktop` at `df09f1467e99` (v7.5.1, 04.12.2026), clone in `~/code/tdesktop`.
+Research for lunfa (Rust core + Qt 6/QML UI). Source: `telegramdesktop/tdesktop` at `df09f1467e99` (v7.5.1, 04.12.2026), clone in `~/code/tdesktop`.
 Paths are relative to `Telegram/SourceFiles/`. `lib_*`, `Resources/`, `build/`, `cmake/` sit under `Telegram/`. `snap/`, `lib/xdg/`, `README.md`, `AGENTS.md`, `REVIEW.md` sit at the repo root.
 The repo maps itself: `AGENTS.md`, `REVIEW.md` and the source atlas `Telegram/SourceFiles/AGENTS.md` (every directory, one job each). Start there to find a path.
 
@@ -19,7 +19,7 @@ The repo maps itself: `AGENTS.md`, `REVIEW.md` and the source atlas `Telegram/So
 - Shown before any server reply: window, theme, self user (`lskSelfSerialized`), drafts with cursors, sticker sets, saved GIFs, recent hashtags, top peers, and every cached avatar and thumbnail.
 - Not on disk: chats and messages. `storage/storage_account.cpp` has no key for them. The chat list fills from `messages.getDialogs`: first page 20 chats (`kDialogsFirstLoad`, `apiwrap.cpp`), then pages of 500. Opening a chat fetches 30 messages, then 50 per page (`history/history_widget.cpp`).
 - The first request leaves at once. Auth keys and DC config are stored (`Storage::Account::writeMtpData`, `writeMtpConfig`), so there is no key exchange. Catch-up uses `updates.getState`/`getDifference` (`api/api_updates.cpp`).
-- Signal difference: Signal servers keep no history, so signaal needs a local DB anyway. That lets it beat tdesktop: paint the chat list and the last open chat from the DB before the socket connects.
+- Signal difference: Signal servers keep no history, so lunfa needs a local DB anyway. That lets it beat tdesktop: paint the chat list and the last open chat from the DB before the socket connects.
 
 ### 1.2 Local storage (tdata)
 - Data dir `~/.local/share/TelegramDesktop/tdata`, or next to the binary in portable mode (`psAppDataPath`, `platform/linux/specific_linux.cpp`). A `key_*` file holds the local key; a passcode wraps it (`storage/storage_domain.cpp`). One folder per account.
@@ -119,7 +119,7 @@ Look and input
 
 Copy
 
-| tdesktop pattern (where) | signaal form |
+| tdesktop pattern (where) | lunfa form |
 |---|---|
 | Identity map: one object per id (`data/data_session.h`) | Core `Store` keyed by id; QML and models hold ids, never pointers |
 | Typed change bus, bit flags, one flush per loop turn (`data/data_changes.h`) | `bitflags!` per entity kind; core ORs into `HashMap<Id, Flags>`; one flush per frame to the Qt thread; flags map to model roles in `dataChanged` |
@@ -174,8 +174,8 @@ Auto-updater (`core/update_checker.cpp`)
 - Verify and unpack run in `crl::async`. On restart a tiny separate `Updater` binary swaps files and relaunches (`_other/updater_linux.cpp`, `_other/updater_win.cpp`, `_other/updater_osx.m`). Root-owned installs re-verify in a root `-installupdate` step (`platform/linux/update_install_linux.cpp`).
 - Off in Flatpak, Snap, store and distro builds.
 
-## 5. Top 10 things signaal should copy
-1. Paint from local state first: window, chat list and last chat from the DB before the network. tdesktop does this for settings and media; signaal can do it for messages too.
+## 5. Top 10 things lunfa should copy
+1. Paint from local state first: window, chat list and last chat from the DB before the network. tdesktop does this for settings and media; lunfa can do it for messages too.
 2. Identity map in the core plus a typed, flag-based change bus, flushed once per frame and mapped to model roles.
 3. The message list as a viewer of a sliding id window around an anchor: preload at 2 screens, light items, drop heavy parts off screen.
 4. Measure once, lay out cheaply: cache natural size and height-per-width per message; never re-parse text on resize.

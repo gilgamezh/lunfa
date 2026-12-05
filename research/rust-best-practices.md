@@ -1,7 +1,7 @@
-# Rust best practices for signaal
+# Rust best practices for lunfa
 
-What the Rust community treats as MUST-follow, applied to signaal: a Rust workspace
-(`signaal-core` with tokio + presage + SQLCipher, `signaal-cli`, `signaal-qt` with CXX-Qt)
+What the Rust community treats as MUST-follow, applied to lunfa: a Rust workspace
+(`lunfa-core` with tokio + presage + SQLCipher, `lunfa-cli`, `lunfa-qt` with CXX-Qt)
 and a QML UI. Written for an owner new to Rust who will write much of the code with an
 LLM, so each section also lists the mistakes LLM-written Rust makes most often.
 Format: rule. Why. Source.
@@ -35,13 +35,13 @@ subtle 2.6.1, rand 0.10.4, keyring 4.2.0, cxx-qt 0.10.0.
   **unstable**: rustfmt on stable ignores them. [rustfmt Configurations.md](https://github.com/rust-lang/rustfmt/blob/main/Configurations.md)
 - Both have an `AGENTS.md` asking for short PR descriptions with upstream links. Follow it
   when sending patches upstream.
-- **Consequences for signaal (MUST):**
+- **Consequences for lunfa (MUST):**
   - Copy presage's `[patch.crates-io]` entries and the `libcrux-ml-kem` profile into
-    signaal's **root** `Cargo.toml`. Cargo ignores `[patch]` and `[profile]` in dependencies.
+    lunfa's **root** `Cargo.toml`. Cargo ignores `[patch]` and `[profile]` in dependencies.
     Why: without them the SQLCipher build or PQXDH decryption breaks. [Cargo: patch](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section), [profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides)
   - Set `rust-version` to at least 1.93.1 (libsignal's MSRV). Why: lower is a lie. [Cargo: rust-version](https://doc.rust-lang.org/cargo/reference/rust-version.html)
   - Pin presage by git `rev`, not branch. Why: reproducible builds; a branch moves under you. [Cargo: git deps](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#specifying-dependencies-from-git-repositories)
-  - Git dependencies mean signaal crates cannot go to crates.io. Mark them `publish = false`. [Cargo: publish](https://doc.rust-lang.org/cargo/reference/manifest.html#the-publish-field)
+  - Git dependencies mean lunfa crates cannot go to crates.io. Mark them `publish = false`. [Cargo: publish](https://doc.rust-lang.org/cargo/reference/manifest.html#the-publish-field)
   - Never commit a `[patch]` to a local path (presage says so in its Cargo.toml).
 
 ## 1. Workspace and Cargo
@@ -57,7 +57,7 @@ subtle 2.6.1, rand 0.10.4, keyring 4.2.0, cxx-qt 0.10.0.
 - Commit `Cargo.lock`. Build CI and releases with `--locked`. Why: the FAQ says it describes "the state of the world at the time of a successful build". `cargo new` tracks it by default, and it gives deterministic builds and `git bisect`. For an app, committing it is the only sensible choice. [Cargo FAQ](https://doc.rust-lang.org/cargo/faq.html#why-have-cargolock-in-version-control)
 - Features must be additive. Never use a feature to turn something *off*. Why: Cargo unifies features across the graph. [Cargo: feature unification](https://doc.rust-lang.org/cargo/reference/features.html#feature-unification)
 - Set `default-features = false` on heavy deps and enable only what you use (tokio, reqwest). Why: smaller attack surface, faster builds. [Cargo: features](https://doc.rust-lang.org/cargo/reference/features.html#dependency-features)
-- Dependency direction is one-way: `signaal-qt` → `signaal-core`, `signaal-cli` → `signaal-core`.
+- Dependency direction is one-way: `lunfa-qt` → `lunfa-core`, `lunfa-cli` → `lunfa-core`.
   Core never imports Qt (SPEC rule 1). Why: core stays testable headless. [API Guidelines: flexibility](https://rust-lang.github.io/api-guidelines/flexibility.html)
 - Pin the toolchain in `rust-toolchain.toml` (channel + `components = ["rustfmt", "clippy"]`). Why: same compiler locally and in CI. [rustup: overrides](https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file)
 - Release profile: `lto = "thin"`, `codegen-units = 1`, `panic` left at `unwind` (tokio catches a
@@ -90,7 +90,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.lints.rust]
-unsafe_code = "deny"             # signaal-qt overrides with #[allow(unsafe_code, reason = ...)] at bridge
+unsafe_code = "deny"             # lunfa-qt overrides with #[allow(unsafe_code, reason = ...)] at bridge
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
@@ -105,7 +105,7 @@ panic = "warn"
 todo = "warn"
 unimplemented = "warn"
 dbg_macro = "deny"
-print_stdout = "warn"            # use tracing; signaal-cli allows
+print_stdout = "warn"            # use tracing; lunfa-cli allows
 print_stderr = "warn"
 large_futures = "warn"           # presage enables this too
 await_holding_lock = "deny"
@@ -132,8 +132,8 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 
 ## 3. Errors and panics
 
-- Library crates (`signaal-core`, `signaal-qt`) return typed errors built with `thiserror`. Why: callers can match on causes. [thiserror](https://docs.rs/thiserror), [API Guidelines C-GOOD-ERR](https://rust-lang.github.io/api-guidelines/interoperability.html#c-good-err)
-- Binaries (`signaal-cli`, the app `main`) use `anyhow` with `.context("...")`. Why: rich reports, no ceremony. thiserror's docs point to anyhow "for a convenient single error type to use in application code". [anyhow](https://docs.rs/anyhow), [thiserror](https://docs.rs/thiserror)
+- Library crates (`lunfa-core`, `lunfa-qt`) return typed errors built with `thiserror`. Why: callers can match on causes. [thiserror](https://docs.rs/thiserror), [API Guidelines C-GOOD-ERR](https://rust-lang.github.io/api-guidelines/interoperability.html#c-good-err)
+- Binaries (`lunfa-cli`, the app `main`) use `anyhow` with `.context("...")`. Why: rich reports, no ceremony. thiserror's docs point to anyhow "for a convenient single error type to use in application code". [anyhow](https://docs.rs/anyhow), [thiserror](https://docs.rs/thiserror)
 - Never expose `anyhow::Error` from core's public API. Why: callers lose the ability to react. **[unverified: community convention; neither crate's docs say this]**
 - Use `?` to propagate. No `unwrap()` / `expect()` in non-test code unless an invariant makes failure impossible; then `expect("why this cannot fail")`. [Book ch. 9](https://doc.rust-lang.org/book/ch09-03-to-panic-or-not-to-panic.html)
 - Panics are bugs, not error handling. Network, disk, decrypt and parse failures are `Result`. [Book ch. 9](https://doc.rust-lang.org/book/ch09-00-error-handling.html)
@@ -171,9 +171,9 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - Use `TryFrom`/`From` and checked arithmetic, not `as` casts, for lengths, timestamps and counts. Why: `as` silently truncates. [Reference: numeric casts](https://doc.rust-lang.org/reference/expressions/operator-expr.html#numeric-cast)
 - LLM traps: `.clone()` sprinkled to fix borrow errors; `Rc<RefCell<_>>`/`Arc<Mutex<_>>` by reflex; `String` for every ID; giant `match` with `_ => {}` that swallows new variants; stale APIs from old crate versions (check docs.rs for the version in `Cargo.lock`).
 
-## 6. unsafe and FFI (signaal-qt only)
+## 6. unsafe and FFI (lunfa-qt only)
 
-- `unsafe_code = "deny"` workspace-wide. Only `signaal-qt` may allow it, and only in the bridge module. [Reference: unsafe](https://doc.rust-lang.org/reference/unsafety.html)
+- `unsafe_code = "deny"` workspace-wide. Only `lunfa-qt` may allow it, and only in the bridge module. [Reference: unsafe](https://doc.rust-lang.org/reference/unsafety.html)
 - Prefer CXX-Qt's safe generated bridge; hand-written `unsafe` should be near zero. [CXX-Qt book](https://kdab.github.io/cxx-qt/book/), [CXX safety](https://cxx.rs/)
 - Every `unsafe` block gets a `// SAFETY:` comment saying which invariant holds. Enforced by `undocumented_unsafe_blocks`. [Clippy](https://rust-lang.github.io/rust-clippy/master/#undocumented_unsafe_blocks)
 - Never touch Qt objects off the Qt thread. Implement the `Threading` marker trait on the QObject, get a `CxxQtThread` handle, and call `queue(|qobj| ...)`. It returns `Result<(), ThreadingQueueError>`; handle the error, because the object may be gone. The closure runs on the QObject's thread. Why: Qt objects are not thread-safe. [CxxQtThread](https://docs.rs/cxx-qt/latest/cxx_qt/struct.CxxQtThread.html), [CXX-Qt traits](https://kdab.github.io/cxx-qt/book/bridge/traits.html) **[unverified: the getter is `qt_thread()` from memory; docs page didn't show it]**
@@ -199,7 +199,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - Use `tracing` in all crates; only binaries install a subscriber (`tracing-subscriber` + `EnvFilter`). Why: libraries must not decide output. [tracing](https://docs.rs/tracing), [tracing-subscriber](https://docs.rs/tracing-subscriber)
 - Never log message bodies, phone numbers, contact names, keys, tokens or attachment URLs. Log IDs (hashed if needed). Why: logs leak and get pasted into bug reports.
 - Use `#[instrument(skip_all, fields(...))]` and add fields deliberately. Why: plain `#[instrument]` records every argument as a span field (via `Debug` if not a `Value`), secrets included. [tracing: instrument skip](https://docs.rs/tracing/latest/tracing/attr.instrument.html)
-- Default level `info` for signaal, `warn` for dependencies. No `println!` outside `signaal-cli` output.
+- Default level `info` for lunfa, `warn` for dependencies. No `println!` outside `lunfa-cli` output.
 - LLM traps: `println!("{:?}", msg)` debugging left in; `log` and `tracing` mixed; `#[instrument]` on functions taking a key.
 
 ## 9. Testing
@@ -230,7 +230,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - Run `cargo semver-checks` before releasing a library crate. Unpublished crates need `--baseline-rev <git tag>` (crates.io is the default baseline). [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks)
 - Keep a `CHANGELOG.md` (Keep a Changelog format), tagged releases, reproducible builds from `--locked`. [Keep a Changelog](https://keepachangelog.com/)
 - AGPL: every file or the crate declares `license = "AGPL-3.0-or-later"` (SPDX); ship the license and source offer; check dependency licenses with cargo-deny. [SPDX](https://spdx.org/licenses/AGPL-3.0-or-later.html), [Cargo: license](https://doc.rust-lang.org/cargo/reference/manifest.html#the-license-and-license-file-fields)
-- Note: presage and libsignal-service are `AGPL-3.0-only`. Pick signaal's licence so it is compatible (`-only` or `-or-later` both combine with `-only` deps, but the combined work is effectively AGPL-3.0).
+- Note: presage and libsignal-service are `AGPL-3.0-only`. Pick lunfa's licence so it is compatible (`-only` or `-or-later` both combine with `-only` deps, but the combined work is effectively AGPL-3.0).
 - Sign release tags and artifacts; publish checksums. **[unverified: general practice]**
 
 ## 12. CI checklist (every PR, all required to merge)
@@ -243,7 +243,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 - [ ] `cargo deny check` (advisories, bans, licenses, sources)
 - [ ] MSRV job: `cargo +1.93.1 check --workspace --locked`
 - [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
-- [ ] Build `signaal-qt` with Qt 6 on Linux (and macOS/Windows when targeted)
+- [ ] Build `lunfa-qt` with Qt 6 on Linux (and macOS/Windows when targeted)
 - [ ] Miri on crates with `unsafe` (when it can run them)
 - [ ] Scheduled: daily `cargo deny check advisories`; weekly beta toolchain build
 - [ ] `CARGO_BUILD_WARNINGS=deny` on the build/test steps too, so rustc warnings fail
@@ -271,7 +271,7 @@ In `clippy.toml`, relax the lints in tests (all default `false`): `allow-unwrap-
 8. Never hold a `std::sync::Mutex` guard or `RefCell` borrow across `.await`.
 9. Every spawned task has an owner, a cancellation token and an awaited shutdown.
 10. Only cancellation-safe futures in `select!`; timeouts on every network call.
-11. `unsafe` only in the `signaal-qt` bridge, each block with a `// SAFETY:` comment; bridge fns return `Result` (a panic there aborts the app).
+11. `unsafe` only in the `lunfa-qt` bridge, each block with a `// SAFETY:` comment; bridge fns return `Result` (a panic there aborts the app).
 12. Qt objects are touched only on the Qt thread; core never imports Qt.
 13. Secrets in `secrecy` 0.10 + `zeroize`; DB key from the OS credential store; constant-time compares; `getrandom`/`SysRng`.
 14. Never log message content, phone numbers, keys or tokens; `#[instrument(skip_all)]`.

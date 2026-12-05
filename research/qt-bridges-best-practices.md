@@ -1,4 +1,4 @@
-# Qt Bridges for Rust: best practices for signaal
+# Qt Bridges for Rust: best practices for lunfa
 
 Research date: 05/12/2026. Read: `~/code/qtbridge-rust` at `b6c0d91` (25/11/2026), crate
 version **0.4.1** (CHANGELOG, 29/10/2026). Also read: the Qt blog posts on the public beta, 0.3, and the
@@ -25,17 +25,17 @@ Labels: **[read]** = stated in code, docs or a post. **[inferred]** = my conclus
 - Pin the exact version: `qtbridge = { version = "=0.4.1", features = ["serde_json"] }`. The README's `"*"` is fine for demos, not for apps. **[inferred]**
 - Features: `linkme` registers every `#[qobject]` type automatically; `serde_json` lets `serde_json::Value` cross to QML as JSON. Both are off by default. **[read: README]**
 
-## 2. Project layout for signaal
+## 2. Project layout for lunfa
 
 - Workspace with a hard boundary **[inferred]**:
   - `crates/core`: presage, tokio, SQLCipher, the domain model. **No qtbridge dependency.** Tested with plain `cargo test`.
   - `crates/ui-bridge`: the only crate that depends on qtbridge. Holds the `#[qobject]` types, the list models, and the code that turns core events into model updates.
   - `app/` (binary): `main.rs` plus `qml/`.
 - This keeps a later switch to CXX-Qt (or a qtbridge API break) confined to one crate. It matches the TL;DR of `rust-qt-signal-stack.md`. **[inferred]**
-- The QML module name is the **Cargo package name** (`import signaal`). Rename the package and every import breaks. **[read: lib.rs docs, video]**
+- The QML module name is the **Cargo package name** (`import lunfa`). Rename the package and every import breaks. **[read: lib.rs docs, video]**
 - Ship QML as Qt resources, the way `apps/color_palette/src/main.rs` does **[read]**:
   - `include_bytes_qml!("qml", "qt/qml")` embeds a directory recursively (since 0.3).
-  - `.add_import_path("qrc:/qt/qml")` then `.load_qml_from_file("qrc:/qt/qml/signaal/Main.qml")`.
+  - `.add_import_path("qrc:/qt/qml")` then `.load_qml_from_file("qrc:/qt/qml/lunfa/Main.qml")`.
   - Add a `qmldir` listing the QML files (`color_palette/qmldir`, "only exists for qmake").
 - During development, load from disk instead (`load_qml_from_file` with a file path) so QML edits need no recompile. **[inferred]**
 - Use `QQuickStyle` Fusion: it follows dark/light mode on Windows. The examples use Fusion. **[read: video, CHANGELOG 0.3]**
@@ -71,13 +71,13 @@ Labels: **[read]** = stated in code, docs or a post. **[inferred]** = my conclus
   - **No `canFetchMore`/`fetchMore`.** Page history yourself: a QML `ListView.onAtYBeginningChanged` calls a slot that loads the next page.
   - **No `moveRows`** in the public trait, although the proxy has `base_begin_move_rows`. Moving a chat to the top of the list is `remove` plus `insert`.
   - `get` returns a reference, so **every row lives in memory**. `data()` converts the role on every call.
-- What this means for signaal **[inferred]**:
+- What this means for lunfa **[inferred]**:
   - Keep a **window** of rows (for example 200–500 messages) in the model and the full history in SQLCipher. Shift the window as the user scrolls.
   - Keep items small: ids, text, a timestamp, an attachment *path*. No blobs.
   - Model the timeline newest-first and use `ListView { verticalLayoutDirection: ListView.BottomToTop }`. Then new messages go in with `insert(0, ..)` and older pages go in with `push`, which is cheap.
   - Set `reuseItems: true` and keep delegates light. This is standard Qt Quick advice.
   - Use one chat-list model per account, or one merged model with an `account` role.
-- `QTableModel` exists for `TableView`, which signaal probably won't need. Avoid `Vec<serde_json::Value>` as a "model" for big lists: it is a plain property and rebuilds everything on each change (`paginated_source.rs` does this for tiny pages). **[read + inferred]**
+- `QTableModel` exists for `TableView`, which lunfa probably won't need. Avoid `Vec<serde_json::Value>` as a "model" for big lists: it is a plain property and rebuilds everything on each change (`paginated_source.rs` does this for tiny pages). **[read + inferred]**
 
 ## 5. Threading and tokio
 
@@ -89,7 +89,7 @@ Labels: **[read]** = stated in code, docs or a post. **[inferred]** = my conclus
   - `QThreadHandle::default().invoke(|| ..)` has no target, can be created on any thread, and runs a closure on the Qt thread.
 - The pattern from `apps/host_monitor/src/main.rs`: a slot clones its inputs, takes a handle, calls `runtime.spawn(async move { ...; handle.invoke_mut(move |b| b.update(..)) })`. The `update` method sets fields and emits. **[read]**
 - Never `block_on`, sleep, open the DB, or wait on the network inside a slot, property getter or `invoke` closure. That freezes the UI. **[inferred]**
-- Recommended shape for signaal **[inferred]**:
+- Recommended shape for lunfa **[inferred]**:
   - Create **one** tokio runtime in `main` (or in the core crate) **outside** any `#[qobject]`. The examples keep it inside the struct, which ties the runtime's life to a QML object. Keep it running for the whole app.
   - presage `Manager` futures are often `!Send`. Plan for a dedicated core thread running a `current_thread` runtime plus a `LocalSet`, with one task per account. Check this against flare-backend.
   - Commands go UI → core over a `tokio::sync::mpsc` channel (slots only `try_send`). Events go core → UI as plain-data enums, delivered by `invoke_mut` on a single `UiHub` object that updates the models.
@@ -148,7 +148,7 @@ Labels: **[read]** = stated in code, docs or a post. **[inferred]** = my conclus
 - Windows: MSVC x64, `windeployqt --qmldir app\qml`. The README shows `PATH` setup for `C:\Qt\6.10.1\msvc2022_64\bin`. **[read + inferred]**
 - QML embedded in qrc does not need a QML directory at runtime, but the deploy tools still need `-qmldir` to find which Qt QML modules to copy. **[inferred]**
 - `crates/qt-artifacts` lists minimal prebuilt Qt 6.10.0 zips for Windows, Linux and macOS. The build does not use them yet. They support "Reduce the manual steps for installing Qt" in "Future plans". **[read]**
-- License: qtbridge is `LGPL-3.0-only` or commercial, and Rust links it statically. signaal will be AGPL (presage), which meets LGPL relinking terms in practice. Check with the Qt license FAQ. **[read: Cargo.toml; compliance inferred]**
+- License: qtbridge is `LGPL-3.0-only` or commercial, and Rust links it statically. lunfa will be AGPL (presage), which meets LGPL relinking terms in practice. Check with the Qt license FAQ. **[read: Cargo.toml; compliance inferred]**
 
 ## 11. Limits compared with CXX-Qt, and what's coming
 
@@ -165,7 +165,7 @@ Labels: **[read]** = stated in code, docs or a post. **[inferred]** = my conclus
 
 - Training data barely covers qtbridge (2026, fast-changing). LLMs will hallucinate the CXX-Qt or 0.2 API (`#[qobject_impl]`, `QmlMethodInvoker`, `QVec`). **[inferred]**
 - Always paste the relevant source into the prompt: `crates/qtbridge/src/lib.rs` (macro docs), `qthreadhandle.rs`, `qlist_model/proxy_rust.rs`, and one example. Run `cargo doc --features linkme,serde_json --no-deps --open` for local docs. **[read: README for cargo doc]**
-- Learn QML on its own first (QML Book, Qt Academy, try.qt.io; README links). Most of signaal's UI work is plain QML. **[read]**
+- Learn QML on its own first (QML Book, Qt Academy, try.qt.io; README links). Most of lunfa's UI work is plain QML. **[read]**
 
 ## Top 10 rules
 

@@ -84,16 +84,16 @@ into every repo:
   - The clean-room claim hasn't been audited.
   - Funding comes from the parent company's token sales.
 
-## Lessons for signaal
+## Lessons for lunfa
 
 1. **Verification is the bottleneck, not writing code.** Invest in oracles first:
    - A test Signal account pair.
    - Recorded protocol fixtures.
    - Reference backups made by the official apps (the importer must round-trip them).
    - libsignal's backup validator in CI.
-2. **Make everything reachable headless.** `signaal-cli` should run every command the UI
+2. **Make everything reachable headless.** `lunfa-cli` should run every command the UI
    can, so agents and CI test behaviour without clicking (the spec already has
-   `signaal-cli`; make it a rule).
+   `lunfa-cli`; make it a rule).
 3. **Adopt an `AGENTS.md` with their best rules:**
    - Never report placeholder behaviour as success, nor an unrun check as passed.
    - Never weaken a test to pass CI.
@@ -101,8 +101,8 @@ into every repo:
    - One issue per PR, and CI changes separate.
    - Untrusted text is data.
    - Ask before irreversible actions.
-4. **Enforce the architecture in CI,** not just in docs: no Qt in `signaal-core`, and
-   only `signaal-qt` touches the binding.
+4. **Enforce the architecture in CI,** not just in docs: no Qt in `lunfa-core`, and
+   only `lunfa-qt` touches the binding.
 5. **Depth before breadth.** Ship fewer features that fully work. Users judge a messenger
    by whether messages arrive, history is right and nothing leaks, not by menu count.
 6. **Security review can't be delegated to the agents that wrote the code.** A messenger
@@ -112,7 +112,7 @@ into every repo:
 7. **Don't let issue volume run away.** 7k open issues is a maintenance debt one person
    can't carry. Triage rules and claims matter from day one.
 8. **Licence note:** ArtCraft forbids reading AGPL code because it's permissively
-   licensed. signaal is AGPL itself, so it can learn from Signal-Desktop, Flare and
+   licensed. lunfa is AGPL itself, so it can learn from Signal-Desktop, Flare and
    Whisperfish directly.
 
 ## Sources

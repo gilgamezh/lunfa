@@ -13,7 +13,7 @@ A native Signal desktop client with Telegram Desktop's speed and feel.
   your own backups.
 - Linux, macOS and Windows. **Installs in seconds, with no compiling:** Flatpak and
   **AUR, always**.
-- Open source, **AGPL-3.0** (forced by libsignal, and fine by us).
+- Open source, **AGPL-3.0** (forced by libsignal; chosen by Nico 05/12/2026). No CLA or copyright assignment, so the project can never be relicensed as closed source.
 
 ## Not in v1
 
@@ -266,13 +266,16 @@ The aim is to beat Signal Desktop on all four.
 
 ## Open decisions
 
-- **D1, Qt binding.**
-  - **CXX-Qt:** recommended by the research. Mature, MIT/Apache, CI-tested on all
-    three OSes, and has image providers, custom items and lazy loading.
-  - **Qt Bridges:** nicer API and Cristián's project, but a 0.4 tech preview with
-    "experimental" macOS support, built on Qt private headers, and no image providers
-    yet. It plans to leave preview in Q1 2027.
-  - Either way, only `signaal-qt` changes if we switch.
+- **D1, Qt binding: decided 05/12/2026 → Qt Bridges, for now.**
+  - Nico picked it over the research's CXX-Qt recommendation.
+  - Known gaps to design around (`research/qt-bridges-best-practices.md`):
+    - Lists insert one row at a time, can't load more on scroll and keep every row in
+      memory: use a windowed model backed by the database.
+    - No image providers: feed QML `data:` URLs from memory instead of writing
+      plaintext files.
+    - Few types can cross into QML.
+    - A panic in a slot can abort the app.
+  - Revisit if a gap blocks M1. Only `signaal-qt` changes if we switch.
 - **D2, backend layer.**
   - Use presage directly, or through Flare's new UI-independent `flare-backend`?
     flare-backend is cleaner, but has one maintainer.

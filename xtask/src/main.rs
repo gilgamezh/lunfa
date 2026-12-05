@@ -1,0 +1,370 @@
+//! Repo checks that CI and agents run: `cargo xtask <task>`.
+//!
+//! - `layers`: the architecture rules from CLAUDE.md, checked on the real dependency graph.
+//! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
+//! - `smoke [--screenshot PATH]`: runs the Qt app offscreen, saves a screenshot and fails on
+//!   any QML warning or error.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, PackageId};
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(name = "xtask")]
+struct Cli {
+    #[command(subcommand)]
+    task: Task,
+}
+
+#[derive(Debug, Subcommand)]
+enum Task {
+    /// Check the layer rules: no Qt in lunfa-core, only lunfa-qt uses the binding.
+    Layers,
+    /// Generate docs/commands.md from the command registry.
+    Docs {
+        /// Fail if the file is out of date instead of writing it.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Build and run the app offscreen; fail on QML warnings or a missing screenshot.
+    Smoke {
+        /// Where to save the screenshot.
+        #[arg(long, default_value = "target/screenshots/lunfa.png")]
+        screenshot: PathBuf,
+    },
+}
+
+/// Crates that mean "Qt" or "the binding".
+const QT_CRATES: &[&str] = &[
+    "qtbridge",
+    "cxx-qt",
+    "cxx-qt-lib",
+    "cxx-qt-build",
+    "cxx",
+    "qt-build-utils",
+];
+/// The only crate allowed to depend on the binding.
+const BINDING_CRATE: &str = "lunfa-qt";
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.task {
+        Task::Layers => layers(),
+        Task::Docs { check } => docs(check),
+        Task::Smoke { screenshot } => smoke(&screenshot),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "xtask: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn workspace_root() -> Result<PathBuf> {
+    let meta = MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .context("cargo metadata failed")?;
+    Ok(meta.workspace_root.into_std_path_buf())
+}
+
+// ---------------------------------------------------------------- layers
+
+fn layers() -> Result<()> {
+    let meta = MetadataCommand::new()
+        .exec()
+        .context("cargo metadata failed")?;
+    let violations = layer_violations(&meta);
+    if violations.is_empty() {
+        say("layers: ok (no Qt in lunfa-core; only lunfa-qt depends on the binding)");
+        Ok(())
+    } else {
+        for v in &violations {
+            let _ = writeln!(std::io::stderr(), "layers: {v}");
+        }
+        bail!("{} layer rule(s) broken", violations.len())
+    }
+}
+
+fn layer_violations(meta: &Metadata) -> Vec<String> {
+    let Some(resolve) = &meta.resolve else {
+        return vec!["cargo metadata returned no dependency graph".to_owned()];
+    };
+    let names: HashMap<&PackageId, &str> = meta
+        .packages
+        .iter()
+        .map(|p| (&p.id, p.name.as_str()))
+        .collect();
+    // Normal and build dependencies only: what ends up in the shipped binary.
+    let deps: HashMap<&PackageId, Vec<&PackageId>> = resolve
+        .nodes
+        .iter()
+        .map(|node| {
+            let ds = node
+                .deps
+                .iter()
+                .filter(|d| {
+                    d.dep_kinds
+                        .iter()
+                        .any(|k| k.kind != DependencyKind::Development)
+                })
+                .map(|d| &d.pkg)
+                .collect();
+            (&node.id, ds)
+        })
+        .collect();
+
+    let mut violations = Vec::new();
+    for member in &meta.workspace_members {
+        let Some(&name) = names.get(member) else {
+            continue;
+        };
+        let direct = deps.get(member).cloned().unwrap_or_default();
+
+        if name != BINDING_CRATE {
+            for d in &direct {
+                let dep = names.get(d).copied().unwrap_or("?");
+                if QT_CRATES.contains(&dep) {
+                    violations.push(format!("{name} depends on {dep}; only {BINDING_CRATE} may"));
+                }
+                if dep == BINDING_CRATE {
+                    violations.push(format!("{name} depends on {BINDING_CRATE}"));
+                }
+            }
+        }
+
+        if name == "lunfa-core" {
+            for dep in reachable(member, &deps) {
+                let dep = names.get(dep).copied().unwrap_or("?");
+                if QT_CRATES.contains(&dep) {
+                    violations.push(format!(
+                        "lunfa-core reaches {dep}; the core must not know Qt"
+                    ));
+                }
+            }
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    violations
+}
+
+fn reachable<'a>(
+    start: &'a PackageId,
+    deps: &HashMap<&'a PackageId, Vec<&'a PackageId>>,
+) -> HashSet<&'a PackageId> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(id) = stack.pop() {
+        for &d in deps.get(id).map(Vec::as_slice).unwrap_or_default() {
+            if seen.insert(d) {
+                stack.push(d);
+            }
+        }
+    }
+    seen
+}
+
+// ---------------------------------------------------------------- docs
+
+fn docs(check: bool) -> Result<()> {
+    let path = workspace_root()?.join("docs").join("commands.md");
+    let wanted = render_commands_md();
+    if check {
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current.replace("\r\n", "\n") != wanted {
+            bail!("docs/commands.md is out of date: run `cargo xtask docs` and commit it");
+        }
+        say("docs: docs/commands.md is up to date");
+    } else {
+        std::fs::write(&path, wanted).with_context(|| format!("writing {}", path.display()))?;
+        say(&format!("docs: wrote {}", path.display()));
+    }
+    Ok(())
+}
+
+fn render_commands_md() -> String {
+    use lunfa_core::{API_VERSION, RequestId, registry};
+    let mut md = String::new();
+    md.push_str("# Commands\n\n");
+    md.push_str(
+        "<!-- Generated by `cargo xtask docs` from lunfa-core's registry. Do not edit. -->\n\n",
+    );
+    md.push_str(&format!("Protocol version {API_VERSION}. "));
+    md.push_str(
+        "Every action in Lunfa is one of these commands. The UI, `lunfa-cli session`, tests \
+         and (later) the MCP server all send the same JSON. Each command is answered by \
+         exactly one event with the same `request_id`: the reply below, or `error`.\n\n",
+    );
+    md.push_str("| Command | Reply | What it does |\n|---|---|---|\n");
+    for info in registry() {
+        md.push_str(&format!(
+            "| `{}` | `{}` | {} |\n",
+            info.name,
+            info.reply.name(),
+            info.summary
+        ));
+    }
+    md.push_str("\n## Examples\n\n```text\n");
+    for info in registry() {
+        let example = info.kind.example(RequestId(1));
+        let json = command_json(&example);
+        md.push_str(&format!("{json}\n"));
+    }
+    md.push_str("```\n\nTry them: `echo '<line>' | lunfa-cli session`.\n");
+    md
+}
+
+fn command_json(command: &lunfa_core::Command) -> String {
+    serde_json::to_string(command).unwrap_or_else(|err| format!("<could not encode: {err}>"))
+}
+
+// ---------------------------------------------------------------- smoke
+
+fn smoke(screenshot: &Path) -> Result<()> {
+    let root = workspace_root()?;
+    let status = Command::new(env_cargo())
+        .args(["build", "--package", "lunfa-qt", "--bin", "lunfa"])
+        .current_dir(&root)
+        .status()
+        .context("could not run cargo build")?;
+    if !status.success() {
+        bail!("building lunfa failed");
+    }
+
+    let exe = root
+        .join("target")
+        .join("debug")
+        .join(format!("lunfa{}", std::env::consts::EXE_SUFFIX));
+    let shot = if screenshot.is_absolute() {
+        screenshot.to_owned()
+    } else {
+        root.join(screenshot)
+    };
+    if let Some(dir) = shot.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let _ = std::fs::remove_file(&shot);
+
+    say(&format!(
+        "smoke: running {} --screenshot {}",
+        exe.display(),
+        shot.display()
+    ));
+    let mut child = Command::new(&exe)
+        .arg("--screenshot")
+        .arg(&shot)
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("QT_QUICK_BACKEND", "software")
+        // Without this, Qt may send QML warnings to journald and we would never see them.
+        .env("QT_FORCE_STDERR_LOGGING", "1")
+        .env("LUNFA_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start {}", exe.display()))?;
+
+    let mut stderr_pipe = child.stderr.take().context("no stderr pipe")?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr_pipe.read_to_string(&mut text);
+        text
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            bail!("lunfa did not exit within 60 s");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr = reader.join().unwrap_or_default();
+    say("smoke: app stderr follows");
+    for line in stderr.lines() {
+        say(&format!("  | {line}"));
+    }
+
+    let mut problems = qml_problems(&stderr);
+    if !status.success() {
+        problems.push(format!("lunfa exited with {status}"));
+    }
+    match std::fs::read(&shot) {
+        Ok(bytes) if bytes.starts_with(b"\x89PNG") && bytes.len() > 1000 => {
+            say(&format!(
+                "smoke: screenshot {} ({} bytes)",
+                shot.display(),
+                bytes.len()
+            ));
+        }
+        Ok(bytes) => problems.push(format!(
+            "screenshot is not a real PNG ({} bytes)",
+            bytes.len()
+        )),
+        Err(err) => problems.push(format!("no screenshot at {}: {err}", shot.display())),
+    }
+    if problems.is_empty() {
+        say("smoke: ok");
+        Ok(())
+    } else {
+        bail!("smoke failed:\n  {}", problems.join("\n  "))
+    }
+}
+
+/// QML warnings and errors in the app's stderr. Production QML has no console.log, so any
+/// `qml:` line is a problem too.
+fn qml_problems(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|l| {
+            l.contains(".qml:")
+                || l.trim_start().starts_with("qml:")
+                || l.contains("QQmlApplicationEngine failed")
+                || l.contains("<Unknown File>")
+        })
+        .map(|l| format!("QML problem: {l}"))
+        .collect()
+}
+
+fn env_cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qml_problems_are_found() {
+        let log = "INFO core started\nqrc:/qt/qml/Lunfa/Main.qml:12:5: ReferenceError: x is not defined\nqml: hi\n";
+        assert_eq!(qml_problems(log).len(), 2);
+        assert!(qml_problems("INFO core started\n").is_empty());
+    }
+
+    #[test]
+    fn commands_md_lists_every_command() {
+        let md = render_commands_md();
+        for info in lunfa_core::registry() {
+            assert!(
+                md.contains(&format!("| `{}` |", info.name)),
+                "{} missing",
+                info.name
+            );
+        }
+    }
+}

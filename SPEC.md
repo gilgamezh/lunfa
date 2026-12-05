@@ -1,14 +1,18 @@
 # signaal: design spec
 
-Version 0, 05/12/2026. Short on purpose. Background and evidence are in `research/`.
+Version 1, 05/12/2026. Short on purpose. The case for the project is in `WHY.md`;
+background and evidence are in `research/`.
 
 ## Goal
 
 A native Signal desktop client with Telegram Desktop's speed and feel.
 
-- Runs as a **linked device**; the phone stays the primary.
-- Linux, macOS and Windows.
-- **Installs in seconds, with no compiling**: Flatpak first on Linux.
+- Runs as a **linked device**; each account's phone stays its primary.
+- **Several accounts** in one app, all online at once.
+- **History from day one:** import it at link time and from Signal backups, and keep
+  your own backups.
+- Linux, macOS and Windows. **Installs in seconds, with no compiling:** Flatpak and
+  **AUR, always**.
 - Open source, **AGPL-3.0** (forced by libsignal, and fine by us).
 
 ## Not in v1
@@ -28,27 +32,33 @@ payments, registering as a primary device, group admin, sticker creator.
 4. **Keyboard first.** Everything reachable without the mouse.
 5. **Secure by default.** Acknowledge a message to the server only after it is saved.
    Encrypted database. Never fall back to a plaintext key without asking.
-6. **Keep up with Signal.** Signal's server changes break third-party clients several
+6. **Nothing leaves the machine silently.** Message content goes to a third party (a
+   transcription or AI provider) only after the user opts in to that provider by name.
+7. **Keep up with Signal.** Signal's server changes break third-party clients several
    times a year. Pinned dependencies, a daily canary build, same-day fixes on every OS.
 
 ## Architecture
 
 ```
-crates/signaal-core   Rust only, no Qt: Signal backend, app database, keyring, startup
-crates/signaal-cli    headless client on the core: link, send, receive, --diagnose
+crates/signaal-core   Rust only, no Qt: Signal backend, accounts, app database, keyring, startup
+crates/signaal-cli    headless client on the core: link, send, receive, import, backup, --diagnose
 crates/signaal-qt     the only crate that knows the Qt binding: a few facade objects and models
 qml/                  the UI; talks only to the facades
 ```
 
 - **Core API:** a `Command` enum goes in, an `Event` enum comes out, and read queries
   return plain structs. The core runs on its own tokio runtime.
+- **Accounts:** one `Account` per Signal account, each with its own linked device,
+  databases and keyring entry. They all run at once and share the UI, an account
+  switcher, the tray and notifications.
 - **Signal backend:** presage (built on libsignal-service-rs and libsignal), behind a
   `Backend` trait so it can be replaced.
 - **One object per id.** The core keeps a single store keyed by id; the UI holds ids,
   never pointers. Changes are flags collected per object and flushed to the UI once per
   frame, where they become model role updates (Telegram Desktop's `Data::Changes` idea).
-- **Facades in `signaal-qt`:** `App` (startup state, errors), `ChatList`, `Timeline`
-  (one per open chat), `Composer`, `Media` (image provider) and `Settings`.
+- **Facades in `signaal-qt`:** `App` (startup state, errors), `Accounts`, `ChatList`,
+  `Timeline` (one per open chat), `Composer`, `Search`, `Media` (image provider) and
+  `Settings`.
 - **The message list** is a QML `ListView` over a sliding window of message ids around
   the visible message, loading more near either edge. Delegates are light and reused.
   Each message's height is cached per width.
@@ -57,10 +67,10 @@ qml/                  the UI; talks only to the facades
 
 ## Storage and secrets
 
-- **Two encrypted SQLite databases (SQLCipher):**
+- **Two encrypted SQLite databases (SQLCipher) per account:**
   - presage's protocol store, used as presage ships it.
   - signaal's own app store: chats, messages with real columns, reactions, attachments,
-    unread counters, and full-text search (FTS5) with no hit cap.
+    transcripts, schedules and unread counters, plus full-text search.
 - **The key** is a random 256-bit value, kept in the OS keyring: Secret Service or the
   Secret portal on Linux, Keychain on macOS, Credential Manager on Windows.
 - **No keyring?** Ask for a passphrase. Argon2id turns it into a key that wraps the
@@ -69,6 +79,91 @@ qml/                  the UI; talks only to the facades
 - **Receiving:** save the decrypted message and the new encryption state in one
   transaction, then acknowledge the message to the server. Reactions, edits and deletes
   that arrive before their message wait until it shows up.
+
+## History: import and backups
+
+Signal uses one backup format everywhere: Backups.proto frames, used by link-time sync
+and by on-device backups on Android, iOS and Desktop since 09/2026. signaal has **one
+importer** for that format and feeds it from these sources:
+
+1. **Link & Sync.** At linking, the phone uploads an encrypted archive through Signal's
+   server, and signaal downloads and imports it. That brings all text plus the last 45
+   days of media. presage can't do this yet (issue #396): build it with libsignal and
+   offer it upstream.
+2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
+   by signaal itself. Media sits in a separate, deduplicated folder.
+3. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
+   only during a phone's first-time setup. Re-check when that changes.
+
+How imports work:
+- **Merge, never duplicate.** A message's identity is (author, sent timestamp). A later
+  import only fills gaps.
+- **Backups signaal writes:** scheduled, encrypted, in Signal's on-device format, with
+  rotation (keep the last N).
+  - Every backup is checked with libsignal's backup validator before it's kept, so the
+    official apps can restore it.
+  - Like Signal, leave out disappearing messages with timers of 24 hours or less.
+
+## Search (first class)
+
+- **One box** for chats, messages, people, files, links and voice-note transcripts.
+- **Instant:** results as you type, from the local database, working offline across
+  imported history.
+- **Filters:** chat, sender, type (media, files, links, voice), date range and account.
+  Every result opens in context.
+- **No hit cap.** FTS5 with a tokenizer that handles diacritics and CJK text.
+
+## Scheduled and quiet sends
+
+- **Scheduled sends.** Signal's servers can't hold scheduled messages, so signaal sends
+  them only while it's running.
+  - A send missed while the app was closed asks at the next start: send now, edit or
+    drop.
+  - Schedules are stored encrypted, per account.
+  - Later: a headless signaal on an always-on machine could fire them.
+- **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
+  lever is the `urgent=false` delivery hint, which delays the recipient's notification
+  instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
+  the UI. No private extensions to the protocol (D4).
+
+## Voice-to-text and AI (opt-in)
+
+- **Voice-note transcription** is Telegram Premium's headline feature; signaal includes
+  it free.
+- **Engines, in order:**
+  1. Local **whisper.cpp**, the default. The model downloads on first use, and the size
+     is chosen by the user.
+  2. A self-hosted Whisper server.
+  3. Any cloud transcription endpoint compatible with OpenAI's API.
+  - API keys live in the keyring.
+- **Claude and other language models** fit the text features: translation, summaries
+  and writing help. The Claude API takes no audio input (checked 05/12/2026), so it
+  can't be the transcription engine.
+- **Privacy rules (principle 6):**
+  - Nothing goes to a cloud provider until the user opts in to it, and the opt-in says
+    where the data goes.
+  - The UI warns that sending a contact's message to a cloud provider breaks the
+    end-to-end promise that contact relied on.
+  - Never for view-once or disappearing messages.
+  - Results are stored encrypted and deleted with their message, and anything processed
+    in the cloud carries a visible marker.
+
+## Telegram Premium features, free
+
+All of these run on the client, so signaal can offer them to everyone:
+- Voice-to-text and translation.
+- Advanced chat management: a default folder, auto-archive, and tidy message requests.
+- Message tags and folder tags.
+- Local folders and pins beyond Signal's synced limits.
+- Quick-reply templates.
+- Faster parallel downloads.
+- Writing help (opt-in).
+- Wallpapers and themes.
+- Checklists in Note to Self.
+
+Not possible on Signal, because they depend on the server or the protocol: bigger
+uploads, custom or animated emoji, message effects, emoji status, stories features,
+gifts, badges, last-seen options, and enforced no-forwarding.
 
 ## Startup
 
@@ -95,6 +190,7 @@ keyring → open database → show UI from the database → connect → drain qu
 - Esc closes one layer at a time.
 - Per chat, remember the scroll position and the draft (with cursor and reply).
 - Optimistic send: the message appears at once.
+- Accounts switch from the sidebar and the tray.
 - A calm UI:
   - "Connecting…" shows only after a delay.
   - The chat list doesn't reorder under the mouse.
@@ -102,27 +198,42 @@ keyring → open database → show UI from the database → connect → drain qu
 - Native tray icon with an unread count, native notifications with privacy levels, and
   Wayland first.
 
+## Packaging
+
+- **Linux:**
+  - Flathub, on the KDE runtime.
+  - **AUR, always:** a `-bin` package built from release artifacts (installs in
+    seconds) and a `-git` package. CI updates both on every release.
+- **macOS:** a notarised DMG.
+- **Windows:** an MSIX through the Microsoft Store.
+- One CI pipeline builds every target on each tag, so nobody compiles locally.
+
 ## Milestones
 
 - **M0, spike.**
-  - `signaal-cli` links by QR code, receives and sends text.
-  - A hello-world QML app with the chosen binding builds in CI as a Flatpak, a macOS
-    app and a Windows app.
+  - `signaal-cli` links by QR code, receives and sends text, and downloads and parses
+    a Link & Sync archive (the riskiest v1 piece).
+  - A hello-world QML app with the chosen binding builds in CI as a Flatpak, an AUR
+    `-bin` package, a macOS app and a Windows app.
 - **M1, read.**
-  - Chat list and timeline from the database.
+  - Multiple accounts in the core.
+  - Chat list and timeline from the database, and Link & Sync import.
   - Receive every message type, show attachments, send notifications.
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
+  - Scheduled and quiet sends.
 - **M3, Telegram feel.**
-  - The must-haves above, plus search with filters, local folders and app lock.
+  - The must-haves, first-class search, the account switcher and app lock.
+  - Backup import and backup creation.
 - **M4, ship.**
-  - Flathub, a notarised macOS DMG, an MSIX in the Microsoft Store.
+  - Voice-to-text, translation and the free Premium features.
+  - Flathub, AUR, a notarised macOS DMG and an MSIX in the Microsoft Store.
   - A relink flow, a build-expiry check, and the daily canary.
 - **Later.**
-  - History import when linking: no Rust stack can do this yet; contribute it to presage, issue #396.
+  - Calls (RingRTC), group admin and pop-out chat windows.
   - Pins, archive and mute that reach the phone: needs writes to Signal's storage service.
-  - Group admin, calls (RingRTC), multiple accounts, pop-out chat windows.
+  - A headless scheduler on an always-on machine.
 
 ## Targets to measure
 
@@ -131,16 +242,27 @@ Telegram Desktop:
 
 - Time from a cold start to a usable chat list.
 - Time to open a chat with 10k messages.
+- Time from typing to the first search results, across 100k messages.
 - Memory use with 500 chats.
 
-The aim is to beat Signal Desktop on all three.
+The aim is to beat Signal Desktop on all four.
 
 ## Rules toward Signal
 
-- Send our own user agent, `signaal/<version>`, and never pretend to be Signal Desktop.
-- Declare only the capabilities we really implement.
-- Pick a distinct public name before release: "signaal" is only a code name.
+- A distinct public name that doesn't mean "Signal" in any language (the LibreSignal
+  precedent). Pick it before anything is public.
 - No Signal logo, and a clear "unofficial, not affiliated with Signal" note.
+- Our own user agent, `signaal/<version>`, and never pretend to be Signal Desktop.
+- Declare only the capabilities we really implement, and keep up with protocol changes
+  such as SPQR.
+- No spam tooling: no bulk sends, and no auto-replies to strangers. Respect rate limits
+  and Signal's remote configuration.
+- Never send our users to Signal's support. Report problems upstream (presage first)
+  with a minimal reproduction.
+- **Give back:**
+  - A "Donate to Signal" link (signal.org/donate) in the app.
+  - Upstream patches to presage and libsignal-service-rs, starting with Link & Sync
+    import.
 
 ## Open decisions
 
@@ -155,7 +277,9 @@ The aim is to beat Signal Desktop on all three.
   - Use presage directly, or through Flare's new UI-independent `flare-backend`?
     flare-backend is cleaner, but has one maintainer.
   - Decide in M0.
-- **D3, public name and app id.**
+- **D3, public name and app id.** Decide this first.
   - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
     `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
     `io.github.gilgamezh.<App>`.
+- **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
+  honest label, or drop silent sends until Signal adds a real flag?

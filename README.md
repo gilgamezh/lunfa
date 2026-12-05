@@ -9,6 +9,7 @@ without being understood by outsiders. Its working code name was "signaal", Dutc
 
 - `WHY.md`: how it compares with Telegram Desktop and Signal Desktop, and why it should exist.
 - `SPEC.md`: the design, short on purpose.
+- `CLAUDE.md`: how to work on this repo (decisions, build traps, reference checkouts, rules for agents).
 - `research/`: background reports on Telegram Desktop, Signal-Desktop and the Rust/Qt stack.
 
 Status: design. No code yet.

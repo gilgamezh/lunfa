@@ -1,0 +1,69 @@
+[workspace]
+members = ["crates/*", "xtask"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1" # libsignal's minimum; raise deliberately
+license = "AGPL-3.0-only"
+publish = false
+repository = "https://github.com/gilgamezh/lunfa"
+
+[workspace.dependencies]
+lunfa-core = { path = "crates/lunfa-core" }
+
+anyhow = "1.0.105"
+cargo_metadata = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+insta = { version = "1.49.0", features = ["json"] }
+proptest = "1.12.0"
+# Pinned exactly: Qt Bridges is a Technology Preview and breaks its API between releases.
+qtbridge = "=0.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "ansi", "std"] }
+
+# Lint policy: research/rust-best-practices.md §2. Every member opts in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+large_futures = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_future = "deny"
+indexing_slicing = "warn"
+as_conversions = "warn"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+string_slice = "warn"
+missing_errors_doc = "warn"
+clone_on_ref_ptr = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+# presage arrives in M0 with its [patch.crates-io] entries and
+# `[profile.dev.package.libcrux-ml-kem] opt-level = 3` (see CLAUDE.md, "Build traps").

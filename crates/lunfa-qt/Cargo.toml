@@ -1,0 +1,25 @@
+[package]
+name = "lunfa-qt"
+description = "Lunfa's desktop app: the only crate that knows the Qt binding (Qt Bridges)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lunfa"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lunfa-core.workspace = true
+qtbridge.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

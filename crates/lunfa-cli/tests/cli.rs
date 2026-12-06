@@ -209,3 +209,35 @@ fn session_with_no_input_still_reports_startup() {
         "{\"type\":\"startup_state\",\"request_id\":null,\"state\":\"ready\"}\n"
     );
 }
+
+#[test]
+fn presage_refuses_every_send_until_a_chat_is_allowed() {
+    // No network here: the guard answers before the backend is asked, and the backend
+    // only says it cannot send yet.
+    let input =
+        r#"{"type":"send_text","request_id":1,"account":"acc-1","chat":"note-to-self","text":"x"}"#;
+    let out = run(&["session"], input);
+    assert!(out.contains(r#""code":"not_allowed""#), "{out}");
+    let out = run(&["--allow-send", "note-to-self", "session"], input);
+    assert!(!out.contains("not_allowed"), "{out}");
+    assert!(out.contains(r#""request_id":1"#), "{out}");
+}
+
+#[test]
+fn a_bad_allow_list_env_var_stops_the_cli_without_echoing_it() {
+    let run = Run::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_lunfa-cli"))
+        .args(["info"])
+        .env("LUNFA_LOG", "off")
+        .env("LUNFA_DATA_DIR", run.data.path())
+        .env("LUNFA_SEND_ALLOW_LIST", "note-to-self,+31612345678")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("LUNFA_SEND_ALLOW_LIST"), "{err}");
+    assert!(
+        !err.contains("+316"),
+        "never echo what looks like a number: {err}"
+    );
+}

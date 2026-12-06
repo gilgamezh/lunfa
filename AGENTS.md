@@ -24,7 +24,9 @@ project context; `research/rust-best-practices.md` and
   Signal phone numbers, safety numbers and message content.
 - **Testing with a real Signal account:** put an allow-list guard in front of the
   backend, as faro does (its D62), so a bug can't message real contacts. A spare test
-  number is the long-term answer.
+  number is the long-term answer. Lunfa's is `lunfa-core::guard`: every send through a
+  Signal server goes only to chats named with `--allow-send` or `LUNFA_SEND_ALLOW_LIST`,
+  empty by default (so nothing is sent until you name one, e.g. `note-to-self`).
 
 ## Everything is a command, and everything is checkable headless
 

@@ -1,0 +1,213 @@
+//! The send allow-list (the testing guard in `AGENTS.md`): a backend that talks to a
+//! Signal server only ever sees sends to chats on the list.
+
+#![cfg(test)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use lunfa_core::{
+    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, Command, Core,
+    ErrorCode, Event, FakeBackend, Message, MessageId, MessagePage, MessageStatus, RequestId,
+    SendAllowList, Server, dispatch,
+};
+
+/// Pretends to talk to staging and records every send it is asked for.
+#[derive(Debug, Default)]
+struct Recorder {
+    sends: Rc<RefCell<Vec<ChatId>>>,
+}
+
+impl Backend for Recorder {
+    fn name(&self) -> &'static str {
+        "recorder"
+    }
+
+    fn server(&self) -> Option<Server> {
+        Some(Server::Staging)
+    }
+
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
+        Ok(vec![AccountSummary { id: account() }])
+    }
+
+    async fn link_device(
+        &self,
+        _device_name: &str,
+        _on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+
+    async fn chats(&self, _account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    async fn messages(
+        &self,
+        _account: &AccountId,
+        _chat: &ChatId,
+        _before: Option<&MessageId>,
+        _limit: u32,
+    ) -> Result<MessagePage, BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+
+    async fn send_text(
+        &self,
+        _account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        self.sends.borrow_mut().push(chat.clone());
+        Ok(Message {
+            id: MessageId::try_from("m1").unwrap(),
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms: 1,
+            status: Some(MessageStatus::Sent),
+        })
+    }
+}
+
+fn account() -> AccountId {
+    AccountId::try_from("acc-1").unwrap()
+}
+
+fn chat(id: &str) -> ChatId {
+    ChatId::try_from(id).unwrap()
+}
+
+fn send(request_id: u64, to: &str) -> Command {
+    Command::SendText {
+        request_id: RequestId(request_id),
+        account: account(),
+        chat: chat(to),
+        text: "hola".into(),
+    }
+}
+
+fn run(backend: &Recorder, allow: &SendAllowList, command: Command) -> Event {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(dispatch(backend, allow, command, &mut |_| {}))
+}
+
+#[test]
+fn an_empty_list_refuses_even_note_to_self_and_the_backend_never_sees_it() {
+    let backend = Recorder::default();
+    let event = run(&backend, &SendAllowList::default(), send(1, "note-to-self"));
+    let Event::Error {
+        request_id, code, ..
+    } = event
+    else {
+        panic!("expected a refusal, got {event:?}");
+    };
+    assert_eq!(request_id, Some(RequestId(1)));
+    assert_eq!(code, ErrorCode::NotAllowed);
+    assert!(backend.sends.borrow().is_empty());
+}
+
+#[test]
+fn only_listed_chats_reach_the_backend() {
+    let backend = Recorder::default();
+    let allow = SendAllowList::parse("note-to-self").unwrap();
+
+    let ok = run(&backend, &allow, send(1, "note-to-self"));
+    assert!(matches!(ok, Event::MessageSent { .. }), "{ok:?}");
+
+    let refused = run(&backend, &allow, send(2, "aci:someone-else"));
+    assert!(
+        matches!(
+            refused,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(*backend.sends.borrow(), vec![chat("note-to-self")]);
+}
+
+#[test]
+fn the_refusal_names_the_chat_but_never_the_text() {
+    let backend = Recorder::default();
+    let command = Command::SendText {
+        request_id: RequestId(1),
+        account: account(),
+        chat: chat("aci:x"),
+        text: "marker-0d5c".into(),
+    };
+    let Event::Error { message, .. } = run(&backend, &SendAllowList::default(), command) else {
+        panic!("expected a refusal");
+    };
+    assert!(message.contains("aci:x"), "{message}");
+    assert!(!message.contains("marker-0d5c"), "{message}");
+}
+
+#[test]
+fn backends_with_no_server_are_not_guarded() {
+    // The demo has nobody to protect; the UI team sends on it all day.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let demo = FakeBackend::demo_static();
+    let command = Command::SendText {
+        request_id: RequestId(1),
+        account: AccountId::try_from(lunfa_core::DEMO_ACCOUNT).unwrap(),
+        chat: chat(lunfa_core::DEMO_EXAMPLE_CHAT),
+        text: "hola".into(),
+    };
+    let event = rt.block_on(dispatch(
+        &demo,
+        &SendAllowList::default(),
+        command,
+        &mut |_| {},
+    ));
+    assert!(matches!(event, Event::MessageSent { .. }), "{event:?}");
+}
+
+#[test]
+fn the_core_thread_applies_its_list() {
+    let allow = SendAllowList::parse("note-to-self").unwrap();
+    let (core, mut events) = Core::spawn_with(allow, Recorder::default).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    let sender = core.sender();
+    sender.submit_blocking(send(1, "note-to-self")).unwrap();
+    sender.submit_blocking(send(2, "aci:other")).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::MessageSent { .. })
+    ));
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::Error {
+            code: ErrorCode::NotAllowed,
+            ..
+        })
+    ));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn core_spawn_starts_with_an_empty_list() {
+    let (core, mut events) = Core::spawn(Recorder::default).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    core.sender()
+        .submit_blocking(send(1, "note-to-self"))
+        .unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::Error {
+            code: ErrorCode::NotAllowed,
+            ..
+        })
+    ));
+    core.shutdown().unwrap();
+}

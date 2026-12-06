@@ -4,7 +4,7 @@
 #![cfg(test)]
 
 use lunfa_core::session::{MAX_LINE_BYTES, decode_command, encode_event};
-use lunfa_core::{CommandKind, ErrorCode, Event, FakeBackend, RequestId, dispatch};
+use lunfa_core::{CommandKind, ErrorCode, Event, FakeBackend, RequestId, SendAllowList, dispatch};
 use proptest::prelude::*;
 use strum::IntoEnumIterator;
 
@@ -59,7 +59,7 @@ proptest! {
     ) {
         let backend = if failing { FakeBackend::failing("x") } else { FakeBackend::demo_static() };
         let command = kind.example(RequestId(id));
-        let event = runtime().block_on(dispatch(&backend, command, &mut |_| {}));
+        let event = runtime().block_on(dispatch(&backend, &SendAllowList::default(), command, &mut |_| {}));
         prop_assert_eq!(event.request_id(), Some(RequestId(id)));
         let expected = kind.info().reply;
         prop_assert!(

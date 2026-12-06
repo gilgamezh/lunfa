@@ -99,8 +99,10 @@ importer** for that format and feeds it from these sources:
 
 1. **Link & Sync.** At linking, the phone uploads an encrypted archive through Signal's
    server, and Lunfa downloads and imports it. That brings all text plus the last 45
-   days of media. presage can't do this yet (issue #396): build it with libsignal and
-   offer it upstream.
+   days of media. presage hands out the one-time key (PR #442, 13/10/2026); the rest
+   is in `lunfa-presage`, no fork. M0 downloads, decrypts and counts it
+   (`lunfa-cli link --history`); where it is imported is D5.
+   Details: `research/link-and-sync.md`.
 2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
    by Lunfa itself. Media sits in a separate, deduplicated folder.
 3. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
@@ -368,3 +370,6 @@ The aim is to beat Signal Desktop on all four.
     `io.github.gilgamezh.<App>`.
 - **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
   honest label, or drop silent sends until Signal adds a real flag?
+- **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
+  Recommended: the app database, with contacts' and groups' keys also written to
+  presage's store, as faro does (`research/link-and-sync.md`).

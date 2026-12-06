@@ -41,6 +41,7 @@ Link & Sync. **Rules for any agent are in `AGENTS.md`**; this file adds the Clau
 | `research/llm-built-apps.md` | Lessons from ArtCraft, apps built mostly by Claude agents: the guardrails to copy, and what went wrong. |
 | `research/signal-clients.md` | Survey of ~25 other Signal clients (05/12/2026), with faro and vernam in depth. Check here before building something someone else already solved. |
 | `research/signal-desktop.md` | How the official desktop app works: storage, Link & Sync, sync messages, backups. |
+| `research/link-and-sync.md` | Link & Sync on presage: the flow, the archive's format and crypto, faro's version, the M0 spike, and where history should live (D5). |
 | `research/telegram-desktop.md` | How Telegram Desktop gets its speed and feel. |
 | `research/rust-qt-signal-stack.md` | The Signal stack (libsignal, libsignal-service-rs, presage) and the Rust-Qt binding options. |
 | `research/video/` | Transcript of Qt's Qt Bridges tutorial video (02/11/2026). |
@@ -97,6 +98,8 @@ Link & Sync. **Rules for any agent are in `AGENTS.md`**; this file adds the Clau
   domain.**
 - **D4:** "quiet send" with `urgent=false`. This needs a patch: libsignal-service-rs
   hard-codes `urgent: true` in `src/websocket/sender.rs`.
+- **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
+  database (M1). See `research/link-and-sync.md`.
 
 ## Milestones (full list in `SPEC.md`)
 

@@ -66,11 +66,12 @@ docs: ## Regenerate docs/commands.md from the command registry
 docs-check: ## Fail if docs/commands.md is stale
 	$(CARGO) xtask docs --check
 
-smoke: ## Run the app offscreen; fail on QML warnings; screenshot to target/screenshots/
+smoke: ## Run the app offscreen (presage, then demo data); fail on QML warnings; screenshots to target/screenshots/
 	$(CARGO) xtask smoke --screenshot $(SHOTS)/lunfa.png
+	$(CARGO) xtask smoke --demo --screenshot $(SHOTS)/lunfa-demo.png
 
-screenshot: smoke ## Same as smoke; prints where the PNG is
-	@echo "screenshot: $(SHOTS)/lunfa.png"
+screenshot: smoke ## Same as smoke; prints where the PNGs are
+	@echo "screenshots: $(SHOTS)/lunfa.png $(SHOTS)/lunfa-demo.png"
 
 ci: fmt-check lint test doc deny layers docs-check smoke ## Everything the Linux CI job runs
 

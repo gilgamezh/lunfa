@@ -11,6 +11,7 @@ pub mod chat;
 pub mod engine;
 pub mod error;
 pub mod fake;
+pub mod guard;
 pub mod ids;
 pub mod server;
 pub mod session;
@@ -26,6 +27,7 @@ pub use chat::{ChatId, ChatKind, ChatSummary, InvalidId, Message, MessageId, Mes
 pub use engine::{CommandSender, Core, SubmitError, dispatch};
 pub use error::CoreError;
 pub use fake::{DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend};
+pub use guard::{SEND_ALLOW_LIST_ENV, SendAllowList};
 pub use ids::{AccountId, InvalidAccountId, RequestId};
 pub use server::{Server, UnknownServer};
 pub use storage::StorageError;

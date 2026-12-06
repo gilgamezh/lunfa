@@ -28,3 +28,5 @@ Where code is copied, the original copyright notice is kept in the file.
 - faro (https://github.com/harababurel/faro), crates/faro-presage (rev 80662a2):
   the shape of running presage on a dedicated thread inside a tokio LocalSet behind
   a command/event seam, followed in lunfa-core's engine and lunfa-presage.
+- faro, crates/faro-core/src/guard.rs (rev 80662a2, its D62): the send allow-list,
+  followed in crates/lunfa-core/src/guard.rs.

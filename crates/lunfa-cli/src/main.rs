@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
-    Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS, RequestId, Server,
-    registry,
+    ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS, RequestId,
+    SEND_ALLOW_LIST_ENV, SendAllowList, Server, registry,
 };
 use lunfa_presage::PresageBackend;
 use tokio::sync::mpsc;
@@ -44,6 +44,11 @@ struct Opts {
     /// directory. Each server gets its own subdirectory.
     #[arg(long, global = true, value_name = "PATH")]
     data_dir: Option<PathBuf>,
+    /// A chat Lunfa may send to; repeat for more. Adds to LUNFA_SEND_ALLOW_LIST. Sends
+    /// through a Signal server go only to listed chats (the testing guard in AGENTS.md);
+    /// with none listed, nothing is sent. Note to Self is `note-to-self`.
+    #[arg(long = "allow-send", global = true, value_name = "CHAT", value_parser = parse_chat)]
+    allow_send: Vec<ChatId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -82,6 +87,10 @@ enum Cmd {
     Session,
 }
 
+fn parse_chat(text: &str) -> Result<ChatId, lunfa_core::InvalidId> {
+    ChatId::try_from(text)
+}
+
 fn main() -> Result<()> {
     init_logging();
     let cli = Cli::parse();
@@ -107,6 +116,22 @@ fn init_logging() {
         .with_writer(io::stderr)
         .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
         .init();
+}
+
+/// The send allow-list: LUNFA_SEND_ALLOW_LIST plus every --allow-send.
+fn allow_list(opts: &Opts) -> Result<SendAllowList> {
+    let mut list = match std::env::var(SEND_ALLOW_LIST_ENV) {
+        Ok(text) => SendAllowList::parse(&text)
+            .with_context(|| format!("{SEND_ALLOW_LIST_ENV} holds an invalid chat id"))?,
+        Err(std::env::VarError::NotPresent) => SendAllowList::default(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{SEND_ALLOW_LIST_ENV} is not valid UTF-8")
+        }
+    };
+    for chat in &opts.allow_send {
+        list.insert(chat.clone());
+    }
+    Ok(list)
 }
 
 fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
@@ -242,14 +267,15 @@ struct Client {
 
 impl Client {
     fn start(opts: &Opts) -> Result<Self> {
+        let allow = allow_list(opts)?;
         let (core, events) = match opts.backend {
-            BackendChoice::Fake => Core::spawn(FakeBackend::new),
-            BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+            BackendChoice::Fake => Core::spawn_with(allow, FakeBackend::new),
+            BackendChoice::Demo => Core::spawn_with(allow, FakeBackend::demo),
             BackendChoice::Presage => {
                 let root = lunfa_core::storage::data_root(opts.data_dir.as_deref())?;
                 let dir = lunfa_core::storage::open_server_dir(&root, opts.servers)?;
                 let server = opts.servers;
-                Core::spawn(move || PresageBackend::new(server, dir))
+                Core::spawn_with(allow, move || PresageBackend::new(server, dir))
             }
         }
         .context("could not start the core")?;

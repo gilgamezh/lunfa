@@ -362,6 +362,9 @@ pub enum ErrorCode {
     NotFound,
     /// This backend cannot do that yet.
     Unsupported,
+    /// The send allow-list (the testing guard in `AGENTS.md`) does not name this chat.
+    /// Nothing was sent.
+    NotAllowed,
 }
 
 /// What the registry says about one command.

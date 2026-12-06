@@ -15,6 +15,7 @@ use crate::api::{
 };
 use crate::backend::{Backend, BackendError, BackendErrorKind, Update};
 use crate::error::CoreError;
+use crate::guard::SendAllowList;
 use crate::ids::RequestId;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
@@ -28,19 +29,25 @@ pub const EVENT_QUEUE: usize = 256;
 /// command gets exactly one answer. Progress events (such as [`Event::LinkUrl`]) go to
 /// `progress` before the answer is returned.
 ///
+/// Sends to a backend that talks to a Signal server go through `allow` first
+/// ([`crate::guard`]): a chat not on it gets [`ErrorCode::NotAllowed`], and the backend
+/// never sees the send.
+///
 /// Needs a tokio runtime with timers enabled: some commands have a timeout.
 ///
 /// ```
-/// use lunfa_core::{dispatch, Command, Event, FakeBackend, RequestId};
+/// use lunfa_core::{dispatch, Command, Event, FakeBackend, RequestId, SendAllowList};
 ///
 /// let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
 /// let ping = Command::Ping { request_id: RequestId(1) };
-/// let event = rt.block_on(dispatch(&FakeBackend::new(), ping, &mut |_| {}));
+/// let allow = SendAllowList::default();
+/// let event = rt.block_on(dispatch(&FakeBackend::new(), &allow, ping, &mut |_| {}));
 /// assert_eq!(event, Event::Pong { request_id: RequestId(1) });
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub async fn dispatch<B: Backend>(
     backend: &B,
+    allow: &SendAllowList,
     command: Command,
     progress: &mut dyn FnMut(Event),
 ) -> Event {
@@ -114,6 +121,17 @@ pub async fn dispatch<B: Backend>(
                     request_id,
                     format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
                 );
+            }
+            if backend.server().is_some() && !allow.allows(&chat) {
+                tracing::warn!(%account, %chat, "send refused by the allow-list");
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{chat} is not on the send allow-list (the testing guard in \
+                         AGENTS.md); add it with --allow-send or LUNFA_SEND_ALLOW_LIST"
+                    ),
+                };
             }
             match backend.send_text(&account, &chat, &text).await {
                 Ok(message) => Event::MessageSent {
@@ -287,8 +305,22 @@ pub struct Core {
 }
 
 impl Core {
+    /// Starts the core thread with an empty send allow-list: a backend that talks to a
+    /// Signal server can send nothing ([`crate::guard`]). See [`Core::spawn_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the runtime or the thread cannot be created.
+    pub fn spawn<B, F>(make_backend: F) -> Result<(Self, mpsc::Receiver<Event>), CoreError>
+    where
+        B: Backend + 'static,
+        F: FnOnce() -> B + Send + 'static,
+    {
+        Self::spawn_with(SendAllowList::default(), make_backend)
+    }
+
     /// Starts the core thread. `make_backend` runs on that thread, so the backend never
-    /// has to be `Send`.
+    /// has to be `Send`. Sends go only to the chats on `allow` ([`crate::guard`]).
     ///
     /// The first event is always [`Event::StartupState`] with no request id. Events then
     /// arrive on the returned receiver; read them with `blocking_recv` from a plain thread
@@ -297,7 +329,10 @@ impl Core {
     /// # Errors
     ///
     /// Returns [`CoreError`] if the runtime or the thread cannot be created.
-    pub fn spawn<B, F>(make_backend: F) -> Result<(Self, mpsc::Receiver<Event>), CoreError>
+    pub fn spawn_with<B, F>(
+        allow: SendAllowList,
+        make_backend: F,
+    ) -> Result<(Self, mpsc::Receiver<Event>), CoreError>
     where
         B: Backend + 'static,
         F: FnOnce() -> B + Send + 'static,
@@ -317,7 +352,7 @@ impl Core {
                 let local = tokio::task::LocalSet::new();
                 local.block_on(
                     &runtime,
-                    run(make_backend, command_rx, event_tx, thread_cancel),
+                    run(make_backend, allow, command_rx, event_tx, thread_cancel),
                 );
             })
             .map_err(CoreError::Thread)?;
@@ -360,6 +395,7 @@ impl Core {
 
 async fn run<B, F>(
     make_backend: F,
+    allow: SendAllowList,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
     cancel: CancellationToken,
@@ -368,7 +404,11 @@ async fn run<B, F>(
     F: FnOnce() -> B,
 {
     let backend = make_backend();
-    tracing::info!(backend = backend.name(), "core started");
+    tracing::info!(
+        backend = backend.name(),
+        allowed_chats = allow.len(),
+        "core started"
+    );
 
     let ready = Event::StartupState {
         request_id: None,
@@ -407,7 +447,7 @@ async fn run<B, F>(
         let event = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            event = dispatch(&backend, command, &mut progress) => event,
+            event = dispatch(&backend, &allow, command, &mut progress) => event,
         };
         if !send(&events, &cancel, event).await {
             break;

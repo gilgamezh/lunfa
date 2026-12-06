@@ -15,9 +15,12 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-root-certs (Mozilla's root certificates, via presage's HTTP stack)
     "ISC",
     "LGPL-3.0-only",   # Qt Bridges (qtbridge*), statically linked: see research/qt-bridges-best-practices.md §10
     "MIT",
+    "MIT-0",
+    "MPL-2.0",         # cssparser/selectors (presage's link-preview scraper), hpke-rs, option-ext. GPL-compatible (MPL §3.3); fails if a crate is "Incompatible With Secondary Licenses"
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
@@ -36,5 +39,11 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# presage (M0) comes from git: list its exact repositories here when it lands, e.g.
-# allow-git = ["https://github.com/whisperfish/presage"]
+# presage and its Signal dependencies come from git (SPEC.md, D2). Exactly these repos.
+allow-git = [
+    "https://github.com/whisperfish/presage",
+    "https://github.com/whisperfish/libsignal-service-rs",
+    "https://github.com/whisperfish/rusqlite",          # SQLCipher build of libsqlite3-sys
+    "https://github.com/signalapp/libsignal",
+    "https://github.com/signalapp/SparsePostQuantumRatchet.git",
+]

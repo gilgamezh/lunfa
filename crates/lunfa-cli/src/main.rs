@@ -5,11 +5,16 @@
 //! without clicking (`AGENTS.md`). `lunfa-cli commands` lists them all.
 
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
-use lunfa_core::{Command, CommandSender, Core, Event, FakeBackend, RequestId, registry};
+use lunfa_core::{
+    Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS, RequestId, Server,
+    registry,
+};
+use lunfa_presage::PresageBackend;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -19,14 +24,49 @@ use tokio::sync::mpsc;
     about = "Headless Lunfa: run any command without the UI"
 )]
 struct Cli {
+    #[command(flatten)]
+    opts: Opts,
     #[command(subcommand)]
     command: Cmd,
 }
 
+/// Options every command shares.
+#[derive(Debug, clap::Args)]
+struct Opts {
+    /// Which Signal servers to use. Defaults to staging in debug builds and production in
+    /// release builds.
+    #[arg(long, global = true, value_name = "staging|production", default_value_t = Server::default_for_build())]
+    servers: Server,
+    /// Which backend runs the commands. `fake` never talks to Signal (tests, scripts).
+    #[arg(long, global = true, value_enum, default_value_t = BackendChoice::Presage)]
+    backend: BackendChoice,
+    /// Where Lunfa keeps its data. Defaults to LUNFA_DATA_DIR, then the platform's data
+    /// directory. Each server gets its own subdirectory.
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendChoice {
+    /// Signal, through presage.
+    Presage,
+    /// No network: an in-memory stand-in.
+    Fake,
+}
+
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Show the versions and the backend in use.
+    /// Show the versions, the backend and the servers in use.
     Info,
+    /// Link to a Signal account as a secondary device: shows a QR code for the phone.
+    Link {
+        /// The name the phone shows for this device.
+        #[arg(long, default_value = "Lunfa")]
+        device_name: String,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = LINK_TIMEOUT_DEFAULT_SECS)]
+        timeout: u32,
+    },
     /// List every command the core accepts.
     Commands {
         /// Print JSON instead of a table, with a valid example of each command.
@@ -46,9 +86,13 @@ fn main() -> Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     match cli.command {
-        Cmd::Info => info(&mut out),
+        Cmd::Info => info(&cli.opts, &mut out),
+        Cmd::Link {
+            device_name,
+            timeout,
+        } => link(&cli.opts, &mut out, device_name, timeout),
         Cmd::Commands { json } => commands(&mut out, json),
-        Cmd::Session => session(io::stdin().lock(), &mut out),
+        Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
 
@@ -63,8 +107,8 @@ fn init_logging() {
         .init();
 }
 
-fn info(out: &mut impl Write) -> Result<()> {
-    let mut client = Client::start()?;
+fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
+    let mut client = Client::start(opts)?;
     let answer = client.request(
         Command::GetInfo {
             request_id: RequestId(1),
@@ -76,6 +120,7 @@ fn info(out: &mut impl Write) -> Result<()> {
         core_version,
         api_version,
         backend,
+        server,
         ..
     } = answer
     else {
@@ -84,7 +129,54 @@ fn info(out: &mut impl Write) -> Result<()> {
     writeln!(out, "lunfa-cli {}", env!("CARGO_PKG_VERSION"))?;
     writeln!(out, "core {core_version}, protocol {api_version}")?;
     writeln!(out, "backend: {backend}")?;
+    match server {
+        Some(server) => writeln!(out, "servers: {server}")?,
+        None => writeln!(out, "servers: none")?,
+    }
     Ok(())
+}
+
+fn link(opts: &Opts, out: &mut impl Write, device_name: String, timeout_secs: u32) -> Result<()> {
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    let command = Command::LinkDevice {
+        request_id: RequestId(1),
+        device_name,
+        timeout_secs,
+    };
+    let answer = client.request(command, |event| {
+        if let Event::LinkUrl { url, .. } = event {
+            writeln!(out, "{}", render_qr(url)?)?;
+            writeln!(out, "{url}")?;
+            writeln!(
+                out,
+                "\nOn the phone: Signal > Settings > Linked devices > Link new device, then \
+                 scan this code. Waiting up to {timeout_secs} s..."
+            )?;
+            out.flush()?;
+        }
+        Ok(())
+    })?;
+    client.finish()?;
+    match answer {
+        Event::Linked { account, .. } => {
+            writeln!(out, "linked: {}", account.id)?;
+            Ok(())
+        }
+        Event::Error { message, .. } => bail!("{message}"),
+        other => bail!("the core answered link_device with {:?}", other.kind()),
+    }
+}
+
+/// A QR code drawn with Unicode half blocks, dark on light, with its quiet zone.
+fn render_qr(url: &str) -> Result<String> {
+    let code = qrcode::QrCode::new(url.as_bytes()).context("could not encode the QR code")?;
+    Ok(code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .dark_color(qrcode::render::unicode::Dense1x2::Light)
+        .light_color(qrcode::render::unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build())
 }
 
 fn commands(out: &mut impl Write, json: bool) -> Result<()> {
@@ -115,8 +207,8 @@ fn commands(out: &mut impl Write, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn session(input: impl BufRead, out: &mut impl Write) -> Result<()> {
-    let mut client = Client::start()?;
+fn session(opts: &Opts, input: impl BufRead, out: &mut impl Write) -> Result<()> {
+    let mut client = Client::start(opts)?;
     let mut print = |event: &Event| -> Result<()> {
         writeln!(out, "{}", encode_event(event))?;
         out.flush().context("could not write to stdout")
@@ -147,8 +239,17 @@ struct Client {
 }
 
 impl Client {
-    fn start() -> Result<Self> {
-        let (core, events) = Core::spawn(FakeBackend::new).context("could not start the core")?;
+    fn start(opts: &Opts) -> Result<Self> {
+        let (core, events) = match opts.backend {
+            BackendChoice::Fake => Core::spawn(FakeBackend::new),
+            BackendChoice::Presage => {
+                let root = lunfa_core::storage::data_root(opts.data_dir.as_deref())?;
+                let dir = lunfa_core::storage::open_server_dir(&root, opts.servers)?;
+                let server = opts.servers;
+                Core::spawn(move || PresageBackend::new(server, dir))
+            }
+        }
+        .context("could not start the core")?;
         let sender = core.sender();
         Ok(Self {
             core,

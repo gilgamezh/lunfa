@@ -7,7 +7,12 @@
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{API_VERSION, Command, ErrorCode, Event, StartupState};
+use std::time::Duration;
+
+use crate::api::{
+    API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
+    StartupState,
+};
 use crate::backend::Backend;
 use crate::error::CoreError;
 
@@ -19,17 +24,25 @@ pub const EVENT_QUEUE: usize = 256;
 /// Runs one command against a backend and returns its one answer.
 ///
 /// This is the only place commands are carried out. The return type guarantees that every
-/// command gets exactly one event.
+/// command gets exactly one answer. Progress events (such as [`Event::LinkUrl`]) go to
+/// `progress` before the answer is returned.
+///
+/// Needs a tokio runtime with timers enabled: some commands have a timeout.
 ///
 /// ```
 /// use lunfa_core::{dispatch, Command, Event, FakeBackend, RequestId};
 ///
-/// let rt = tokio::runtime::Builder::new_current_thread().build()?;
-/// let event = rt.block_on(dispatch(&FakeBackend::new(), Command::Ping { request_id: RequestId(1) }));
+/// let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+/// let ping = Command::Ping { request_id: RequestId(1) };
+/// let event = rt.block_on(dispatch(&FakeBackend::new(), ping, &mut |_| {}));
 /// assert_eq!(event, Event::Pong { request_id: RequestId(1) });
 /// # Ok::<(), std::io::Error>(())
 /// ```
-pub async fn dispatch<B: Backend>(backend: &B, command: Command) -> Event {
+pub async fn dispatch<B: Backend>(
+    backend: &B,
+    command: Command,
+    progress: &mut dyn FnMut(Event),
+) -> Event {
     match command {
         Command::Ping { request_id } => Event::Pong { request_id },
         Command::GetInfo { request_id } => Event::Info {
@@ -37,6 +50,7 @@ pub async fn dispatch<B: Backend>(backend: &B, command: Command) -> Event {
             core_version: env!("CARGO_PKG_VERSION").to_owned(),
             api_version: API_VERSION,
             backend: backend.name().to_owned(),
+            server: backend.server(),
         },
         // Startup is a single step until presage lands: the backend exists, so we are ready.
         Command::GetStartupState { request_id } => Event::StartupState {
@@ -48,12 +62,73 @@ pub async fn dispatch<B: Backend>(backend: &B, command: Command) -> Event {
                 request_id,
                 accounts,
             },
-            Err(err) => Event::Error {
-                request_id: Some(request_id),
-                code: ErrorCode::Backend,
-                message: err.message,
-            },
+            Err(err) => backend_error(request_id, err.message),
         },
+        Command::LinkDevice {
+            request_id,
+            device_name,
+            timeout_secs,
+        } => link_device(backend, request_id, &device_name, timeout_secs, progress).await,
+    }
+}
+
+async fn link_device<B: Backend>(
+    backend: &B,
+    request_id: crate::RequestId,
+    device_name: &str,
+    timeout_secs: u32,
+    progress: &mut dyn FnMut(Event),
+) -> Event {
+    let name_chars = device_name.chars().count();
+    if device_name.trim().is_empty()
+        || name_chars > DEVICE_NAME_MAX_CHARS
+        || device_name.chars().any(char::is_control)
+    {
+        return invalid(
+            request_id,
+            format!("device_name must be 1 to {DEVICE_NAME_MAX_CHARS} printable characters"),
+        );
+    }
+    if timeout_secs == 0 || timeout_secs > LINK_TIMEOUT_MAX_SECS {
+        return invalid(
+            request_id,
+            format!("timeout_secs must be 1 to {LINK_TIMEOUT_MAX_SECS}"),
+        );
+    }
+    let mut on_url = |url: String| {
+        progress(Event::LinkUrl {
+            for_request: request_id,
+            url,
+        });
+    };
+    let limit = Duration::from_secs(u64::from(timeout_secs));
+    match tokio::time::timeout(limit, backend.link_device(device_name, &mut on_url)).await {
+        Ok(Ok(account)) => Event::Linked {
+            request_id,
+            account,
+        },
+        Ok(Err(err)) => backend_error(request_id, err.message),
+        Err(_) => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Timeout,
+            message: format!("no phone scanned the code within {timeout_secs} s"),
+        },
+    }
+}
+
+fn backend_error(request_id: crate::RequestId, message: String) -> Event {
+    Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::Backend,
+        message,
+    }
+}
+
+fn invalid(request_id: crate::RequestId, message: String) -> Event {
+    Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::InvalidCommand,
+        message,
     }
 }
 
@@ -218,7 +293,19 @@ async fn run<B, F>(
             },
         };
         tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
-        let event = dispatch(&backend, command).await;
+        // Progress must not wait on a slow reader inside the command, so it is queued
+        // without waiting; the queue holds EVENT_QUEUE events and progress is rare.
+        let mut progress = |event: Event| {
+            if events.try_send(event).is_err() {
+                tracing::warn!("dropped a progress event: the event queue is full or closed");
+            }
+        };
+        // A long command (link_device) still stops on shutdown.
+        let event = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            event = dispatch(&backend, command, &mut progress) => event,
+        };
         if !send(&events, &cancel, event).await {
             break;
         }

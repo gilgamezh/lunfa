@@ -1,8 +1,10 @@
 ---
 source: crates/lunfa-cli/tests/cli.rs
+assertion_line: 113
 expression: "run(&[\"commands\"], \"\")"
 ---
 ping                 -> pong           Check that the core is alive and answering.
 get_info             -> info           Ask for the core's version, protocol version and backend.
 get_startup_state    -> startup_state  Ask where startup is (keyring, database, connection, ...).
 list_accounts        -> accounts       List the Signal accounts Lunfa has linked.
+link_device          -> linked         Link to a Signal account as a secondary device (sends link_url first).

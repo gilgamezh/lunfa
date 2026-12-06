@@ -9,11 +9,12 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strum.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
@@ -21,7 +22,8 @@ tracing.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 strum.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 
 [lints]
 workspace = true

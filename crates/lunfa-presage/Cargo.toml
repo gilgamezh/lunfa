@@ -1,0 +1,30 @@
+[package]
+name = "lunfa-presage"
+description = "Lunfa's Signal backend: lunfa-core's Backend trait on presage. The only crate that knows presage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures = "0.3.31"
+lunfa-core.workspace = true
+presage.workspace = true
+presage-store-sqlite.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing.workspace = true
+
+# SQLCipher needs a crypto library: Linux links the system's libcrypto and macOS uses
+# CommonCrypto, but Windows has neither, so build OpenSSL from source there.
+[target.'cfg(windows)'.dependencies]
+libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

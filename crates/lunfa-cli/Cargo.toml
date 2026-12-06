@@ -12,6 +12,8 @@ repository.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 lunfa-core.workspace = true
+lunfa-presage.workspace = true
+qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -20,6 +22,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 
 [lints]

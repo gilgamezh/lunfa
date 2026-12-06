@@ -6,16 +6,19 @@
 //!
 //! Each command gets exactly one answering event carrying the same [`RequestId`]: its
 //! [`CommandInfo::reply`] on success, or [`Event::Error`]. Events with no request id are
-//! pushed by the core on its own (for example startup progress).
+//! pushed by the core on its own (for example startup progress). Progress events for a
+//! running command (such as [`Event::LinkUrl`]) name it in `for_request`; they are not its
+//! answer, so their [`Event::request_id`] is `None`.
 
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
 use crate::ids::{AccountId, RequestId};
+use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
 /// agent written against the previous version.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// Something the core is asked to do.
 ///
@@ -57,6 +60,30 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
+    /// Link Lunfa to a Signal account as a secondary device.
+    ///
+    /// The core first sends [`Event::LinkUrl`] with the URL to show as a QR code, then
+    /// waits for the phone to scan it. While it waits, the core answers no other command.
+    LinkDevice {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The name the phone shows in its list of linked devices.
+        device_name: String,
+        /// Give up after this many seconds, at most [`LINK_TIMEOUT_MAX_SECS`].
+        #[serde(default = "default_link_timeout")]
+        timeout_secs: u32,
+    },
+}
+
+/// The default for [`Command::LinkDevice`]'s `timeout_secs`.
+pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = 300;
+/// The longest a link may wait.
+pub const LINK_TIMEOUT_MAX_SECS: u32 = 900;
+/// The longest device name accepted by [`Command::LinkDevice`], in characters.
+pub const DEVICE_NAME_MAX_CHARS: usize = 50;
+
+fn default_link_timeout() -> u32 {
+    LINK_TIMEOUT_DEFAULT_SECS
 }
 
 impl Command {
@@ -67,7 +94,8 @@ impl Command {
             Self::Ping { request_id }
             | Self::GetInfo { request_id }
             | Self::GetStartupState { request_id }
-            | Self::ListAccounts { request_id } => *request_id,
+            | Self::ListAccounts { request_id }
+            | Self::LinkDevice { request_id, .. } => *request_id,
         }
     }
 
@@ -103,6 +131,8 @@ pub enum Event {
         api_version: u32,
         /// The backend's name; says plainly when it is not a real Signal connection.
         backend: String,
+        /// The Signal servers the backend talks to; `None` when it talks to none.
+        server: Option<Server>,
     },
     /// Where startup is. Answers [`Command::GetStartupState`], and is also pushed with no
     /// request id whenever the state changes.
@@ -118,6 +148,21 @@ pub enum Event {
         request_id: RequestId,
         /// Every linked account, in a stable order.
         accounts: Vec<AccountSummary>,
+    },
+    /// Progress of [`Command::LinkDevice`]: show this URL as a QR code for the phone to
+    /// scan. Not the answer; the answer comes later.
+    LinkUrl {
+        /// The [`Command::LinkDevice`] this belongs to.
+        for_request: RequestId,
+        /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
+        url: String,
+    },
+    /// Answer to [`Command::LinkDevice`]: the phone accepted the link.
+    Linked {
+        /// From the command.
+        request_id: RequestId,
+        /// The account now linked.
+        account: AccountSummary,
     },
     /// A command failed, or a line could not be read as a command.
     Error {
@@ -137,8 +182,10 @@ impl Event {
         match self {
             Self::Pong { request_id }
             | Self::Info { request_id, .. }
-            | Self::Accounts { request_id, .. } => Some(*request_id),
+            | Self::Accounts { request_id, .. }
+            | Self::Linked { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
+            Self::LinkUrl { .. } => None,
         }
     }
 
@@ -200,6 +247,8 @@ pub enum ErrorCode {
     Unavailable,
     /// The Signal backend reported a failure.
     Backend,
+    /// The command did not finish in time.
+    Timeout,
 }
 
 /// What the registry says about one command.
@@ -237,6 +286,10 @@ impl CommandKind {
                 "List the Signal accounts Lunfa has linked.",
                 EventKind::Accounts,
             ),
+            Self::LinkDevice => (
+                "Link to a Signal account as a secondary device (sends link_url first).",
+                EventKind::Linked,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -254,6 +307,11 @@ impl CommandKind {
             Self::GetInfo => Command::GetInfo { request_id },
             Self::GetStartupState => Command::GetStartupState { request_id },
             Self::ListAccounts => Command::ListAccounts { request_id },
+            Self::LinkDevice => Command::LinkDevice {
+                request_id,
+                device_name: "Lunfa".to_owned(),
+                timeout_secs: 60,
+            },
         }
     }
 }
@@ -318,5 +376,24 @@ mod tests {
             request_id: RequestId(3),
         };
         assert_eq!(ev.request_id(), Some(RequestId(3)));
+        let ev = Event::LinkUrl {
+            for_request: RequestId(4),
+            url: "sgnl://linkdevice".into(),
+        };
+        assert_eq!(ev.request_id(), None, "progress is not the answer");
+    }
+
+    #[test]
+    fn link_timeout_defaults_when_left_out() {
+        let cmd: Command =
+            serde_json::from_str(r#"{"type":"link_device","request_id":1,"device_name":"x"}"#)
+                .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::LinkDevice {
+                timeout_secs: LINK_TIMEOUT_DEFAULT_SECS,
+                ..
+            }
+        ));
     }
 }

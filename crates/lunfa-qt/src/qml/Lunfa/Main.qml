@@ -27,10 +27,32 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 12
 
-            Label {
-                text: "Lunfa"
-                font.pixelSize: 28
-                font.bold: true
+            RowLayout {
+                spacing: 12
+
+                Label {
+                    text: "Lunfa"
+                    font.pixelSize: 28
+                    font.bold: true
+                }
+
+                // Staging is Signal's test environment: say so loudly, so a test
+                // account is never mistaken for a real one.
+                Rectangle {
+                    visible: window.hub.server === "staging"
+                    color: "darkorange"
+                    radius: 4
+                    implicitWidth: stagingLabel.implicitWidth + 16
+                    implicitHeight: stagingLabel.implicitHeight + 6
+
+                    Label {
+                        id: stagingLabel
+                        anchors.centerIn: parent
+                        text: qsTr("STAGING")
+                        color: "white"
+                        font.bold: true
+                    }
+                }
             }
 
             Label {
@@ -50,6 +72,9 @@ ApplicationWindow {
 
                 Label { text: qsTr("Backend"); opacity: 0.7 }
                 Label { text: window.hub.backend }
+
+                Label { text: qsTr("Servers"); opacity: 0.7 }
+                Label { text: window.hub.server.length > 0 ? window.hub.server : qsTr("none") }
 
                 Label { text: qsTr("Startup"); opacity: 0.7 }
                 Label { text: window.hub.startupState }

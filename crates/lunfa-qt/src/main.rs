@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use lunfa_core::{Core, Event, FakeBackend};
+use lunfa_core::{Core, Event, Server};
+use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
 use tokio::sync::mpsc;
@@ -35,6 +36,14 @@ struct Args {
     /// Use with QT_QPA_PLATFORM=offscreen to run without a display.
     #[arg(long, value_name = "PATH")]
     screenshot: Option<PathBuf>,
+    /// Which Signal servers to use. Defaults to staging in debug builds and production in
+    /// release builds.
+    #[arg(long, value_name = "staging|production", default_value_t = Server::default_for_build())]
+    servers: Server,
+    /// Where Lunfa keeps its data. Defaults to LUNFA_DATA_DIR, then the platform's data
+    /// directory. Each server gets its own subdirectory.
+    #[arg(long, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -61,7 +70,11 @@ fn init_logging() {
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
-    let (core, events) = Core::spawn(FakeBackend::new).context("could not start the core")?;
+    let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
+    let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
+    let server = args.servers;
+    let (core, events) = Core::spawn(move || PresageBackend::new(server, dir))
+        .context("could not start the core")?;
 
     let mut app = QApp::new();
     app.application_name("Lunfa");

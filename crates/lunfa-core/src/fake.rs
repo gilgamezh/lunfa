@@ -1,14 +1,32 @@
-//! A backend with no network, for tests and for running the app before presage lands.
+//! A backend with no network, for tests and for running the app without Signal.
+
+use std::cell::RefCell;
 
 use crate::api::AccountSummary;
 use crate::backend::{Backend, BackendError};
+use crate::ids::AccountId;
+use crate::server::Server;
+
+/// The URL the fake hands out. It is not a real link: nothing can scan it.
+pub const FAKE_LINK_URL: &str = "sgnl://linkdevice?uuid=fake&pub_key=fake";
+
+/// How a [`FakeBackend`] answers [`Backend::link_device`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LinkBehaviour {
+    /// Hand out [`FAKE_LINK_URL`], then "link" a new account at once.
+    #[default]
+    Succeed,
+    /// Hand out [`FAKE_LINK_URL`], then wait forever, like a phone that never scans.
+    Hang,
+}
 
 /// An in-memory [`Backend`]. It never talks to Signal, and its [`name`](Backend::name)
 /// says so, so the UI never presents it as a real connection.
 #[derive(Debug, Clone, Default)]
 pub struct FakeBackend {
-    accounts: Vec<AccountSummary>,
+    accounts: RefCell<Vec<AccountSummary>>,
     fail_with: Option<String>,
+    link: LinkBehaviour,
 }
 
 impl FakeBackend {
@@ -22,8 +40,8 @@ impl FakeBackend {
     #[must_use]
     pub fn with_accounts(accounts: Vec<AccountSummary>) -> Self {
         Self {
-            accounts,
-            fail_with: None,
+            accounts: RefCell::new(accounts),
+            ..Self::default()
         }
     }
 
@@ -31,16 +49,23 @@ impl FakeBackend {
     #[must_use]
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
-            accounts: Vec::new(),
             fail_with: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    /// A fake whose links never complete: the phone never scans.
+    #[must_use]
+    pub fn hanging_link() -> Self {
+        Self {
+            link: LinkBehaviour::Hang,
+            ..Self::default()
         }
     }
 
     fn check(&self) -> Result<(), BackendError> {
         match &self.fail_with {
-            Some(message) => Err(BackendError {
-                message: message.clone(),
-            }),
+            Some(message) => Err(BackendError::new(message.clone())),
             None => Ok(()),
         }
     }
@@ -51,8 +76,31 @@ impl Backend for FakeBackend {
         "fake (no Signal connection)"
     }
 
+    fn server(&self) -> Option<Server> {
+        None
+    }
+
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
         self.check()?;
-        Ok(self.accounts.clone())
+        Ok(self.accounts.borrow().clone())
+    }
+
+    async fn link_device(
+        &self,
+        _device_name: &str,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        self.check()?;
+        on_url(FAKE_LINK_URL.to_owned());
+        if self.link == LinkBehaviour::Hang {
+            std::future::pending::<()>().await;
+        }
+        let mut accounts = self.accounts.borrow_mut();
+        let slot = format!("fake-{}", accounts.len().saturating_add(1));
+        let id = AccountId::try_from(slot)
+            .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
+        let account = AccountSummary { id };
+        accounts.push(account.clone());
+        Ok(account)
     }
 }

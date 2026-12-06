@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use lunfa_core::{Core, Event, Server};
+use lunfa_core::{Core, Event, FakeBackend, Server};
 use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
@@ -44,6 +44,18 @@ struct Args {
     /// directory. Each server gets its own subdirectory.
     #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
+    /// Which backend to use: `presage` talks to Signal; `demo` shows fake chats and
+    /// never touches the network (for building the UI).
+    #[arg(long, value_enum, default_value_t = BackendChoice::Presage)]
+    backend: BackendChoice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BackendChoice {
+    /// Signal, through presage.
+    Presage,
+    /// Fake chats and messages, no network.
+    Demo,
 }
 
 fn main() -> ExitCode {
@@ -70,11 +82,16 @@ fn init_logging() {
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
-    let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
-    let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
-    let server = args.servers;
-    let (core, events) = Core::spawn(move || PresageBackend::new(server, dir))
-        .context("could not start the core")?;
+    let (core, events) = match args.backend {
+        BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage => {
+            let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
+            let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
+            let server = args.servers;
+            Core::spawn(move || PresageBackend::new(server, dir))
+        }
+    }
+    .context("could not start the core")?;
 
     let mut app = QApp::new();
     app.application_name("Lunfa");

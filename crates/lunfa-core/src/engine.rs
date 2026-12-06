@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    StartupState,
+    LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS,
 };
-use crate::backend::Backend;
+use crate::backend::{Backend, BackendError, BackendErrorKind, Update};
 use crate::error::CoreError;
+use crate::ids::RequestId;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -62,8 +63,67 @@ pub async fn dispatch<B: Backend>(
                 request_id,
                 accounts,
             },
-            Err(err) => backend_error(request_id, err.message),
+            Err(err) => backend_error(request_id, err),
         },
+        Command::ListChats {
+            request_id,
+            account,
+        } => match backend.chats(&account).await {
+            Ok(chats) => Event::Chats {
+                request_id,
+                account,
+                chats,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::LoadMessages {
+            request_id,
+            account,
+            chat,
+            before,
+            limit,
+        } => {
+            if limit == 0 || limit > LOAD_MESSAGES_MAX {
+                return invalid(
+                    request_id,
+                    format!("limit must be 1 to {LOAD_MESSAGES_MAX}"),
+                );
+            }
+            match backend
+                .messages(&account, &chat, before.as_ref(), limit)
+                .await
+            {
+                Ok(page) => Event::Messages {
+                    request_id,
+                    account,
+                    chat,
+                    messages: page.messages,
+                    has_more: page.has_more,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::SendText {
+            request_id,
+            account,
+            chat,
+            text,
+        } => {
+            if text.trim().is_empty() || text.chars().count() > TEXT_MAX_CHARS {
+                return invalid(
+                    request_id,
+                    format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
+                );
+            }
+            match backend.send_text(&account, &chat, &text).await {
+                Ok(message) => Event::MessageSent {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::LinkDevice {
             request_id,
             device_name,
@@ -74,7 +134,7 @@ pub async fn dispatch<B: Backend>(
 
 async fn link_device<B: Backend>(
     backend: &B,
-    request_id: crate::RequestId,
+    request_id: RequestId,
     device_name: &str,
     timeout_secs: u32,
     progress: &mut dyn FnMut(Event),
@@ -107,7 +167,7 @@ async fn link_device<B: Backend>(
             request_id,
             account,
         },
-        Ok(Err(err)) => backend_error(request_id, err.message),
+        Ok(Err(err)) => backend_error(request_id, err),
         Err(_) => Event::Error {
             request_id: Some(request_id),
             code: ErrorCode::Timeout,
@@ -116,15 +176,29 @@ async fn link_device<B: Backend>(
     }
 }
 
-fn backend_error(request_id: crate::RequestId, message: String) -> Event {
+fn backend_error(request_id: RequestId, err: BackendError) -> Event {
+    let code = match err.kind {
+        BackendErrorKind::Failed => ErrorCode::Backend,
+        BackendErrorKind::NotFound => ErrorCode::NotFound,
+        BackendErrorKind::Unsupported => ErrorCode::Unsupported,
+    };
     Event::Error {
         request_id: Some(request_id),
-        code: ErrorCode::Backend,
-        message,
+        code,
+        message: err.message,
     }
 }
 
-fn invalid(request_id: crate::RequestId, message: String) -> Event {
+/// The event the core pushes for a backend update.
+fn pushed(update: Update) -> Event {
+    match update {
+        Update::MessageAdded { account, message } => Event::MessageAdded { account, message },
+        Update::MessageUpdated { account, message } => Event::MessageUpdated { account, message },
+        Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
+    }
+}
+
+fn invalid(request_id: RequestId, message: String) -> Event {
     Event::Error {
         request_id: Some(request_id),
         code: ErrorCode::InvalidCommand,
@@ -138,28 +212,52 @@ pub struct CommandSender {
     tx: mpsc::Sender<Command>,
 }
 
+/// A command that could not be queued. [`SubmitError::into_event`] gives the
+/// [`Event::Error`] to report for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
+pub struct SubmitError {
+    /// The command's id.
+    pub request_id: RequestId,
+    /// [`ErrorCode::Busy`] when the queue is full, [`ErrorCode::Unavailable`] when the
+    /// core has stopped.
+    pub code: ErrorCode,
+}
+
+impl SubmitError {
+    fn message(self) -> &'static str {
+        match self.code {
+            ErrorCode::Busy => "the core is busy",
+            _ => "the core has stopped",
+        }
+    }
+
+    /// The error event to report for the command.
+    #[must_use]
+    pub fn into_event(self) -> Event {
+        Event::Error {
+            request_id: Some(self.request_id),
+            code: self.code,
+            message: self.message().to_owned(),
+        }
+    }
+}
+
 impl CommandSender {
     /// Queues a command without waiting. Safe to call from the Qt thread.
     ///
     /// # Errors
     ///
-    /// If the command cannot be queued, returns the [`Event::Error`] to report for it:
-    /// [`ErrorCode::Busy`] when the queue is full, [`ErrorCode::Unavailable`] when the core
-    /// has stopped.
-    pub fn try_submit(&self, command: Command) -> Result<(), Event> {
+    /// [`SubmitError`] with [`ErrorCode::Busy`] when the queue is full, or
+    /// [`ErrorCode::Unavailable`] when the core has stopped.
+    pub fn try_submit(&self, command: Command) -> Result<(), SubmitError> {
         let request_id = command.request_id();
-        self.tx.try_send(command).map_err(|err| {
-            let (code, message) = match err {
-                mpsc::error::TrySendError::Full(_) => (ErrorCode::Busy, "the core is busy"),
-                mpsc::error::TrySendError::Closed(_) => {
-                    (ErrorCode::Unavailable, "the core has stopped")
-                }
-            };
-            Event::Error {
-                request_id: Some(request_id),
-                code,
-                message: message.to_owned(),
-            }
+        self.tx.try_send(command).map_err(|err| SubmitError {
+            request_id,
+            code: match err {
+                mpsc::error::TrySendError::Full(_) => ErrorCode::Busy,
+                mpsc::error::TrySendError::Closed(_) => ErrorCode::Unavailable,
+            },
         })
     }
 
@@ -168,14 +266,12 @@ impl CommandSender {
     ///
     /// # Errors
     ///
-    /// If the core has stopped, returns the [`Event::Error`] ([`ErrorCode::Unavailable`])
-    /// to report for the command.
-    pub fn submit_blocking(&self, command: Command) -> Result<(), Event> {
+    /// [`SubmitError`] with [`ErrorCode::Unavailable`] if the core has stopped.
+    pub fn submit_blocking(&self, command: Command) -> Result<(), SubmitError> {
         let request_id = command.request_id();
-        self.tx.blocking_send(command).map_err(|_| Event::Error {
-            request_id: Some(request_id),
+        self.tx.blocking_send(command).map_err(|_| SubmitError {
+            request_id,
             code: ErrorCode::Unavailable,
-            message: "the core has stopped".to_owned(),
         })
     }
 }
@@ -283,7 +379,8 @@ async fn run<B, F>(
     }
 
     loop {
-        // `recv` and `cancelled` are both cancellation safe.
+        // `recv`, `cancelled` and `next_update` are all cancellation safe (the last by
+        // the Backend contract). Commands come before updates.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -291,6 +388,12 @@ async fn run<B, F>(
                 Some(command) => command,
                 None => break,
             },
+            update = backend.next_update() => {
+                if !send(&events, &cancel, pushed(update)).await {
+                    break;
+                }
+                continue;
+            }
         };
         tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
         // Progress must not wait on a slow reader inside the command, so it is queued

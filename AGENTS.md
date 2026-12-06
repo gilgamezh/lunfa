@@ -46,6 +46,33 @@ project context; `research/rust-best-practices.md` and
   reach any Signal server, and never use the real data directory: give each run its own
   `LUNFA_DATA_DIR`.
 
+## Teams: core and UI work in parallel
+
+Two Claude Code sessions work at once, each in its own git worktree, and Nico steers
+both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
+
+| Team | Folder | Owns | Branches |
+|---|---|---|---|
+| Core | `~/code/lunfa-core` | `lunfa-core`, `lunfa-presage`, `lunfa-cli`, `xtask` | `core/<task>` |
+| UI | `~/code/lunfa-ui` | `lunfa-qt`: Rust facades and QML | `ui/<task>` |
+
+- **The contract is the API:** `lunfa-core/src/api.rs` and `chat.rs`, listed in
+  `docs/commands.md`. The UI uses nothing else from the core.
+- **Only the core team changes the contract,** in a small PR of its own that Nico merges
+  first; then both teams rebase. Every new command lands with its demo version in
+  `fake.rs`, so the UI can use it at once.
+- **The UI builds on demo data:** `make run-demo` (`--backend demo`) shows believable
+  chats, messages that arrive on their own, and ticks and replies after a send. When
+  presage catches up, the same screens show real data.
+- **Tasks live outside git, shared by both folders:** `~/code/lunfa/.tasks/`.
+  - `core.md` and `ui.md`: each team edits only its own file.
+  - `api-requests.md`: the UI adds requests; the core team answers them there.
+  - Nico sets the priorities in any of them. Read `.tasks/README.md` first.
+- **Stay in your crates.** Shared files (root `Cargo.toml`, `Cargo.lock`, `Makefile`, CI,
+  docs) change in small separate commits, and you mention them in your task notes.
+- **One task, one PR,** rebased on `main`. UI PRs include screenshots (`make smoke`, or
+  the running app) and, when the design is open, two or three variants for Nico.
+
 ## Scope
 
 - One issue per PR. Moving code and changing behaviour go in separate PRs. CI changes go

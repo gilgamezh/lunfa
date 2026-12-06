@@ -124,19 +124,24 @@ fn commands_json_examples_are_accepted_by_session() {
 
     // Feed every example back through a session: each must be answered by its reply.
     let input: String = list.iter().map(|c| format!("{}\n", c["example"])).collect();
-    let output = run(&["session", "--backend", "fake"], &input);
-    let events: Vec<serde_json::Value> = output
+    // The examples use the demo account and chats.
+    let output = run(&["session", "--backend", "demo"], &input);
+    let all: Vec<serde_json::Value> = output
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        // Progress events (link_url) are not answers.
-        .filter(|e: &serde_json::Value| e["type"] != "link_url")
+        .collect();
+    assert_eq!(all[0]["type"], "startup_state");
+    // Answers carry a request id; progress (link_url) and pushed events (chat_updated,
+    // message_updated, ...) do not, and may come in between.
+    let events: Vec<&serde_json::Value> = std::iter::once(&all[0])
+        .chain(all[1..].iter().filter(|e| !e["request_id"].is_null()))
         .collect();
     assert_eq!(
         events.len(),
         list.len() + 1,
         "startup event plus one answer each"
     );
-    for (command, event) in list.iter().zip(&events[1..]) {
+    for (command, event) in list.iter().zip(events[1..].iter().copied()) {
         assert_eq!(
             event["type"], command["reply"],
             "{} -> {}",
@@ -162,6 +167,38 @@ not json
 {"type":"list_accounts","request_id":10}
 "#;
     insta::assert_snapshot!(run(&["session", "--backend", "fake"], input));
+}
+
+#[test]
+fn demo_lists_chats_and_pages_messages() {
+    let input = r#"{"type":"list_chats","request_id":1,"account":"demo-1"}
+{"type":"load_messages","request_id":2,"account":"demo-1","chat":"chat-ana","limit":500}
+{"type":"load_messages","request_id":3,"account":"demo-1","chat":"chat-x"}
+{"type":"load_messages","request_id":4,"account":"demo-1","chat":"chat-ana","limit":0}
+{"type":"send_text","request_id":5,"account":"demo-1","chat":"chat-ana","text":"   "}
+"#;
+    let out = run(&["session", "--backend", "demo"], input);
+    let events: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &serde_json::Value| !e["request_id"].is_null())
+        .collect();
+    assert_eq!(events[0]["chats"].as_array().unwrap().len(), 5);
+    assert_eq!(events[1]["messages"].as_array().unwrap().len(), 300);
+    assert_eq!(events[1]["has_more"], false);
+    assert_eq!(events[2]["code"], "not_found");
+    assert_eq!(events[3]["code"], "invalid_command");
+    assert_eq!(events[4]["code"], "invalid_command");
+}
+
+#[test]
+fn presage_says_chats_are_not_built_yet() {
+    let out = Run::new().ok(
+        &["session", "--servers", "staging"],
+        r#"{"type":"list_chats","request_id":1,"account":"acc-1"}"#,
+    );
+    let answer: serde_json::Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(answer["code"], "unsupported", "{answer}");
 }
 
 #[test]

@@ -13,12 +13,13 @@
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
+use crate::chat::{ChatId, ChatSummary, Message, MessageId};
 use crate::ids::{AccountId, RequestId};
 use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
 /// agent written against the previous version.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 /// Something the core is asked to do.
 ///
@@ -73,6 +74,53 @@ pub enum Command {
         #[serde(default = "default_link_timeout")]
         timeout_secs: u32,
     },
+    /// List an account's chats, most recent activity first.
+    ListChats {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chats.
+        account: AccountId,
+    },
+    /// Load a window of a chat's messages, oldest first: the newest `limit` messages, or
+    /// the `limit` messages just before `before`. Scroll up by passing the oldest id you
+    /// have.
+    LoadMessages {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Load messages older than this one; `None` for the newest.
+        #[serde(default)]
+        before: Option<MessageId>,
+        /// How many, 1 to [`LOAD_MESSAGES_MAX`].
+        #[serde(default = "default_load_limit")]
+        limit: u32,
+    },
+    /// Send a text message. The answer carries the message as stored (usually `sending`
+    /// or `sent`); later progress arrives as [`Event::MessageUpdated`].
+    SendText {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// From which account.
+        account: AccountId,
+        /// To which chat.
+        chat: ChatId,
+        /// The text: 1 to [`TEXT_MAX_CHARS`] characters, not only whitespace.
+        text: String,
+    },
+}
+
+/// The default for [`Command::LoadMessages`]'s `limit`.
+pub const LOAD_MESSAGES_DEFAULT: u32 = 50;
+/// The most messages one [`Command::LoadMessages`] returns.
+pub const LOAD_MESSAGES_MAX: u32 = 500;
+/// The longest text [`Command::SendText`] accepts, in characters.
+pub const TEXT_MAX_CHARS: usize = 2000;
+
+fn default_load_limit() -> u32 {
+    LOAD_MESSAGES_DEFAULT
 }
 
 /// The default for [`Command::LinkDevice`]'s `timeout_secs`.
@@ -95,7 +143,10 @@ impl Command {
             | Self::GetInfo { request_id }
             | Self::GetStartupState { request_id }
             | Self::ListAccounts { request_id }
-            | Self::LinkDevice { request_id, .. } => *request_id,
+            | Self::LinkDevice { request_id, .. }
+            | Self::ListChats { request_id, .. }
+            | Self::LoadMessages { request_id, .. }
+            | Self::SendText { request_id, .. } => *request_id,
         }
     }
 
@@ -164,6 +215,58 @@ pub enum Event {
         /// The account now linked.
         account: AccountSummary,
     },
+    /// Answer to [`Command::ListChats`].
+    Chats {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Most recent activity first.
+        chats: Vec<ChatSummary>,
+    },
+    /// Answer to [`Command::LoadMessages`].
+    Messages {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// Oldest first.
+        messages: Vec<Message>,
+        /// Whether older messages exist before the first one here.
+        has_more: bool,
+    },
+    /// Answer to [`Command::SendText`]: the message as stored.
+    MessageSent {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The new message.
+        message: Message,
+    },
+    /// Pushed: a message arrived or was sent (from any of our devices).
+    MessageAdded {
+        /// Whose chat.
+        account: AccountId,
+        /// The new message; `message.chat` says where.
+        message: Message,
+    },
+    /// Pushed: a message changed (for example its status went from sent to delivered).
+    MessageUpdated {
+        /// Whose chat.
+        account: AccountId,
+        /// The message as it is now.
+        message: Message,
+    },
+    /// Pushed: a chat-list row changed (new message, unread count, title).
+    ChatUpdated {
+        /// Whose chat.
+        account: AccountId,
+        /// The row as it is now.
+        chat: ChatSummary,
+    },
     /// A command failed, or a line could not be read as a command.
     Error {
         /// From the command, when it could be read.
@@ -183,9 +286,15 @@ impl Event {
             Self::Pong { request_id }
             | Self::Info { request_id, .. }
             | Self::Accounts { request_id, .. }
-            | Self::Linked { request_id, .. } => Some(*request_id),
+            | Self::Linked { request_id, .. }
+            | Self::Chats { request_id, .. }
+            | Self::Messages { request_id, .. }
+            | Self::MessageSent { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
-            Self::LinkUrl { .. } => None,
+            Self::LinkUrl { .. }
+            | Self::MessageAdded { .. }
+            | Self::MessageUpdated { .. }
+            | Self::ChatUpdated { .. } => None,
         }
     }
 
@@ -249,6 +358,10 @@ pub enum ErrorCode {
     Backend,
     /// The command did not finish in time.
     Timeout,
+    /// The account, chat or message does not exist.
+    NotFound,
+    /// This backend cannot do that yet.
+    Unsupported,
 }
 
 /// What the registry says about one command.
@@ -290,6 +403,18 @@ impl CommandKind {
                 "Link to a Signal account as a secondary device (sends link_url first).",
                 EventKind::Linked,
             ),
+            Self::ListChats => (
+                "List an account's chats, most recent activity first.",
+                EventKind::Chats,
+            ),
+            Self::LoadMessages => (
+                "Load a window of a chat's messages, oldest first (pass `before` to scroll up).",
+                EventKind::Messages,
+            ),
+            Self::SendText => (
+                "Send a text message; progress follows as message_updated.",
+                EventKind::MessageSent,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -312,8 +437,34 @@ impl CommandKind {
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
             },
+            Self::ListChats => Command::ListChats {
+                request_id,
+                account: example_account(),
+            },
+            Self::LoadMessages => Command::LoadMessages {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                before: None,
+                limit: 20,
+            },
+            Self::SendText => Command::SendText {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                text: "hola".to_owned(),
+            },
         }
     }
+}
+
+/// The demo backend's account and chat, so the examples run against `--backend demo`.
+fn example_account() -> AccountId {
+    AccountId::new_unchecked(crate::fake::DEMO_ACCOUNT)
+}
+
+fn example_chat() -> ChatId {
+    ChatId::new_unchecked(crate::fake::DEMO_EXAMPLE_CHAT)
 }
 
 impl EventKind {

@@ -1,14 +1,40 @@
-//! A backend with no network, for tests and for running the app without Signal.
+//! A backend with no network: for tests, and for building the UI on demo data.
+//!
+//! - [`FakeBackend::new`]: empty, quiet. Tests start here.
+//! - [`FakeBackend::demo`]: one account with believable chats; new messages arrive every
+//!   few seconds, and sent messages get delivered and read ticks and a reply. The UI team
+//!   builds every screen against it (`--backend demo`).
+//! - [`FakeBackend::demo_static`]: the same chats at fixed times, with nothing arriving.
+//!   For tests that need the same output every run.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::time::Instant;
 
 use crate::api::AccountSummary;
-use crate::backend::{Backend, BackendError};
+use crate::backend::{Backend, BackendError, MessagePage, Update};
+use crate::chat::{ChatId, ChatKind, ChatSummary, Message, MessageId, MessageStatus};
 use crate::ids::AccountId;
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
 pub const FAKE_LINK_URL: &str = "sgnl://linkdevice?uuid=fake&pub_key=fake";
+/// The demo account.
+pub const DEMO_ACCOUNT: &str = "demo-1";
+/// The demo chat the command examples use (300 messages, for scrolling).
+pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// The time the static demo's history ends at: 06/12/2026 12:00 UTC.
+pub const DEMO_STATIC_NOW_MS: u64 = 1_796_558_400_000;
+
+/// How often a new message arrives in live demo mode.
+const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
+const DELIVERED_AFTER: Duration = Duration::from_millis(700);
+const READ_AFTER: Duration = Duration::from_millis(1_800);
+const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+const PREVIEW_CHARS: usize = 60;
+const MINUTE_MS: u64 = 60_000;
 
 /// How a [`FakeBackend`] answers [`Backend::link_device`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,13 +46,50 @@ enum LinkBehaviour {
     Hang,
 }
 
+#[derive(Debug, Clone)]
+struct FakeChat {
+    account: AccountId,
+    summary: ChatSummary,
+    messages: Vec<Message>,
+    /// Who writes in this chat (for live messages and replies).
+    people: Vec<&'static str>,
+}
+
+/// Something scheduled to happen in the demo.
+#[derive(Debug, Clone)]
+enum Pending {
+    /// Ready to hand out as is.
+    Ready(Update),
+    /// A message arrives from someone.
+    Incoming {
+        chat: ChatId,
+        sender: &'static str,
+        text: String,
+    },
+    /// One of our messages moves on.
+    Status {
+        chat: ChatId,
+        message: MessageId,
+        status: MessageStatus,
+    },
+}
+
 /// An in-memory [`Backend`]. It never talks to Signal, and its [`name`](Backend::name)
 /// says so, so the UI never presents it as a real connection.
 #[derive(Debug, Clone, Default)]
 pub struct FakeBackend {
     accounts: RefCell<Vec<AccountSummary>>,
+    chats: RefCell<Vec<FakeChat>>,
     fail_with: Option<String>,
     link: LinkBehaviour,
+    /// Live demo mode: messages arrive on their own and sends get ticks and replies.
+    live: bool,
+    /// Scheduled happenings, earliest first.
+    queue: RefCell<VecDeque<(Instant, Pending)>>,
+    /// Counter for new message ids and for picking live messages.
+    counter: Cell<u64>,
+    /// For the static demo: the fixed "now".
+    fixed_now_ms: Option<u64>,
 }
 
 impl FakeBackend {
@@ -36,7 +99,7 @@ impl FakeBackend {
         Self::default()
     }
 
-    /// A fake that lists these accounts.
+    /// A fake that lists these accounts, each with no chats.
     #[must_use]
     pub fn with_accounts(accounts: Vec<AccountSummary>) -> Self {
         Self {
@@ -63,17 +126,194 @@ impl FakeBackend {
         }
     }
 
+    /// The live demo: believable chats ending now, new messages every few seconds, and
+    /// ticks and replies after you send.
+    #[must_use]
+    pub fn demo() -> Self {
+        let now = wall_clock_ms();
+        let fake = Self {
+            live: true,
+            ..Self::seeded(now)
+        };
+        fake.schedule_next_incoming();
+        fake
+    }
+
+    /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
+    /// no ticks or replies: the same output every run.
+    #[must_use]
+    pub fn demo_static() -> Self {
+        Self {
+            fixed_now_ms: Some(DEMO_STATIC_NOW_MS),
+            ..Self::seeded(DEMO_STATIC_NOW_MS)
+        }
+    }
+
+    fn seeded(now_ms: u64) -> Self {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        let chats = demo_chats(&account, now_ms);
+        Self {
+            accounts: RefCell::new(vec![AccountSummary { id: account }]),
+            chats: RefCell::new(chats),
+            ..Self::default()
+        }
+    }
+
     fn check(&self) -> Result<(), BackendError> {
         match &self.fail_with {
             Some(message) => Err(BackendError::new(message.clone())),
             None => Ok(()),
         }
     }
+
+    fn check_account(&self, account: &AccountId) -> Result<(), BackendError> {
+        self.check()?;
+        if self.accounts.borrow().iter().any(|a| &a.id == account) {
+            Ok(())
+        } else {
+            Err(BackendError::not_found(format!("no account {account}")))
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.fixed_now_ms.unwrap_or_else(wall_clock_ms)
+    }
+
+    fn next_counter(&self) -> u64 {
+        let n = self.counter.get().wrapping_add(1);
+        self.counter.set(n);
+        n
+    }
+
+    fn new_message_id(&self) -> MessageId {
+        MessageId::new_unchecked(&format!("m-{}", self.next_counter()))
+    }
+
+    fn schedule(&self, after: Duration, pending: Pending) {
+        let at = Instant::now() + after;
+        let mut queue = self.queue.borrow_mut();
+        let index = queue
+            .iter()
+            .position(|(t, _)| *t > at)
+            .unwrap_or(queue.len());
+        queue.insert(index, (at, pending));
+    }
+
+    /// Picks a chat with people in it and schedules a message from one of them.
+    fn schedule_next_incoming(&self) {
+        let n = self.next_counter();
+        let chats = self.chats.borrow();
+        let candidates: Vec<&FakeChat> = chats.iter().filter(|c| !c.people.is_empty()).collect();
+        let Some(chat) = pick(&candidates, n) else {
+            return;
+        };
+        let Some(sender) = pick(&chat.people, n / 3) else {
+            return;
+        };
+        let text = pick(LIVE_LINES, n).copied().unwrap_or("hola").to_owned();
+        let pending = Pending::Incoming {
+            chat: chat.summary.id.clone(),
+            sender,
+            text,
+        };
+        drop(chats);
+        self.schedule(DEMO_INCOMING_EVERY, pending);
+    }
+
+    /// Makes a scheduled happening real and returns the updates it causes.
+    fn fire(&self, pending: Pending) -> Vec<Update> {
+        match pending {
+            Pending::Ready(update) => vec![update],
+            Pending::Incoming { chat, sender, text } => {
+                let message = Message {
+                    id: self.new_message_id(),
+                    chat: chat.clone(),
+                    from_me: false,
+                    sender_name: Some(sender.to_owned()),
+                    text,
+                    sent_at_ms: self.now_ms(),
+                    status: None,
+                };
+                let mut chats = self.chats.borrow_mut();
+                let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
+                    return Vec::new();
+                };
+                c.messages.push(message.clone());
+                c.summary.unread_count = c.summary.unread_count.saturating_add(1);
+                touch(&mut c.summary, &message);
+                let account = c.account.clone();
+                let row = c.summary.clone();
+                drop(chats);
+                if self.live {
+                    self.schedule_next_incoming();
+                }
+                vec![
+                    Update::MessageAdded {
+                        account: account.clone(),
+                        message,
+                    },
+                    Update::ChatUpdated { account, chat: row },
+                ]
+            }
+            Pending::Status {
+                chat,
+                message,
+                status,
+            } => {
+                let mut chats = self.chats.borrow_mut();
+                let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
+                    return Vec::new();
+                };
+                let account = c.account.clone();
+                let Some(m) = c.messages.iter_mut().find(|m| m.id == message) else {
+                    return Vec::new();
+                };
+                m.status = Some(status);
+                vec![Update::MessageUpdated {
+                    account,
+                    message: m.clone(),
+                }]
+            }
+        }
+    }
+}
+
+fn pick<T>(items: &[T], n: u64) -> Option<&T> {
+    let len = u64::try_from(items.len()).ok().filter(|&l| l > 0)?;
+    items.get(usize::try_from(n % len).ok()?)
+}
+
+fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(DEMO_STATIC_NOW_MS)
+}
+
+/// Updates a chat-list row for a new last message.
+fn touch(summary: &mut ChatSummary, message: &Message) {
+    summary.last_activity_ms = message.sent_at_ms;
+    summary.last_message_preview = Some(preview(&message.text));
+}
+
+fn preview(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > PREVIEW_CHARS || line.len() < text.len() {
+        let short: String = line.chars().take(PREVIEW_CHARS).collect();
+        format!("{}…", short.trim_end())
+    } else {
+        line.to_owned()
+    }
 }
 
 impl Backend for FakeBackend {
     fn name(&self) -> &'static str {
-        "fake (no Signal connection)"
+        if self.chats.borrow().is_empty() {
+            "fake (no Signal connection)"
+        } else {
+            "demo (fake data, no Signal connection)"
+        }
     }
 
     fn server(&self) -> Option<Server> {
@@ -102,5 +342,475 @@ impl Backend for FakeBackend {
         let account = AccountSummary { id };
         accounts.push(account.clone());
         Ok(account)
+    }
+
+    async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        self.check_account(account)?;
+        let mut rows: Vec<ChatSummary> = self
+            .chats
+            .borrow()
+            .iter()
+            .filter(|c| &c.account == account)
+            .map(|c| c.summary.clone())
+            .collect();
+        rows.sort_by(|a, b| {
+            b.last_activity_ms
+                .cmp(&a.last_activity_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(rows)
+    }
+
+    async fn messages(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        before: Option<&MessageId>,
+        limit: u32,
+    ) -> Result<MessagePage, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let c = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let end = match before {
+            None => c.messages.len(),
+            Some(id) => c
+                .messages
+                .iter()
+                .position(|m| &m.id == id)
+                .ok_or_else(|| BackendError::not_found(format!("no message {id} in {chat}")))?,
+        };
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let start = end.saturating_sub(limit);
+        Ok(MessagePage {
+            messages: c.messages.get(start..end).unwrap_or_default().to_vec(),
+            has_more: start > 0,
+        })
+    }
+
+    async fn send_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let message = Message {
+            id: self.new_message_id(),
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms: self.now_ms(),
+            status: Some(MessageStatus::Sent),
+        };
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.messages.push(message.clone());
+        touch(&mut c.summary, &message);
+        let row = c.summary.clone();
+        let replier = c.people.first().copied();
+        let kind = c.summary.kind;
+        drop(chats);
+
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            }),
+        );
+        if self.live && kind != ChatKind::NoteToSelf {
+            for (after, status) in [
+                (DELIVERED_AFTER, MessageStatus::Delivered),
+                (READ_AFTER, MessageStatus::Read),
+            ] {
+                self.schedule(
+                    after,
+                    Pending::Status {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        status,
+                    },
+                );
+            }
+            if let Some(sender) = replier {
+                let n = self.next_counter();
+                let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
+                self.schedule(
+                    REPLY_AFTER,
+                    Pending::Incoming {
+                        chat: chat.clone(),
+                        sender,
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(message)
+    }
+
+    async fn next_update(&self) -> Update {
+        loop {
+            let due = self.queue.borrow().front().map(|(at, _)| *at);
+            let Some(at) = due else {
+                // Nothing scheduled: a quiet fake never pushes anything.
+                std::future::pending::<()>().await;
+                continue;
+            };
+            // Cancellation safe: nothing changes until the sleep has finished.
+            tokio::time::sleep_until(at).await;
+            let Some((_, pending)) = self.queue.borrow_mut().pop_front() else {
+                continue;
+            };
+            let mut updates = self.fire(pending).into_iter();
+            let Some(first) = updates.next() else {
+                continue;
+            };
+            // Hand the rest out next, in order, before anything scheduled later.
+            for (i, rest) in updates.enumerate() {
+                self.queue
+                    .borrow_mut()
+                    .insert(i, (Instant::now(), Pending::Ready(rest)));
+            }
+            return first;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ demo data
+
+const ANA_LINES: &[(bool, &str)] = &[
+    (false, "¿Llegaste bien?"),
+    (true, "Sí, recién. El tren venía lleno"),
+    (false, "Clásico de viernes 😅"),
+    (true, "¿Mañana seguimos con lo del viaje?"),
+    (
+        false,
+        "Dale. Miré pasajes a Bariloche y en marzo están más baratos",
+    ),
+    (true, "Pasame el link cuando puedas"),
+    (false, "https://example.com/vuelos/bariloche-marzo"),
+    (true, "Buenísimo, lo veo a la noche"),
+    (
+        false,
+        "¿Vos te acordás cómo se llamaba la cabaña del año pasado?",
+    ),
+    (true, "Ni idea, era algo con «Lago». Lo busco en las fotos"),
+    (false, "jajaja todas se llaman algo con Lago"),
+    (
+        true,
+        "Ok, encontré: Cabañas Lago Escondido. Te paso el contacto",
+    ),
+];
+
+const ANA_LONG: &str = "Te cuento cómo quedó: el martes fui a ver el departamento de Palermo y \
+    la verdad que está muy bien. Tiene mucha luz, el balcón da a un pulmón de manzana y la \
+    cocina está renovada. Lo malo es que el edificio no tiene ascensor y es un tercer piso.\n\n\
+    El de Villa Crespo es más chico pero está a dos cuadras del subte. No sé, mañana te llamo \
+    y lo charlamos con calma.";
+
+const LIVE_LINES: &[&str] = &[
+    "¿Estás?",
+    "Te mandé un mail, fijate cuando puedas",
+    "Llego en 10",
+    "jajaja no puedo más",
+    "¿Quién lleva el carbón?",
+    "Mañana a las 9 entonces 👍",
+    "Che, ¿viste el partido?",
+    "Perfecto, gracias!",
+];
+
+const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
+
+fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
+    ChatSummary {
+        id: ChatId::new_unchecked(id),
+        kind,
+        title: title.to_owned(),
+        last_message_preview: None,
+        last_activity_ms: 0,
+        unread_count: 0,
+    }
+}
+
+#[derive(Debug)]
+struct ChatBuilder {
+    chat: FakeChat,
+}
+
+impl ChatBuilder {
+    fn new(account: &AccountId, summary: ChatSummary, people: &[&'static str]) -> Self {
+        Self {
+            chat: FakeChat {
+                account: account.clone(),
+                summary,
+                messages: Vec::new(),
+                people: people.to_vec(),
+            },
+        }
+    }
+
+    fn say(mut self, from: Option<&'static str>, text: &str, at_ms: u64) -> Self {
+        let n = self.chat.messages.len();
+        let message = Message {
+            id: MessageId::new_unchecked(&format!("{}-{n:04}", self.chat.summary.id)),
+            chat: self.chat.summary.id.clone(),
+            from_me: from.is_none(),
+            sender_name: from.map(str::to_owned),
+            text: text.to_owned(),
+            sent_at_ms: at_ms,
+            status: from.is_none().then_some(MessageStatus::Read),
+        };
+        touch(&mut self.chat.summary, &message);
+        self.chat.messages.push(message);
+        self
+    }
+
+    fn unread(mut self, count: u32) -> Self {
+        self.chat.summary.unread_count = count;
+        self
+    }
+
+    fn build(self) -> FakeChat {
+        self.chat
+    }
+}
+
+fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
+    let ago = |minutes: u64| now.saturating_sub(minutes.saturating_mul(MINUTE_MS));
+
+    let notes = ChatBuilder::new(
+        account,
+        summary("note-to-self", ChatKind::NoteToSelf, "Note to Self"),
+        &[],
+    )
+    .say(None, "Comprar yerba", ago(60 * 26))
+    .say(None, "Turno dentista: jueves 10:30", ago(60 * 25))
+    .say(
+        None,
+        "Ideas Lunfa: modo compacto, atajos de teclado",
+        ago(60 * 3),
+    )
+    .build();
+
+    // 300 messages, seven minutes apart, ending ten minutes ago: for scrolling.
+    let mut ana = ChatBuilder::new(
+        account,
+        summary(DEMO_EXAMPLE_CHAT, ChatKind::Direct, "Ana"),
+        &["Ana"],
+    );
+    for i in 0..300_u64 {
+        let at = ago(10 + (299 - i) * 7);
+        let line = pick(ANA_LINES, i).copied().unwrap_or((false, "hola"));
+        let text = if i % 50 == 25 { ANA_LONG } else { line.1 };
+        ana = ana.say(if line.0 { None } else { Some("Ana") }, text, at);
+    }
+    let ana = ana.build();
+
+    let martin = ChatBuilder::new(
+        account,
+        summary("chat-martin", ChatKind::Direct, "Martín"),
+        &["Martín"],
+    )
+    .say(None, "¿Pudiste ver el PR?", ago(95))
+    .say(Some("Martín"), "Sí, dejé un par de comentarios", ago(80))
+    .say(None, "Gracias, los miro ahora", ago(79))
+    .say(Some("Martín"), "Otra cosa: ¿el viernes hay asado?", ago(4))
+    .say(Some("Martín"), "Si hay, llevo el vino 🍷", ago(3))
+    .unread(2)
+    .build();
+
+    let asado = ChatBuilder::new(
+        account,
+        summary("group-asado", ChatKind::Group, "Asado del domingo"),
+        &["Ana", "Martín", "Lucía"],
+    )
+    .say(
+        Some("Lucía"),
+        "¿Confirmamos para el domingo a las 13?",
+        ago(240),
+    )
+    .say(None, "Yo voy", ago(235))
+    .say(Some("Martín"), "Voy, llevo el vino", ago(200))
+    .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
+    .say(Some("Lucía"), "¿Alguien tiene parrilla portátil?", ago(25))
+    .say(Some("Martín"), "La mía está rota 😬", ago(24))
+    .say(Some("Ana"), "Pregunto en casa", ago(20))
+    .say(Some("Lucía"), "Genial, ¡gracias!", ago(19))
+    .unread(4)
+    .build();
+
+    let sofia = ChatBuilder::new(
+        account,
+        summary("chat-sofia", ChatKind::Direct, "Sofía"),
+        &["Sofía"],
+    )
+    .build();
+
+    vec![notes, ana, martin, asado, sofia]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
+    fn account() -> AccountId {
+        AccountId::try_from(DEMO_ACCOUNT).unwrap()
+    }
+
+    fn chat(id: &str) -> ChatId {
+        ChatId::try_from(id).unwrap()
+    }
+
+    #[test]
+    fn built_in_ids_are_valid() {
+        assert!(AccountId::try_from(DEMO_ACCOUNT).is_ok());
+        assert!(ChatId::try_from(DEMO_EXAMPLE_CHAT).is_ok());
+        for c in demo_chats(&account(), DEMO_STATIC_NOW_MS) {
+            assert!(ChatId::try_from(c.summary.id.as_str()).is_ok());
+            for m in &c.messages {
+                assert!(MessageId::try_from(m.id.as_str()).is_ok(), "{}", m.id);
+            }
+        }
+    }
+
+    #[test]
+    fn chats_come_most_recent_first() {
+        let fake = FakeBackend::demo_static();
+        let chats = rt().block_on(fake.chats(&account())).unwrap();
+        let titles: Vec<_> = chats.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Martín",
+                "Ana",
+                "Asado del domingo",
+                "Note to Self",
+                "Sofía"
+            ]
+        );
+        assert!(
+            chats
+                .windows(2)
+                .all(|w| w[0].last_activity_ms >= w[1].last_activity_ms)
+        );
+    }
+
+    #[test]
+    fn paging_walks_back_through_history_without_gaps() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let ana = chat(DEMO_EXAMPLE_CHAT);
+        let mut before: Option<MessageId> = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = rt
+                .block_on(fake.messages(&account(), &ana, before.as_ref(), 64))
+                .unwrap();
+            assert!(
+                page.messages
+                    .windows(2)
+                    .all(|w| w[0].sent_at_ms <= w[1].sent_at_ms)
+            );
+            let mut ids: Vec<_> = page.messages.iter().map(|m| m.id.clone()).collect();
+            ids.append(&mut seen);
+            seen = ids;
+            if !page.has_more {
+                break;
+            }
+            before = page.messages.first().map(|m| m.id.clone());
+        }
+        assert_eq!(seen.len(), 300);
+        let unique: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(unique.len(), 300);
+    }
+
+    #[test]
+    fn unknown_things_are_not_found() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let nobody = AccountId::try_from("nobody").unwrap();
+        let err = rt.block_on(fake.chats(&nobody)).unwrap_err();
+        assert_eq!(err.kind, crate::BackendErrorKind::NotFound);
+        let err = rt
+            .block_on(fake.messages(&account(), &chat("chat-x"), None, 10))
+            .unwrap_err();
+        assert_eq!(err.kind, crate::BackendErrorKind::NotFound);
+    }
+
+    #[test]
+    fn sending_updates_the_chat_row_at_once() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat("chat-sofia");
+        let sent = rt
+            .block_on(fake.send_text(&account(), &sofia, "hola"))
+            .unwrap();
+        assert!(sent.from_me);
+        assert_eq!(sent.status, Some(MessageStatus::Sent));
+        let update = rt.block_on(fake.next_update());
+        let Update::ChatUpdated { chat, .. } = update else {
+            panic!("{update:?}");
+        };
+        assert_eq!(chat.last_message_preview.as_deref(), Some("hola"));
+    }
+
+    #[test]
+    fn live_demo_ticks_then_replies_then_keeps_talking() {
+        let rt = rt();
+        let fake = rt.block_on(async { FakeBackend::demo() });
+        let martin = chat("chat-martin");
+        let sent = rt
+            .block_on(fake.send_text(&account(), &martin, "dale"))
+            .unwrap();
+        let mut kinds = Vec::new();
+        for _ in 0..7 {
+            let update = rt.block_on(fake.next_update());
+            kinds.push(match &update {
+                Update::ChatUpdated { .. } => "chat".to_owned(),
+                Update::MessageUpdated { message, .. } => {
+                    assert_eq!(message.id, sent.id);
+                    format!("{:?}", message.status.unwrap())
+                }
+                Update::MessageAdded { message, .. } => {
+                    assert!(!message.from_me);
+                    "added".to_owned()
+                }
+            });
+        }
+        assert_eq!(
+            kinds,
+            [
+                "chat",
+                "Delivered",
+                "Read",
+                "added",
+                "chat",
+                "added",
+                "chat"
+            ],
+            "ticks, the reply, then the next live message"
+        );
+    }
+
+    #[test]
+    fn previews_are_short_single_lines() {
+        assert_eq!(preview("hola"), "hola");
+        assert_eq!(preview("uno\ndos"), "uno…");
+        assert_eq!(preview(&"a".repeat(100)).chars().count(), PREVIEW_CHARS + 1);
     }
 }

@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod backend;
+pub mod chat;
 pub mod engine;
 pub mod error;
 pub mod fake;
@@ -17,13 +18,14 @@ pub mod storage;
 
 pub use api::{
     API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, DEVICE_NAME_MAX_CHARS,
-    ErrorCode, Event, EventKind, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS, StartupState,
-    registry,
+    ErrorCode, Event, EventKind, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS,
+    LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS, registry,
 };
-pub use backend::{Backend, BackendError};
-pub use engine::{CommandSender, Core, dispatch};
+pub use backend::{Backend, BackendError, BackendErrorKind, MessagePage, Update};
+pub use chat::{ChatId, ChatKind, ChatSummary, InvalidId, Message, MessageId, MessageStatus};
+pub use engine::{CommandSender, Core, SubmitError, dispatch};
 pub use error::CoreError;
-pub use fake::{FAKE_LINK_URL, FakeBackend};
+pub use fake::{DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend};
 pub use ids::{AccountId, InvalidAccountId, RequestId};
 pub use server::{Server, UnknownServer};
 pub use storage::StorageError;

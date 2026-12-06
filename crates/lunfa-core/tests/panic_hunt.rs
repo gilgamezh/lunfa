@@ -57,7 +57,7 @@ proptest! {
         id in any::<u64>(),
         failing in any::<bool>(),
     ) {
-        let backend = if failing { FakeBackend::failing("x") } else { FakeBackend::new() };
+        let backend = if failing { FakeBackend::failing("x") } else { FakeBackend::demo_static() };
         let command = kind.example(RequestId(id));
         let event = runtime().block_on(dispatch(&backend, command, &mut |_| {}));
         prop_assert_eq!(event.request_id(), Some(RequestId(id)));

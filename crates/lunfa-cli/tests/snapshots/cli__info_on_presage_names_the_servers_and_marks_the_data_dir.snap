@@ -4,6 +4,6 @@ assertion_line: 71
 expression: out
 ---
 lunfa-cli 0.1.0
-core 0.1.0, protocol 2
+core 0.1.0, protocol 3
 backend: presage
 servers: staging

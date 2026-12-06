@@ -9,18 +9,37 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Link & Sync archives are gzip streams (src/archive.rs). Pure Rust backend.
+flate2 = { version = "1.1.5", default-features = false, features = ["rust_backend"] }
 futures = "0.3.31"
-# The same rand presage and libsignal-service use, for sync-message padding.
-rand = "0.9.5"
+# The archive keys' HKDF-SHA256, as libsignal derives them (src/archive.rs). The same
+# versions libsignal uses.
+hkdf = "0.13.0"
 lunfa-core.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true
+# The archive's frames: a lenient subset of Backups.proto (src/archive.rs). The same prost
+# libsignal-service uses.
+prost = "0.14.6"
+# The same rand presage and libsignal-service use, for sync-message padding.
+rand = "0.9.5"
+# The transfer-archive long poll goes through libsignal-service's PushService, which hands
+# out reqwest requests (src/transfer.rs). The same reqwest; no features of its own.
+reqwest = { version = "0.13.5", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+# With hkdf: the archive keys' HKDF-SHA256 (src/archive.rs).
+sha2 = "0.11.3"
 # One read-only query on presage's store: its traits cannot list threads (history.rs).
 # The same sqlx presage-store-sqlite uses; no features of its own.
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+# The provisioning URL presage hands out (src/transfer.rs).
+url = "2.5.9"
+# Wipes the one-time history key and the archive keys (src/archive.rs).
+zeroize = "1.9.2"
 
 # SQLCipher needs a crypto library: Linux links the system's libcrypto and macOS uses
 # CommonCrypto, but Windows has neither, so build OpenSSL from source there.

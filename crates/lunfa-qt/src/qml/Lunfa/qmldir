@@ -1,2 +1,10 @@
 module Lunfa
 Main 1.0 Main.qml
+singleton Theme 1.0 Theme.qml
+Avatar 1.0 Avatar.qml
+Badge 1.0 Badge.qml
+ChatListPane 1.0 ChatListPane.qml
+ChatDelegate 1.0 ChatDelegate.qml
+ConversationPane 1.0 ConversationPane.qml
+MessageDelegate 1.0 MessageDelegate.qml
+Composer 1.0 Composer.qml

@@ -5,7 +5,11 @@
 //! b6c0d91, with one change from research/qt-bridges-best-practices.md §5: the core runs
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
+mod chats;
+mod format;
 mod hub;
+mod models;
+mod timeline;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -14,13 +18,15 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use lunfa_core::{Core, Event, FakeBackend, Server};
+use lunfa_core::{ChatId, Core, Event, FakeBackend, Server};
 use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
 use tokio::sync::mpsc;
 
+use crate::format::LocalClock;
 use crate::hub::UiHub;
+use crate::models::{ChatListModel, MessageListModel, QtSink};
 
 /// The most events handed to the UI in one Qt-thread call.
 const MAX_BATCH: usize = 256;
@@ -36,6 +42,19 @@ struct Args {
     /// Use with QT_QPA_PLATFORM=offscreen to run without a display.
     #[arg(long, value_name = "PATH")]
     screenshot: Option<PathBuf>,
+    /// With --screenshot: wait this long before taking it (for example to catch a demo
+    /// reply).
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 500,
+        requires = "screenshot"
+    )]
+    screenshot_delay_ms: u32,
+    /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
+    /// lists it). For screenshots and quick checks.
+    #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
+    open_chat: Option<ChatId>,
     /// Which Signal servers to use. Defaults to staging in debug builds and production in
     /// release builds.
     #[arg(long, value_name = "staging|production", default_value_t = Server::default_for_build())]
@@ -56,6 +75,10 @@ enum BackendChoice {
     Presage,
     /// Fake chats and messages, no network.
     Demo,
+}
+
+fn parse_chat_id(value: &str) -> Result<ChatId, String> {
+    ChatId::try_from(value).map_err(|err| err.to_string())
 }
 
 fn main() -> ExitCode {
@@ -96,7 +119,21 @@ fn run(args: &Args) -> Result<ExitCode> {
     let mut app = QApp::new();
     app.application_name("Lunfa");
 
-    let hub = Rc::new(RefCell::new(UiHub::new(core.sender())));
+    let chats = Rc::new(RefCell::new(ChatListModel::default()));
+    ChatListModel::attach_qobject(&chats);
+    let messages = Rc::new(RefCell::new(MessageListModel::default()));
+    MessageListModel::attach_qobject(&messages);
+    let sink = QtSink {
+        chats: chats.borrow().get_thread_handle(),
+        messages: messages.borrow().get_thread_handle(),
+    };
+
+    let hub = Rc::new(RefCell::new(UiHub::new(
+        core.sender(),
+        Box::new(sink),
+        Box::new(LocalClock),
+        args.open_chat.clone(),
+    )));
     UiHub::attach_qobject(&hub);
     let handle = hub.borrow().get_thread_handle();
 
@@ -114,7 +151,14 @@ fn run(args: &Args) -> Result<ExitCode> {
         None => String::new(),
     };
     app.set_initial_object("hub", Rc::clone(&hub));
+    app.set_initial_object("chats", Rc::clone(&chats));
+    app.set_initial_object("messages", Rc::clone(&messages));
     app.set_initial_property("screenshotPath", &QString::from(screenshot.as_str()));
+    let delay = i32::try_from(args.screenshot_delay_ms).unwrap_or(i32::MAX);
+    app.set_initial_property("screenshotDelay", &delay);
+    // A design variant to compare (`LUNFA_DESIGN`): see Theme.qml. Not a setting.
+    let design = std::env::var("LUNFA_DESIGN").unwrap_or_default();
+    app.set_initial_property("design", &QString::from(design.as_str()));
     load_main_qml(&mut app)?;
 
     let code = app.run();

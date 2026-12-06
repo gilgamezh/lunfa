@@ -4,7 +4,8 @@
 //! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
-//!   the chat list and message delegates are drawn too.
+//!   the chat list and message delegates are drawn too. `--exe PATH` runs a given binary
+//!   (a bundled app) instead of building one; `--native` uses the real window system.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -43,6 +44,13 @@ enum Task {
         /// empty staging directory.
         #[arg(long)]
         demo: bool,
+        /// Run this binary (for example inside a bundled app) instead of building one.
+        #[arg(long, value_name = "PATH")]
+        exe: Option<PathBuf>,
+        /// Use the platform's real window system instead of the offscreen one (needs a
+        /// desktop session, as CI's macOS and Windows runners have).
+        #[arg(long)]
+        native: bool,
     },
 }
 
@@ -79,7 +87,12 @@ fn main() -> ExitCode {
     let result = match cli.task {
         Task::Layers => layers(),
         Task::Docs { check } => docs(check),
-        Task::Smoke { screenshot, demo } => smoke(&screenshot, demo),
+        Task::Smoke {
+            screenshot,
+            demo,
+            exe,
+            native,
+        } => smoke(&screenshot, demo, exe.as_deref(), native),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -272,21 +285,26 @@ fn command_json(command: &lunfa_core::Command) -> String {
 
 // ---------------------------------------------------------------- smoke
 
-fn smoke(screenshot: &Path, demo: bool) -> Result<()> {
+fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) -> Result<()> {
     let root = workspace_root()?;
-    let status = Command::new(env_cargo())
-        .args(["build", "--package", "lunfa-qt", "--bin", "lunfa"])
-        .current_dir(&root)
-        .status()
-        .context("could not run cargo build")?;
-    if !status.success() {
-        bail!("building lunfa failed");
-    }
-
-    let exe = root
-        .join("target")
-        .join("debug")
-        .join(format!("lunfa{}", std::env::consts::EXE_SUFFIX));
+    let exe = match given_exe {
+        Some(path) => {
+            std::path::absolute(path).with_context(|| format!("bad path {}", path.display()))?
+        }
+        None => {
+            let status = Command::new(env_cargo())
+                .args(["build", "--package", "lunfa-qt", "--bin", "lunfa"])
+                .current_dir(&root)
+                .status()
+                .context("could not run cargo build")?;
+            if !status.success() {
+                bail!("building lunfa failed");
+            }
+            root.join("target")
+                .join("debug")
+                .join(format!("lunfa{}", std::env::consts::EXE_SUFFIX))
+        }
+    };
     let shot = if screenshot.is_absolute() {
         screenshot.to_owned()
     } else {
@@ -306,7 +324,7 @@ fn smoke(screenshot: &Path, demo: bool) -> Result<()> {
         shot.display()
     ));
     let mut cmd = Command::new(&exe);
-    if cfg!(windows) && std::env::var_os("QT_QPA_FONTDIR").is_none() {
+    if !native && cfg!(windows) && std::env::var_os("QT_QPA_FONTDIR").is_none() {
         // The offscreen platform has its own font database, which looks in Qt's lib/fonts
         // (empty: Qt ships no fonts) instead of the system fonts. A real window uses
         // DirectWrite and is unaffected; this is only for the offscreen run.
@@ -316,8 +334,11 @@ fn smoke(screenshot: &Path, demo: bool) -> Result<()> {
     let mut child = cmd
         .arg("--screenshot")
         .arg(&shot)
-        .env("QT_QPA_PLATFORM", "offscreen")
-        .env("QT_QUICK_BACKEND", "software")
+        .envs(if native {
+            Vec::new()
+        } else {
+            vec![("QT_QPA_PLATFORM", "offscreen"), ("QT_QUICK_BACKEND", "software")]
+        })
         // Without this, Qt may send QML warnings to journald and we would never see them.
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .env("LUNFA_LOG", "info")

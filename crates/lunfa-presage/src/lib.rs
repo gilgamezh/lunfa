@@ -424,6 +424,17 @@ impl Backend for PresageBackend {
         Ok(message)
     }
 
+    async fn mark_read(
+        &self,
+        _account: &AccountId,
+        _chat: &ChatId,
+        _up_to: &MessageId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "marking chats read on presage is not built yet; try --backend demo",
+        ))
+    }
+
     async fn next_update(&self) -> Update {
         if let Err(err) = self.live().await {
             tracing::warn!(error = %err, "could not start receiving");

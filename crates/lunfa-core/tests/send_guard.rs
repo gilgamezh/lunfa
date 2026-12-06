@@ -70,6 +70,15 @@ impl Backend for Recorder {
             status: Some(MessageStatus::Sent),
         })
     }
+
+    async fn mark_read(
+        &self,
+        _account: &AccountId,
+        _chat: &ChatId,
+        _up_to: &MessageId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
 }
 
 fn account() -> AccountId {

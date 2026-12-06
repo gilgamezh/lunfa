@@ -278,7 +278,9 @@ mod tests {
     }
 
     fn content(sender: Aci, body: ContentBody) -> Content {
-        let at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        // The epoch: the tests give every message its own timestamp. Default, so the
+        // tests need no direct chrono dependency (unmaintained, RUSTSEC-2026-0543).
+        let at = Default::default();
         Content {
             metadata: Metadata {
                 sender: sender.into(),

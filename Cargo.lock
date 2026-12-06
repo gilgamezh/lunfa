@@ -2517,7 +2517,6 @@ dependencies = [
 name = "lunfa-presage"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "futures",
  "libsqlite3-sys",
  "lunfa-core",

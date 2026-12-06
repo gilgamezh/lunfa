@@ -23,7 +23,6 @@ tracing.workspace = true
 libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
-chrono = { version = "0.4.45", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 

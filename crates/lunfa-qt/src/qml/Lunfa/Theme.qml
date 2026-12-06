@@ -47,16 +47,16 @@ QtObject {
     }
 
     // Sizes
-    readonly property int listWidth: 320
-    readonly property int rowHeight: 64
-    readonly property int avatarSize: 46
+    readonly property int listWidth: 280
+    readonly property int rowHeight: 48
+    readonly property int avatarSize: 32
     readonly property int headerHeight: 56
-    readonly property int bubbleRadius: 12
-    readonly property int bubblePadding: 10
+    readonly property int bubbleRadius: 8
+    readonly property int bubblePadding: 7
     readonly property int bubbleMaxWidth: 560
 
     // Type
-    readonly property int fontTitle: 15
-    readonly property int fontBody: 14
+    readonly property int fontTitle: 14
+    readonly property int fontBody: 13
     readonly property int fontSmall: 12
 }

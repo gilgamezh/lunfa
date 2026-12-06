@@ -2,8 +2,9 @@
 //!
 //! - `layers`: the architecture rules from CLAUDE.md, checked on the real dependency graph.
 //! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
-//! - `smoke [--screenshot PATH]`: runs the Qt app offscreen, saves a screenshot and fails on
-//!   any QML warning or error.
+//! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
+//!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
+//!   the chat list and message delegates are drawn too.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -38,8 +39,15 @@ enum Task {
         /// Where to save the screenshot.
         #[arg(long, default_value = "target/screenshots/lunfa.png")]
         screenshot: PathBuf,
+        /// Run on demo data (`--backend demo`) with a chat open, instead of presage on an
+        /// empty staging directory.
+        #[arg(long)]
+        demo: bool,
     },
 }
+
+/// The chat `smoke --demo` opens: the one with 300 messages.
+const DEMO_SMOKE_CHAT: &str = "chat-ana";
 
 /// Crates that mean "Qt" or "the binding".
 const QT_CRATES: &[&str] = &[
@@ -71,7 +79,7 @@ fn main() -> ExitCode {
     let result = match cli.task {
         Task::Layers => layers(),
         Task::Docs { check } => docs(check),
-        Task::Smoke { screenshot } => smoke(&screenshot),
+        Task::Smoke { screenshot, demo } => smoke(&screenshot, demo),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -264,7 +272,7 @@ fn command_json(command: &lunfa_core::Command) -> String {
 
 // ---------------------------------------------------------------- smoke
 
-fn smoke(screenshot: &Path) -> Result<()> {
+fn smoke(screenshot: &Path, demo: bool) -> Result<()> {
     let root = workspace_root()?;
     let status = Command::new(env_cargo())
         .args(["build", "--package", "lunfa-qt", "--bin", "lunfa"])
@@ -316,6 +324,19 @@ fn smoke(screenshot: &Path) -> Result<()> {
         .env("LUNFA_DATA_DIR", &data)
         .arg("--servers")
         .arg("staging")
+        .args(if demo {
+            // The delay lets the chat list and the messages arrive before the shot.
+            &[
+                "--backend",
+                "demo",
+                "--open-chat",
+                DEMO_SMOKE_CHAT,
+                "--screenshot-delay-ms",
+                "1500",
+            ][..]
+        } else {
+            &[][..]
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

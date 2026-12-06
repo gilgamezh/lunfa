@@ -1,2 +1,10 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# MSVC warns LNK4099 ("PDB not found") for every object of the OpenSSL that
+# libsqlite3-sys vendors on Windows (lunfa-presage/Cargo.toml): openssl-src builds it
+# without PDBs. The objects still link, only without debug info, but
+# CARGO_BUILD_WARNINGS=deny turns the linker output into a failure. Ignore exactly
+# that warning number, on MSVC only.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-Clink-arg=/IGNORE:4099"]

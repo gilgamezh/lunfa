@@ -136,7 +136,8 @@ xtask               cargo xtask layers | docs [--check] | smoke
   Cargo ignores a dependency's patches, so they must be copied.
 - **Set `[profile.dev.package.libcrux-ml-kem] opt-level = 3`.** Without it, PQXDH
   decryption overflows the stack in debug builds.
-- **`rust-version` must be at least 1.93.1** (libsignal's minimum). Use edition 2024,
+- **`rust-version` must be at least 1.94.0:** sqlx 0.9, used by presage's SQLite store,
+  needs it (06/12/2026); libsignal alone needs 1.93.1. Use edition 2024,
   resolver 3, and `publish = false` on every crate.
 - **presage is `!Send` in places,** so run its `Manager` on a dedicated thread inside a
   tokio `LocalSet`. faro does the same (its D30/D39).
@@ -147,6 +148,9 @@ xtask               cargo xtask layers | docs [--check] | smoke
 - **Windows has no crypto library for SQLCipher:** `lunfa-presage` turns on
   `bundled-sqlcipher-vendored-openssl` there. Linux uses the system libcrypto, macOS
   CommonCrypto.
+- **MSVC prints `LNK4099` for the vendored OpenSSL** (its static library has no PDB).
+  It's harmless, but `CARGO_BUILD_WARNINGS=deny` fails on it, so `.cargo/config.toml`
+  passes `/IGNORE:4099` to the MSVC linker, and only that warning.
 - **Qt Bridges needs Qt 6.10+ and compiles against Qt's private headers,** so ship
   each build with the exact Qt it was built against.
 
@@ -160,7 +164,7 @@ xtask               cargo xtask layers | docs [--check] | smoke
   - cmake 4.5.1
 - **Also installed:** clang (libsignal and SQLCipher need it).
 - **Also installed:** `cargo-nextest`, `cargo-deny`.
-- **Not installed:** the 1.93.1 toolchain, so `make msrv` runs only in CI. Ask Nico
+- **Not installed:** the 1.94.0 toolchain, so `make msrv` runs only in CI. Ask Nico
   before installing anything.
 - **Keyring: KeePassXC acts as the Secret Service.** Flare hung forever at "Preparing
   to receive messages" until a group was exposed to Secret Service, because Flare's

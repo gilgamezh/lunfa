@@ -159,6 +159,13 @@ fn run(args: &Args) -> Result<ExitCode> {
     // A design variant to compare (`LUNFA_DESIGN`): see Theme.qml. Not a setting.
     let design = std::env::var("LUNFA_DESIGN").unwrap_or_default();
     app.set_initial_property("design", &QString::from(design.as_str()));
+    // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
+    let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
+        Ok("light") => "light",
+        Ok("dark") => "dark",
+        _ => "",
+    };
+    app.set_initial_property("colorScheme", &QString::from(scheme));
     load_main_qml(&mut app)?;
 
     let code = app.run();

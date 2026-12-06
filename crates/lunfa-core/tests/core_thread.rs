@@ -272,3 +272,30 @@ fn after_shutdown_submits_say_unavailable() {
         "{err:?}"
     );
 }
+
+/// Uses about `depth` × 64 KiB of stack, the way presage's deep futures do when a
+/// message is decrypted in a debug build.
+#[inline(never)]
+fn deep(depth: u32) -> u8 {
+    let frame = std::hint::black_box([depth.to_le_bytes()[0]; 64 * 1024]);
+    if depth == 0 {
+        return frame[0];
+    }
+    deep(depth - 1).wrapping_add(std::hint::black_box(frame[frame.len() - 1]))
+}
+
+#[test]
+fn the_core_thread_has_room_for_deep_futures() {
+    // 48 frames of at least 64 KiB (more in debug builds, which copy the buffer): far
+    // past the default 2 MiB thread stack, well inside the core's.
+    let (core, mut events) = Core::spawn(|| {
+        std::hint::black_box(deep(48));
+        FakeBackend::new()
+    })
+    .unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::StartupState { .. })
+    ));
+    core.shutdown().unwrap();
+}

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+jiff.workspace = true
 lunfa-core.workspace = true
 lunfa-presage.workspace = true
 qtbridge.workspace = true

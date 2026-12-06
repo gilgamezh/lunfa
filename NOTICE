@@ -1,0 +1,30 @@
+Lunfa
+Copyright (C) 2026 gilgamezh and the Lunfa contributors
+Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+
+Lunfa is unofficial and not affiliated with Signal Messenger LLC.
+
+Third-party code
+================
+
+Lunfa depends on, and links, these AGPL-3.0-only projects:
+
+- presage, Copyright Gabriel Féron and the presage contributors
+  https://github.com/whisperfish/presage
+- libsignal-service-rs, Copyright the Whisperfish contributors
+  https://github.com/whisperfish/libsignal-service-rs
+- libsignal, Copyright Signal Messenger, LLC
+  https://github.com/signalapp/libsignal
+
+Code adapted or followed
+------------------------
+
+Each entry names the file we followed, the upstream revision, and where it landed.
+Where code is copied, the original copyright notice is kept in the file.
+
+- presage, presage/src/manager/linking.rs (rev 529da9b), the documented
+  link_secondary_device example: followed in crates/lunfa-presage/src/lib.rs
+  (PresageBackend::link_device).
+- faro (https://github.com/harababurel/faro), crates/faro-presage (rev 80662a2):
+  the shape of running presage on a dedicated thread inside a tokio LocalSet behind
+  a command/event seam, followed in lunfa-core's engine and lunfa-presage.

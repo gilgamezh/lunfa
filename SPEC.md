@@ -40,7 +40,8 @@ payments, registering as a primary device, group admin, sticker creator.
 ## Architecture
 
 ```
-crates/lunfa-core   Rust only, no Qt: Signal backend, accounts, app database, keyring, startup
+crates/lunfa-core   Rust only, no Qt, no presage: commands, accounts, app database, keyring, startup
+crates/lunfa-presage  the only crate that knows presage: the Backend trait on Signal
 crates/lunfa-cli    headless client on the core: link, send, receive, import, backup, --diagnose
 crates/lunfa-qt     the only crate that knows the Qt binding: a few facade objects and models
 crates/lunfa-qt/src/qml/   the UI; talks only to the facades
@@ -56,8 +57,13 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
 - **Accounts:** one `Account` per Signal account, each with its own linked device,
   databases and keyring entry. They all run at once and share the UI, an account
   switcher, the tray and notifications.
-- **Signal backend:** presage (built on libsignal-service-rs and libsignal), behind a
-  `Backend` trait so it can be replaced.
+- **Signal backend:** presage (built on libsignal-service-rs and libsignal). The
+  `Backend` trait lives in `lunfa-core`; `lunfa-presage` implements it, and is the only
+  crate that may depend on presage (`cargo xtask layers` checks it). See D2.
+- **Servers:** Signal's staging servers or production. Debug builds default to staging,
+  release builds to production; `--servers` overrides. Each server gets its own data
+  directory with a marker file, and Lunfa refuses a directory marked for the other one,
+  so test and real keys never mix. The UI shows a STAGING badge.
 - **One object per id.** The core keeps a single store keyed by id; the UI holds ids,
   never pointers. Changes are flags collected per object and flushed to the UI once per
   frame, where they become model role updates (Telegram Desktop's `Data::Changes` idea).
@@ -271,8 +277,9 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M0, spike.**
   - `lunfa-cli` links by QR code, receives and sends text, and downloads and parses
     a Link & Sync archive (the riskiest v1 piece).
-  - A hello-world QML app with the chosen binding builds in CI as a Flatpak, an AUR
-    `-bin` package, a macOS app and a Windows app.
+  - The QML app builds and runs in CI on Linux, macOS and Windows.
+  - Packaging (Flatpak, AUR `-bin`, macOS app, Windows app) moved to the first beta
+    (decided 06/12/2026).
 - **M1, read.**
   - Multiple accounts in the core.
   - Chat list and timeline from the database, and Link & Sync import.
@@ -313,6 +320,7 @@ The aim is to beat Signal Desktop on all four.
   precedent). Pick it before anything is public.
 - No Signal logo, and a clear "unofficial, not affiliated with Signal" note.
 - Our own user agent, `lunfa/<version>`, and never pretend to be Signal Desktop.
+  presage hard-codes `presage-rs-<version>`, so this needs our first patch (D2).
 - Declare only the capabilities we really implement, and keep up with protocol changes
   such as SPQR.
 - No spam tooling: no bulk sends, and no auto-replies to strangers. Respect rate limits
@@ -336,10 +344,21 @@ The aim is to beat Signal Desktop on all four.
     - Few types can cross into QML.
     - A panic in a slot can abort the app.
   - Revisit if a gap blocks M1. Only `lunfa-qt` changes if we switch.
-- **D2, backend layer.**
-  - Use presage directly, or through Flare's new UI-independent `flare-backend`?
-    flare-backend is cleaner, but has one maintainer.
-  - Decide in M0.
+- **D2, backend layer: decided 06/12/2026 → presage directly, as a pinned git
+  dependency.**
+  - Every other presage client wraps presage in its own layer; ours is `lunfa-presage`,
+    so flare-backend would be a second wrapper with a second upstream (and one
+    maintainer).
+  - Copy freely from faro, vernam, Flare and gurk when it works, with credit (`NOTICE`).
+  - Patches go on a `gilgamezh/` fork, applied with `[patch]`, each with a note on why
+    and when to drop it, and offered upstream (faro's model).
+  - **Vendor** presage and libsignal-service-rs into `vendor/` (vernam's model) only
+    when one of these happens: more than about three patches, or patches in both
+    crates at once; upstream refuses or sits on a change a milestone needs; or an
+    upstream bump keeps breaking our patches.
+  - Known patches: our own user agent; `urgent=false` for quiet sends (D4); faro's
+    fixes for contact lists from other presage clients and attachment `uploadLength`
+    (its D151, D159) when we need them.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
   - Free on AUR, Flathub, GitHub and crates.io; the EUIPO/USPTO trademark search
     is still to do.

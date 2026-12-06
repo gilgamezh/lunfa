@@ -18,8 +18,9 @@ Unofficial: not affiliated with Signal Messenger LLC. Licence: AGPL-3.0-only.
 
 ## Status
 
-A skeleton: the core's command API on a fake backend (no Signal connection yet), a
-headless CLI, a small Qt window, tests and CI. Next is milestone M0 (`SPEC.md`).
+Milestone M0 (`SPEC.md`). Lunfa talks to Signal through presage, and `lunfa-cli link`
+shows a linking QR code. Debug builds use Signal's staging (test) servers; nothing is
+usable for real yet.
 
 ## Build and run
 
@@ -35,4 +36,17 @@ echo '{"type":"ping","request_id":1}' | make session
 make test        # all tests
 make smoke       # offscreen run, screenshot in target/screenshots/
 make ci          # what CI checks on Linux
+make cli ARGS=link   # link to a Signal staging account (debug builds)
 ```
+
+Building presage also needs `protoc` and clang (Arch: `protobuf clang`).
+
+## Built on, and learned from
+
+Lunfa stands on [presage](https://github.com/whisperfish/presage),
+[libsignal-service-rs](https://github.com/whisperfish/libsignal-service-rs) and Signal's
+[libsignal](https://github.com/signalapp/libsignal). It takes ideas, and sometimes code,
+from other Signal clients: [faro](https://github.com/harababurel/faro),
+[vernam](https://github.com/knpwrs/vernam), [Flare](https://gitlab.com/schmiddi-on-mobile/flare),
+[gurk-rs](https://github.com/boxdot/gurk-rs) and [Whisperfish](https://github.com/whisperfish/whisperfish).
+Thank you. What we reuse is listed in `NOTICE`, and the code cites the file it follows.

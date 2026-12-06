@@ -10,9 +10,11 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 Until 05/12/2026 the code name was "signaal". It was dropped because it means "signal"
 (see the LibreSignal precedent in `research/signal-desktop.md`).
 
-**Status:** skeleton builds (05/12/2026): workspace, core command API on a fake backend,
-`lunfa-cli`, a Qt Bridges window, tests, xtask checks and CI. Next is milestone **M0**
-(below). **Rules for any agent are in `AGENTS.md`**; this file adds the Claude-specific parts.
+**Status:** skeleton builds (05/12/2026). presage is in (06/12/2026, branch
+`m0-presage`): `lunfa-presage`, `--servers staging|production` (staging by default in
+debug builds), and `lunfa-cli link` reaches Signal's staging servers and shows the QR
+code. Next in **M0** (below): complete a link on staging, then send and receive, then
+Link & Sync. **Rules for any agent are in `AGENTS.md`**; this file adds the Claude-specific parts.
 
 ## How Nico wants to run this
 
@@ -57,8 +59,16 @@ Until 05/12/2026 the code name was "signaal". It was dropped because it means "s
   - A panic in a slot can abort the app: no `unwrap` in slots, and errors go to QML
     as signals.
   Only `lunfa-qt` knows the binding, so switching later touches one crate.
-- **Backend: presage** behind a `Backend` trait in `lunfa-core`. Never reimplement the
-  Signal protocol. Whether to go through Flare's `flare-backend` is still open (D2).
+- **Backend: presage directly** (D2, 06/12/2026), pinned by git rev, behind the
+  `Backend` trait in `lunfa-core` and implemented only in `lunfa-presage`. Never
+  reimplement the Signal protocol.
+  - Copy from faro, vernam, Flare and gurk whatever works, and credit it.
+  - Patches: a `gilgamezh/` fork applied with `[patch]`. Vendor into `vendor/` only on
+    the triggers in `SPEC.md` (D2).
+- **Servers:** debug builds use Signal's **staging** servers by default; release builds
+  use production. Each server has its own data directory, guarded by a marker file.
+  Until the keyring lands (M1) the account store is unencrypted, so `lunfa-presage`
+  refuses to link a production account.
 - **License: AGPL-3.0-only** (libsignal requires AGPL; `-only` matches presage, decided
   05/12/2026).
   - No CLA or copyright assignment, ever, so the project can't be closed later.
@@ -81,7 +91,6 @@ Until 05/12/2026 the code name was "signaal". It was dropped because it means "s
 
 ## Open decisions (in `SPEC.md`)
 
-- **D2:** presage directly, or through `flare-backend`. Decide in M0.
 - **D3:** the app id. Flathub needs a reverse-DNS id for a domain Nico controls:
   `io.gilgamezh.Lunfa` if he owns gilgamezh.io, otherwise
   `io.github.gilgamezh.Lunfa`. **Never derive ids from Nico's real name or email
@@ -94,14 +103,15 @@ Until 05/12/2026 the code name was "signaal". It was dropped because it means "s
 - **M0, spike, next:**
   - `lunfa-cli` links by QR code, receives and sends text, and downloads and parses
     a Link & Sync archive (the riskiest v1 piece).
-  - A hello-world QML app on Qt Bridges builds in CI as a Flatpak, an AUR `-bin`
-    package, a macOS app and a Windows app.
+  - The Qt app builds and runs in CI on all three OSes. Packaging waits for the first
+    beta (Nico, 06/12/2026).
 - M1 read, M2 write, M3 history and backups, M4 ship.
 
 ## Architecture in one breath
 
 ```
-crates/lunfa-core   Rust only, no Qt: Signal backend (presage), accounts, app database, keyring, startup, MCP policy
+crates/lunfa-core   Rust only, no Qt, no presage: commands, Backend trait, servers and data dirs, accounts, app database, keyring, startup, MCP policy
+crates/lunfa-presage  the only crate that knows presage: PresageBackend
 crates/lunfa-cli    headless client on the core: link, send, receive, import, backup, --diagnose, mcp
 crates/lunfa-qt     the only crate that knows the Qt binding: facade objects and models
 crates/lunfa-qt/src/qml/  the UI (inside the crate: qtbridge's include_bytes_qml! resolves
@@ -113,15 +123,17 @@ xtask               cargo xtask layers | docs [--check] | smoke
   Signal account, with an identity map and change flags flushed once per frame.
 - **Everything the UI can do, `lunfa-cli` can do too.** That's how agents and CI test
   behaviour without clicking (the lesson from ArtCraft).
-- **Enforced by CI,** not just by these docs: no Qt in `lunfa-core`, and only
-  `lunfa-qt` touches the binding.
+- **Enforced by CI,** not just by these docs: no Qt or Signal crates in `lunfa-core`,
+  only `lunfa-qt` touches the binding, and only `lunfa-presage` touches presage.
 
 ## Build traps you will hit (from `research/rust-best-practices.md`)
 
 - **Copy presage's `[patch.crates-io]` entries into the root `Cargo.toml`:**
-  - the whisperfish fork of `libsqlite3-sys`, for SQLCipher;
-  - `quickcheck_async`.
-  Cargo ignores a dependency's patches; without these, the SQLCipher build breaks.
+  - the whisperfish fork of `libsqlite3-sys`, for SQLCipher. Without it, the SQLCipher
+    build breaks.
+  - Not `quickcheck_async`: it's only for presage's own tests, and Cargo warns that
+    it's unused (and `CARGO_BUILD_WARNINGS=deny` turns that into a failure).
+  Cargo ignores a dependency's patches, so they must be copied.
 - **Set `[profile.dev.package.libcrux-ml-kem] opt-level = 3`.** Without it, PQXDH
   decryption overflows the stack in debug builds.
 - **`rust-version` must be at least 1.93.1** (libsignal's minimum). Use edition 2024,
@@ -130,6 +142,11 @@ xtask               cargo xtask layers | docs [--check] | smoke
   tokio `LocalSet`. faro does the same (its D30/D39).
 - **Fail CI on warnings with `CARGO_BUILD_WARNINGS=deny`** (Cargo 1.97+), not
   `-D warnings`, which breaks build caches.
+- **presage's crates compile `.proto` files,** so the build needs `protoc` (CI installs
+  it on every job).
+- **Windows has no crypto library for SQLCipher:** `lunfa-presage` turns on
+  `bundled-sqlcipher-vendored-openssl` there. Linux uses the system libcrypto, macOS
+  CommonCrypto.
 - **Qt Bridges needs Qt 6.10+ and compiles against Qt's private headers,** so ship
   each build with the exact Qt it was built against.
 
@@ -142,8 +159,9 @@ xtask               cargo xtask layers | docs [--check] | smoke
   - protobuf 36.1
   - cmake 4.5.1
 - **Also installed:** clang (libsignal and SQLCipher need it).
-- **Not installed yet:** `cargo-nextest`, `cargo-deny` (`sudo pacman -S cargo-nextest
-  cargo-deny`); `make test` and `make deny` say so. Ask Nico before installing anything.
+- **Also installed:** `cargo-nextest`, `cargo-deny`.
+- **Not installed:** the 1.93.1 toolchain, so `make msrv` runs only in CI. Ask Nico
+  before installing anything.
 - **Keyring: KeePassXC acts as the Secret Service.** Flare hung forever at "Preparing
   to receive messages" until a group was exposed to Secret Service, because Flare's
   keyring calls have no timeout. Hence the spec's rules:

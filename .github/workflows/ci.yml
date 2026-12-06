@@ -117,6 +117,9 @@ jobs:
         run: cargo test --locked --package lunfa-qt
       - name: Smoke run offscreen, with screenshot
         run: cargo xtask smoke --screenshot target/screenshots/lunfa-${{ matrix.os }}.png
+      - name: Smoke run offscreen on demo data, a chat open, with screenshot
+        if: always()
+        run: cargo xtask smoke --demo --screenshot target/screenshots/lunfa-demo-${{ matrix.os }}.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

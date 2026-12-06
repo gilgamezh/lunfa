@@ -6,20 +6,29 @@
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
 //! failure means this device was unlinked: the loop stops.
 //!
+//! Read syncs from our other devices (the phone read a chat) move Lunfa's read marks
+//! forward and push the chat's new row.
+//!
 //! Logs carry counts and ids only, never text or phone numbers.
 
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use futures::StreamExt as _;
-use lunfa_core::{AccountId, Update};
+use lunfa_core::{AccountId, ChatId, Update};
+use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::prelude::ServiceError;
-use presage::libsignal_service::protocol::Aci;
+use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::model::messages::Received;
+use presage::proto::SyncMessage;
+use presage::store::{ContentsStore as _, Thread};
+use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
-use crate::Registered;
-use crate::convert::{self, Text};
-use crate::history;
+use crate::convert::{self, Chat, Text};
+use crate::{Handle, history};
 
 /// Backoff between reconnection attempts: doubles from the first to the last.
 pub(crate) const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
@@ -29,16 +38,16 @@ pub(crate) const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Durati
 /// `drained` is `true` while connected and caught up with the messages queued while
 /// Lunfa was away: presage advises sending only then, so sessions and keys are current.
 pub(crate) async fn run(
-    manager: Registered,
+    live: Handle,
     account: AccountId,
-    me: Aci,
     updates: mpsc::Sender<Update>,
     drained: watch::Sender<bool>,
 ) {
+    let me = live.me;
     let mut backoff = BACKOFF.0;
     loop {
         drained.send_replace(false);
-        let mut connection = manager.clone();
+        let mut connection = live.manager.clone();
         match Box::pin(connection.receive_messages()).await {
             Ok(stream) => {
                 tracing::info!(%account, "connected to Signal");
@@ -55,11 +64,14 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
-                            let Some(text) = convert::text(&content, me) else {
-                                continue;
+                            let delivered = match convert::text(&content, me) {
+                                Some(text) => {
+                                    texts += 1;
+                                    push_text(&live, &account, &updates, text).await
+                                }
+                                None => apply_read_sync(&live, &account, &updates, &content).await,
                             };
-                            texts += 1;
-                            if !push_text(&manager, &account, &updates, text).await {
+                            if !delivered {
                                 return;
                             }
                         }
@@ -90,15 +102,131 @@ pub(crate) fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(BACKOFF.1)
 }
 
+/// If `content` is a read sync from one of our devices, moves the read marks of the
+/// chats it covers and pushes their rows. `false` once nobody listens.
+///
+/// A read sync names a message by sender and time, not by chat: the message is looked
+/// up in the direct chat with its sender, then in the groups. A message not stored yet
+/// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
+async fn apply_read_sync(
+    live: &Handle,
+    account: &AccountId,
+    updates: &mpsc::Sender<Update>,
+    content: &Content,
+) -> bool {
+    let read = read_entries(content, live.me);
+    if read.is_empty() {
+        return true;
+    }
+    let mut groups = None;
+    // The newest message read in each chat.
+    let mut newest: BTreeMap<ChatId, (Chat, u64)> = BTreeMap::new();
+    for &(sender, time) in &read {
+        let found = chat_of_message(
+            live.store(),
+            &live.store_path,
+            live.me,
+            &mut groups,
+            sender,
+            time,
+        )
+        .await;
+        let Some(chat) = found else {
+            continue;
+        };
+        let Some(id) = chat.id() else { continue };
+        let slot = newest.entry(id).or_insert((chat, time));
+        slot.1 = slot.1.max(time);
+    }
+    tracing::debug!(%account, entries = read.len(), chats = newest.len(), "read sync");
+    for (id, (chat, time)) in newest {
+        let row = match live.marks.raise(&id, time).await {
+            Ok(_) => live.row(&chat).await,
+            Err(error) => Err(error),
+        };
+        match row {
+            Ok(Some(row)) => {
+                let update = Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                };
+                if updates.send(update).await.is_err() {
+                    return false;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%account, %error, "could not apply a read sync"),
+        }
+    }
+    true
+}
+
+/// The (sender, time) of each message a read sync from one of our devices covers;
+/// empty for anything else.
+fn read_entries(content: &Content, me: Aci) -> Vec<(Aci, u64)> {
+    let ContentBody::SynchronizeMessage(SyncMessage { read, .. }) = &content.body else {
+        return Vec::new();
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return Vec::new();
+    }
+    read.iter()
+        .filter_map(|entry| Some((entry.parse_sender_aci()?, entry.timestamp?)))
+        .collect()
+}
+
+/// The chat holding the text `sender` sent at `time`, if it is stored. `groups` caches
+/// the group threads for one read sync.
+async fn chat_of_message(
+    store: &SqliteStore,
+    store_path: &Path,
+    me: Aci,
+    groups: &mut Option<Vec<Thread>>,
+    sender: Aci,
+    time: u64,
+) -> Option<Chat> {
+    let from = |content: Option<Content>| {
+        content
+            .and_then(|content| convert::text(&content, me))
+            .is_some_and(|text| text.author == ServiceId::Aci(sender))
+    };
+    let direct = Thread::Contact(sender.into());
+    if from(store.message(&direct, time).await.ok().flatten()) {
+        return Some(convert::chat_of_thread(&direct, me));
+    }
+    if groups.is_none() {
+        let threads = history::threads(store_path).await.unwrap_or_default();
+        *groups = Some(
+            threads
+                .into_iter()
+                .filter(|thread| matches!(thread, Thread::Group(_)))
+                .collect(),
+        );
+    }
+    for thread in groups.iter().flatten() {
+        if from(store.message(thread, time).await.ok().flatten()) {
+            return Some(convert::chat_of_thread(thread, me));
+        }
+    }
+    None
+}
+
 /// Pushes the message and its chat row. `false` once nobody listens.
 async fn push_text(
-    manager: &Registered,
+    live: &Handle,
     account: &AccountId,
     updates: &mpsc::Sender<Update>,
     text: Text,
 ) -> bool {
-    let store = manager.store();
-    let chat = history::chat_row(store, &text.chat, &text).await;
+    let store = live.store();
+    let unread = match live.unread(&text.chat).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%account, %error, "could not count unread messages");
+            0
+        }
+    };
+    let chat = history::chat_row(store, &text.chat, &text, unread).await;
     let message = history::message(store, &mut history::Names::default(), text).await;
     let (Some(message), Some(chat)) = (message, chat) else {
         return true;
@@ -121,6 +249,86 @@ async fn push_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use presage::proto::{DataMessage, GroupContextV2, SyncMessage, sync_message};
+
+    use crate::PresageBackend;
+    use crate::convert::tests::{ME, THEM, aci, content, data};
+
+    fn read_sync(from: Aci, read: &[(Aci, u64)]) -> Content {
+        let read = read
+            .iter()
+            .map(|(sender, time)| sync_message::Read {
+                sender_aci: Some(sender.service_id_string()),
+                sender_aci_binary: None,
+                timestamp: Some(*time),
+            })
+            .collect();
+        content(
+            from,
+            ContentBody::SynchronizeMessage(SyncMessage {
+                read,
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn read_syncs_count_only_from_our_own_devices() {
+        let (me, them) = (aci(ME), aci(THEM));
+        let entries = [(them, 10), (them, 20)];
+        assert_eq!(read_entries(&read_sync(me, &entries), me), entries);
+        assert!(read_entries(&read_sync(them, &entries), me).is_empty());
+        let text = content(them, ContentBody::DataMessage(data("hola", 5)));
+        assert!(read_entries(&text, me).is_empty());
+    }
+
+    #[test]
+    fn a_read_message_is_found_in_its_direct_chat_or_its_group() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("presage.sqlite");
+                let store = PresageBackend::open_store(&path).await.unwrap();
+                let (me, them) = (aci(ME), aci(THEM));
+                let key = [7_u8; 32];
+                let in_group = DataMessage {
+                    group_v2: Some(GroupContextV2 {
+                        master_key: Some(key.to_vec()),
+                        revision: Some(1),
+                        ..Default::default()
+                    }),
+                    ..data("grupo", 20)
+                };
+                let direct = Thread::Contact(them.into());
+                store
+                    .save_message(
+                        &direct,
+                        content(them, ContentBody::DataMessage(data("hola", 10))),
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .save_message(
+                        &Thread::Group(key),
+                        content(them, ContentBody::DataMessage(in_group)),
+                    )
+                    .await
+                    .unwrap();
+
+                let mut groups = None;
+                let mut find = async |sender, time| {
+                    chat_of_message(&store, &path, me, &mut groups, sender, time).await
+                };
+                assert_eq!(find(them, 10).await, Some(Chat::Direct(them.into())));
+                assert_eq!(find(them, 20).await, Some(Chat::Group(key)));
+                assert_eq!(find(them, 30).await, None, "not stored");
+                assert_eq!(find(me, 10).await, None, "someone else's message");
+            });
+    }
 
     #[test]
     fn backoff_doubles_up_to_a_minute() {

@@ -12,6 +12,7 @@
 //! thread), so every message comes out exactly once.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::path::Path;
 
 use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus};
@@ -29,6 +30,8 @@ use crate::convert::{self, Chat, Text};
 const SCAN_CHUNK: u64 = 100;
 /// The newest key the store can hold (its timestamps are SQLite integers).
 const NEWEST: u64 = 9_223_372_036_854_775_807;
+/// Unread counts stop here; the UI shows "999+" or the like.
+pub(crate) const UNREAD_CAP: usize = 999;
 
 /// Every thread with at least one stored message.
 ///
@@ -141,6 +144,62 @@ pub(crate) async fn texts_before(
     Ok((texts, false))
 }
 
+/// Texts from others in a thread sent after `after` and up to `until` (both store
+/// times), newest first, at most `cap` of them.
+///
+/// # Errors
+///
+/// [`BackendError`] if the store cannot be read.
+pub(crate) async fn incoming_between(
+    store: &SqliteStore,
+    thread: &Thread,
+    me: Aci,
+    after: u64,
+    until: u64,
+    cap: usize,
+) -> Result<Vec<Text>, BackendError> {
+    let failed = |err| BackendError::new(format!("could not read messages: {err}"));
+    let mut texts = Vec::new();
+    let mut end = Bound::Included(until);
+    loop {
+        let query = MessagesQueryParams::from((Bound::Excluded(after), end)).limit(SCAN_CHUNK);
+        let rows = store.messages(thread, query).await.map_err(failed)?;
+        let mut read = 0_u64;
+        let mut oldest = None;
+        for content in rows {
+            let content = content.map_err(failed)?;
+            read += 1;
+            oldest = convert::store_time(&content).or(oldest);
+            if let Some(text) = convert::text(&content, me).filter(|text| !text.from_me) {
+                texts.push(text);
+                if texts.len() >= cap {
+                    return Ok(texts);
+                }
+            }
+        }
+        match oldest {
+            Some(time) if read == SCAN_CHUNK && time > after => end = Bound::Excluded(time),
+            _ => return Ok(texts),
+        }
+    }
+}
+
+/// How many texts from others arrived in a thread after the read mark `mark`, up to
+/// [`UNREAD_CAP`].
+///
+/// # Errors
+///
+/// [`BackendError`] if the store cannot be read.
+pub(crate) async fn unread(
+    store: &SqliteStore,
+    thread: &Thread,
+    me: Aci,
+    mark: u64,
+) -> Result<u32, BackendError> {
+    let texts = incoming_between(store, thread, me, mark, NEWEST, UNREAD_CAP).await?;
+    Ok(u32::try_from(texts.len()).unwrap_or(u32::MAX))
+}
+
 /// The newest text of every chat that has one, newest chat first.
 ///
 /// Chats whose stored contents hold no text (a group with only membership changes, a
@@ -209,6 +268,7 @@ pub(crate) async fn chat_row(
     store: &SqliteStore,
     chat: &Chat,
     newest: &Text,
+    unread_count: u32,
 ) -> Option<ChatSummary> {
     Some(ChatSummary {
         id: chat.id()?,
@@ -216,8 +276,7 @@ pub(crate) async fn chat_row(
         title: chat_title(store, chat).await,
         last_message_preview: Some(convert::preview(&newest.body)),
         last_activity_ms: newest.sent_at_ms,
-        // Lunfa keeps no read state yet (R1, mark_read).
-        unread_count: 0,
+        unread_count,
     })
 }
 
@@ -340,6 +399,41 @@ mod tests {
     }
 
     #[test]
+    fn unread_counts_texts_from_others_after_the_mark() {
+        rt(async {
+            let (_dir, _path, store) = store().await;
+            let them = Thread::Contact(aci(THEM).into());
+            // 250 texts, odd ones from them: three scan chunks.
+            for i in 1..=250_u64 {
+                let c = if i % 2 == 0 {
+                    content_to(aci(ME), aci(THEM), ContentBody::DataMessage(data("out", i)))
+                } else {
+                    content(aci(THEM), ContentBody::DataMessage(data("in", i)))
+                };
+                store.save_message(&them, c).await.unwrap();
+            }
+            let me = aci(ME);
+            assert_eq!(unread(&store, &them, me, 0).await.unwrap(), 125);
+            assert_eq!(unread(&store, &them, me, 199).await.unwrap(), 25);
+            assert_eq!(unread(&store, &them, me, 250).await.unwrap(), 0);
+
+            let read = incoming_between(&store, &them, me, 10, 215, usize::MAX)
+                .await
+                .unwrap();
+            let times: Vec<u64> = read.iter().map(|t| t.sent_at_ms).collect();
+            let expected: Vec<u64> = (11..=215).rev().filter(|i| i % 2 == 1).collect();
+            assert_eq!(times, expected, "newest first, (after, until]");
+            assert!(read.iter().all(|t| !t.from_me));
+
+            let capped = incoming_between(&store, &them, me, 0, 250, 3)
+                .await
+                .unwrap();
+            let times: Vec<u64> = capped.iter().map(|t| t.sent_at_ms).collect();
+            assert_eq!(times, [249, 247, 245], "the cap keeps the newest");
+        });
+    }
+
+    #[test]
     fn chats_are_listed_from_the_store_newest_first_strangers_included() {
         rt(async {
             let (_dir, path, store) = store().await;
@@ -407,12 +501,13 @@ mod tests {
                 ]
             );
             let (chat, newest) = &chats[2];
-            let row = chat_row(&store, chat, newest).await.unwrap();
+            let row = chat_row(&store, chat, newest, 0).await.unwrap();
             assert_eq!(row.id.as_str(), "note-to-self");
             assert_eq!(row.title, "Note to Self");
             assert_eq!(row.last_message_preview.as_deref(), Some("c"));
-            let stranger_row = chat_row(&store, &chats[0].0, &chats[0].1).await.unwrap();
+            let stranger_row = chat_row(&store, &chats[0].0, &chats[0].1, 3).await.unwrap();
             assert_eq!(stranger_row.title, "Unknown");
+            assert_eq!(stranger_row.unread_count, 3);
         });
     }
 

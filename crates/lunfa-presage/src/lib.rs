@@ -12,9 +12,12 @@
 //!
 //! M0 scope, and what is not done yet:
 //! - One account per server, in the slot [`ACCOUNT_SLOT`]. Several accounts come in M1.
-//! - Text only, in and out. Sending to groups, receipts, reactions, edits and
-//!   attachments come later; listing chats and history is C2.
-//! - No read state: chat rows carry `unread_count: 0`.
+//! - Text only, in and out. Sending to groups, delivery receipts, reactions, edits and
+//!   attachments come later.
+//! - Read state: Lunfa keeps a read mark per chat in its own small file
+//!   (`src/marks.rs`) until the app database lands (M1). Marking a chat read tells our
+//!   other devices, and sends read receipts if the account's Signal setting allows them;
+//!   our devices' read syncs move the marks too.
 //! - The account store is **plain SQLite, not encrypted**: the passphrase will come from
 //!   the OS keyring (M1). Until then, [`PresageBackend::link_device`] refuses production
 //!   servers, so no real account's keys are written to disk unencrypted.
@@ -23,7 +26,10 @@
 
 mod convert;
 mod history;
+mod marks;
 mod receive;
+
+pub use marks::MARKS_FILE;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -38,12 +44,13 @@ use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::model::identity::OnNewIdentity;
-use presage::proto::DataMessage;
+use presage::proto::{DataMessage, ReceiptMessage, SyncMessage, receipt_message, sync_message};
 use presage::store::{ContentsStore as _, StateStore};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::convert::{Chat, Target};
+use crate::marks::Marks;
 
 /// A linked account's presage manager.
 type Registered = Manager<SqliteStore, presage::manager::Registered>;
@@ -52,6 +59,11 @@ type Registered = Manager<SqliteStore, presage::manager::Registered>;
 const UPDATE_QUEUE: usize = 1024;
 /// How long a send waits for the receive loop to catch up with queued messages.
 const SEND_CATCH_UP: Duration = Duration::from_secs(20);
+/// At most this many messages are reported read by one `mark_read`, newest first; a
+/// longer backlog is still marked read here, but older messages get no receipt.
+const READ_REPORT_CAP: usize = 1000;
+/// Timestamps per receipt or read sync, like Signal Desktop's batches.
+const READ_BATCH: usize = 100;
 
 // Only here for its vendored-OpenSSL feature on Windows (see Cargo.toml).
 #[cfg(windows)]
@@ -80,18 +92,27 @@ pub struct PresageBackend {
 }
 
 /// A loaded account and its receive loop.
+#[derive(Debug)]
 struct Live {
+    handle: Handle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// What commands need from a loaded account. Cheap to clone.
+#[derive(Clone)]
+struct Handle {
     manager: Registered,
     me: Aci,
     /// `true` while connected and caught up (see [`receive::run`]).
     drained: watch::Receiver<bool>,
-    task: tokio::task::JoinHandle<()>,
+    marks: Marks,
+    store_path: PathBuf,
 }
 
-impl std::fmt::Debug for Live {
+impl std::fmt::Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the manager: it holds the account's keys.
-        f.debug_struct("Live")
+        f.debug_struct("Handle")
             .field("drained", &*self.drained.borrow())
             .finish_non_exhaustive()
     }
@@ -119,11 +140,11 @@ impl PresageBackend {
         }
     }
 
-    /// The linked account's manager and ACI, starting the receive loop the first time.
-    /// `None` if no account is linked. Cancellation safe: nothing is kept until the end.
-    async fn live(&self) -> Result<Option<(Registered, Aci, watch::Receiver<bool>)>, BackendError> {
+    /// The linked account, starting the receive loop the first time. `None` if no
+    /// account is linked. Cancellation safe: nothing is kept until the end.
+    async fn live(&self) -> Result<Option<Handle>, BackendError> {
         if let Some(live) = self.live.borrow().as_ref() {
-            return Ok(Some((live.manager.clone(), live.me, live.drained.clone())));
+            return Ok(Some(live.handle.clone()));
         }
         let account = Self::account()?;
         let path = self.store_path(&account);
@@ -138,30 +159,34 @@ impl PresageBackend {
             .await
             .map_err(|err| BackendError::new(format!("could not load the account: {err}")))?;
         let me = manager.registration_data().service_ids.aci();
+        let marks = Marks::open(
+            &lunfa_core::storage::account_dir(&self.server_dir, &account).join(MARKS_FILE),
+        )
+        .await?;
         let (drained_tx, drained) = watch::channel(false);
-        let task = tokio::task::spawn_local(receive::run(
-            manager.clone(),
-            account.clone(),
+        let handle = Handle {
+            manager,
             me,
+            drained,
+            marks,
+            store_path: path,
+        };
+        let task = tokio::task::spawn_local(receive::run(
+            handle.clone(),
+            account.clone(),
             self.updates_tx.clone(),
             drained_tx,
         ));
         tracing::info!(%account, server = %self.server, "receiving");
-        let live = Live {
-            manager: manager.clone(),
-            me,
-            drained: drained.clone(),
+        *self.live.borrow_mut() = Some(Live {
+            handle: handle.clone(),
             task,
-        };
-        *self.live.borrow_mut() = Some(live);
-        Ok(Some((manager, me, drained)))
+        });
+        Ok(Some(handle))
     }
 
-    /// Checks the account is the one this backend holds and returns its manager.
-    async fn linked(
-        &self,
-        account: &AccountId,
-    ) -> Result<(Registered, Aci, watch::Receiver<bool>), BackendError> {
+    /// Checks the account is the one this backend holds and returns it.
+    async fn linked(&self, account: &AccountId) -> Result<Handle, BackendError> {
         if *account != Self::account()? {
             return Err(BackendError::not_found(format!("no account {account}")));
         }
@@ -283,12 +308,12 @@ impl Backend for PresageBackend {
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
-        let (manager, me, _) = self.linked(account).await?;
-        let store = manager.store();
-        let newest = history::newest_texts(store, &self.store_path(account), me).await?;
+        let live = self.linked(account).await?;
+        let newest = history::newest_texts(live.store(), &live.store_path, live.me).await?;
         let mut rows = Vec::with_capacity(newest.len());
         for (chat, text) in &newest {
-            if let Some(row) = history::chat_row(store, chat, text).await {
+            let unread = live.unread(chat).await?;
+            if let Some(row) = history::chat_row(live.store(), chat, text, unread).await {
                 rows.push(row);
             }
         }
@@ -302,46 +327,19 @@ impl Backend for PresageBackend {
         before: Option<&MessageId>,
         limit: u32,
     ) -> Result<MessagePage, BackendError> {
-        let (manager, me, _) = self.linked(account).await?;
-        let store = manager.store();
-        let no_chat = || BackendError::not_found(format!("no chat {chat}"));
-        let target = convert::parse_chat(chat).ok_or_else(no_chat)?;
-        let thread = match target {
-            Target::Group(_) => {
-                let threads = history::threads(&self.store_path(account)).await?;
-                convert::thread_of(target, me, history::group_keys(&threads))
-            }
-            _ => convert::thread_of(target, me, []),
-        }
-        .ok_or_else(no_chat)?;
-
+        let live = self.linked(account).await?;
+        let (_, thread) = live.resolve(chat).await?;
         let before_time = match before {
             None => None,
-            Some(id) => {
-                let no_message = || BackendError::not_found(format!("no message {id} in {chat}"));
-                let time = convert::message_time(id).ok_or_else(no_message)?;
-                let stored = store
-                    .message(&thread, time)
-                    .await
-                    .map_err(|err| BackendError::new(format!("could not read messages: {err}")))?;
-                let same = stored
-                    .and_then(|content| convert::text(&content, me))
-                    .and_then(|text| text.id())
-                    .is_some_and(|found| found == *id);
-                if !same {
-                    return Err(no_message());
-                }
-                Some(time)
-            }
+            Some(id) => Some(live.check_message(&thread, chat, id).await?),
         };
-
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
         let (texts, has_more) =
-            history::texts_before(store, &thread, me, before_time, want).await?;
+            history::texts_before(live.store(), &thread, live.me, before_time, want).await?;
         let mut names = history::Names::default();
         let mut messages = Vec::with_capacity(texts.len());
         for text in texts {
-            if let Some(message) = history::message(store, &mut names, text).await {
+            if let Some(message) = history::message(live.store(), &mut names, text).await {
                 messages.push(message);
             }
         }
@@ -354,7 +352,8 @@ impl Backend for PresageBackend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        let (manager, me, mut drained) = self.linked(account).await?;
+        let live = self.linked(account).await?;
+        let (manager, me, mut drained) = (live.manager.clone(), live.me, live.drained.clone());
         let recipient: ServiceId = match convert::parse_chat(chat) {
             Some(Target::NoteToSelf) => me.into(),
             Some(Target::Direct(person)) => person,
@@ -408,7 +407,7 @@ impl Backend for PresageBackend {
             title: history::chat_title(manager.store(), &target).await,
             last_message_preview: Some(convert::preview(text)),
             last_activity_ms: sent_at_ms,
-            unread_count: 0,
+            unread_count: live.unread(&target).await.unwrap_or(0),
         };
         // The chat list follows; never wait here, the core is the one reading.
         if self
@@ -426,13 +425,43 @@ impl Backend for PresageBackend {
 
     async fn mark_read(
         &self,
-        _account: &AccountId,
-        _chat: &ChatId,
-        _up_to: &MessageId,
+        account: &AccountId,
+        chat: &ChatId,
+        up_to: &MessageId,
     ) -> Result<(), BackendError> {
-        Err(BackendError::unsupported(
-            "marking chats read on presage is not built yet; try --backend demo",
-        ))
+        let live = self.linked(account).await?;
+        let (target, thread) = live.resolve(chat).await?;
+        let time = live.check_message(&thread, chat, up_to).await?;
+        let before = live.marks.raise(chat, time).await?;
+        if time > before {
+            let read = history::incoming_between(
+                live.store(),
+                &thread,
+                live.me,
+                before,
+                time,
+                READ_REPORT_CAP,
+            )
+            .await?;
+            if !read.is_empty() {
+                // Marked read here already; a failed report is logged, not an error.
+                if let Err(err) = live.report_read(&read).await {
+                    tracing::warn!(%account, error = %err, "could not report messages as read");
+                }
+            }
+        }
+        if let Some(row) = live.row(&target).await?
+            && self
+                .updates_tx
+                .try_send(Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                })
+                .is_err()
+        {
+            tracing::warn!(%account, "dropped a chat update: the update queue is full");
+        }
+        Ok(())
     }
 
     async fn next_update(&self) -> Update {
@@ -445,6 +474,127 @@ impl Backend for PresageBackend {
             // Never: this backend holds a sender. Nothing more will come.
             None => std::future::pending().await,
         }
+    }
+}
+
+impl Handle {
+    fn store(&self) -> &SqliteStore {
+        self.manager.store()
+    }
+
+    /// The chat and the store thread behind a chat id; `not_found` if there is none.
+    async fn resolve(&self, chat: &ChatId) -> Result<(Chat, presage::store::Thread), BackendError> {
+        let no_chat = || BackendError::not_found(format!("no chat {chat}"));
+        let target = convert::parse_chat(chat).ok_or_else(no_chat)?;
+        let thread = match target {
+            Target::Group(_) => {
+                let threads = history::threads(&self.store_path).await?;
+                convert::thread_of(target, self.me, history::group_keys(&threads))
+            }
+            _ => convert::thread_of(target, self.me, []),
+        }
+        .ok_or_else(no_chat)?;
+        Ok((convert::chat_of_thread(&thread, self.me), thread))
+    }
+
+    /// The store time of message `id` in `thread`; `not_found` unless that text is there.
+    async fn check_message(
+        &self,
+        thread: &presage::store::Thread,
+        chat: &ChatId,
+        id: &MessageId,
+    ) -> Result<u64, BackendError> {
+        let no_message = || BackendError::not_found(format!("no message {id} in {chat}"));
+        let time = convert::message_time(id).ok_or_else(no_message)?;
+        let stored = self
+            .store()
+            .message(thread, time)
+            .await
+            .map_err(|err| BackendError::new(format!("could not read messages: {err}")))?;
+        let same = stored
+            .and_then(|content| convert::text(&content, self.me))
+            .and_then(|text| text.id())
+            .is_some_and(|found| found == *id);
+        if same { Ok(time) } else { Err(no_message()) }
+    }
+
+    /// How many texts from others in `chat` are newer than its read mark.
+    async fn unread(&self, chat: &Chat) -> Result<u32, BackendError> {
+        let Some(id) = chat.id() else {
+            return Ok(0);
+        };
+        let mark = self.marks.get(&id).await?;
+        history::unread(self.store(), &chat.thread(self.me), self.me, mark).await
+    }
+
+    /// The chat's list row as it is now; `None` if it holds no text.
+    async fn row(&self, chat: &Chat) -> Result<Option<ChatSummary>, BackendError> {
+        let (mut newest, _) =
+            history::texts_before(self.store(), &chat.thread(self.me), self.me, None, 1).await?;
+        let Some(newest) = newest.pop() else {
+            return Ok(None);
+        };
+        let unread = self.unread(chat).await?;
+        Ok(history::chat_row(self.store(), chat, &newest, unread).await)
+    }
+
+    /// Tells our other devices these texts were read and, if the account's Signal
+    /// setting allows read receipts, tells their senders too.
+    ///
+    /// presage has no public call for this (its `mark_story_viewed` does the same for
+    /// stories with private helpers), so it goes through `send_message`. Sent to our own
+    /// ACI, libsignal-service delivers a sync message to our devices twice; receivers
+    /// treat repeated read syncs as one. A presage patch could avoid it (SPEC.md, D2).
+    async fn report_read(&self, read: &[convert::Text]) -> Result<(), BackendError> {
+        let failed = |err| BackendError::new(format!("sending failed: {err}"));
+        let mut by_sender: std::collections::BTreeMap<Aci, Vec<u64>> = Default::default();
+        for text in read {
+            if let ServiceId::Aci(sender) = text.author {
+                by_sender.entry(sender).or_default().push(text.sent_at_ms);
+            }
+        }
+        let mut manager = self.manager.clone();
+
+        let entries: Vec<sync_message::Read> = by_sender
+            .iter()
+            .flat_map(|(sender, times)| {
+                times.iter().map(|time| sync_message::Read {
+                    sender_aci: Some(sender.service_id_string()),
+                    sender_aci_binary: Some(sender.service_id_binary()),
+                    timestamp: Some(*time),
+                })
+            })
+            .collect();
+        for batch in entries.chunks(READ_BATCH) {
+            let sync = SyncMessage {
+                read: batch.to_vec(),
+                ..SyncMessage::with_padding(&mut rand::rng())
+            };
+            Box::pin(manager.send_message(self.me, sync, now_ms()?))
+                .await
+                .map_err(failed)?;
+        }
+
+        if manager.settings().read_receipts {
+            for (sender, times) in &by_sender {
+                for batch in times.chunks(READ_BATCH) {
+                    let receipt = ReceiptMessage {
+                        r#type: Some(receipt_message::Type::Read.into()),
+                        timestamp: batch.to_vec(),
+                    };
+                    Box::pin(manager.send_message(*sender, receipt, now_ms()?))
+                        .await
+                        .map_err(failed)?;
+                }
+            }
+        }
+        tracing::info!(
+            messages = read.len(),
+            senders = by_sender.len(),
+            receipts = manager.settings().read_receipts,
+            "reported messages as read"
+        );
+        Ok(())
     }
 }
 
@@ -531,6 +681,18 @@ mod tests {
         let other = AccountId::try_from("acc-2").unwrap();
         let err = block_on(b.send_text(&other, &chat, "x")).unwrap_err();
         assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+    }
+
+    #[test]
+    fn marking_read_without_a_linked_account_is_not_found_and_writes_nothing() {
+        let (_root, b) = backend(Server::Staging);
+        let account = PresageBackend::account().unwrap();
+        let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
+        let up_to = MessageId::try_from("1:x").unwrap();
+        let err = block_on(b.mark_read(&account, &chat, &up_to)).unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        assert!(!dir.join(MARKS_FILE).exists());
     }
 
     #[test]

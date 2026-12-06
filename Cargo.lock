@@ -2574,6 +2574,7 @@ dependencies = [
  "lunfa-core",
  "presage",
  "presage-store-sqlite",
+ "rand 0.9.5",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",

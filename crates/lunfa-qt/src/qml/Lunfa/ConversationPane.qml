@@ -1,0 +1,220 @@
+// The right pane: the open chat's header, its messages and the composer.
+//
+// The message model is newest first and the view draws bottom to top: new messages go in
+// at row 0 (the bottom) and older pages are appended (the top), so loading history never
+// moves what is on screen. Delegates read only their roles; the pane asks for more with
+// signals and Main.qml calls the hub.
+import QtQuick
+import QtQuick.Controls.Fusion
+
+Rectangle {
+    id: pane
+
+    required property var model
+    property string chatId: ""
+    property string title: ""
+    property string kind: ""
+    property string initials: ""
+    property int tint: 0
+    property bool hasOlder: false
+    property bool loadingOlder: false
+    property bool atLatest: true
+    // Whether there is any chat to pick (the hint below says to pick one).
+    property bool haveChats: false
+    // function(text) -> bool
+    property var send: function (text) { return false }
+
+    signal loadOlderRequested()
+    signal loadLatestRequested()
+
+    readonly property bool open: chatId.length > 0
+
+    color: Theme.backdrop
+
+    // ---------------------------------------------------------------- header
+    Rectangle {
+        id: header
+        visible: pane.open
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: Theme.headerHeight
+        color: Theme.header
+        z: 1
+
+        Avatar {
+            id: headerAvatar
+            anchors { left: parent.left; leftMargin: 14; verticalCenter: parent.verticalCenter }
+            size: 36
+            initials: pane.initials
+            tint: pane.tint
+            noteToSelf: pane.kind === "note_to_self"
+        }
+
+        Column {
+            anchors { left: headerAvatar.right; leftMargin: 10; right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            spacing: 1
+
+            Text {
+                width: parent.width
+                text: pane.title
+                color: Theme.text
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                font.pixelSize: Theme.fontTitle
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                visible: text.length > 0
+                text: pane.kind === "group" ? qsTr("Group") : ""
+                color: Theme.secondary
+                font.pixelSize: Theme.fontSmall
+            }
+        }
+
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 1
+            color: Theme.divider
+        }
+    }
+
+    // ---------------------------------------------------------------- messages
+    ListView {
+        id: timeline
+        visible: pane.open
+        anchors {
+            left: parent.left; right: parent.right
+            top: header.bottom; bottom: composer.top
+        }
+        clip: true
+        model: pane.model
+        verticalLayoutDirection: ListView.BottomToTop
+        reuseItems: true
+        cacheBuffer: 800
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        readonly property real sideMargin: Math.max(16, (width - 760) / 2)
+
+        delegate: MessageDelegate {
+            width: timeline.width
+            sideMargin: timeline.sideMargin
+        }
+
+        // Stay at the bottom while new messages come in, if we were there. Inserts and
+        // older pages never change contentY (rows are added below or above it), so only
+        // scrolling, by the user or by us, updates `stick`.
+        property bool stick: true
+        onContentYChanged: {
+            stick = atYEnd
+            Qt.callLater(maybeLoadOlder)
+        }
+        // Deferred: a scroll can change contentHeight (new delegates) before contentY's
+        // handler has cleared `stick`.
+        function keepAtBottom() {
+            if (stick && !atYEnd)
+                positionViewAtBeginning()
+        }
+        onContentHeightChanged: Qt.callLater(keepAtBottom)
+        // The composer growing a line makes the view shorter.
+        onHeightChanged: Qt.callLater(keepAtBottom)
+        onCountChanged: Qt.callLater(maybeLoadOlder)
+        onAtYEndChanged: {
+            if (atYEnd && !pane.atLatest)
+                pane.loadLatestRequested()
+        }
+
+        // Near the top: ask for the page above. The hub ignores repeats.
+        function maybeLoadOlder() {
+            if (pane.hasOlder && !pane.loadingOlder && count > 0 && contentY - originY < height)
+                pane.loadOlderRequested()
+        }
+
+        // Bottom to top, the header is at the bottom and the footer at the top. Both stay
+        // the same height while loading, so nothing on screen moves.
+        header: Item { width: timeline.width; height: 8 }
+        footer: Item {
+            width: timeline.width
+            height: pane.hasOlder ? 40 : 8
+            BusyIndicator {
+                anchors.centerIn: parent
+                running: pane.loadingOlder
+                visible: running
+                width: 24
+                height: 24
+            }
+        }
+    }
+
+    // Back to the newest message.
+    Rectangle {
+        id: toBottom
+        anchors { right: parent.right; rightMargin: 18; bottom: composer.top; bottomMargin: 14 }
+        width: 40
+        height: 40
+        radius: 20
+        color: Theme.header
+        border.color: Theme.divider
+        opacity: pane.open && (!timeline.atYEnd || !pane.atLatest) && timeline.count > 0 ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 120 } }
+
+        Text {
+            anchors.centerIn: parent
+            text: "⌄"
+            color: Theme.secondary
+            font.pixelSize: 22
+            anchors.verticalCenterOffset: -4
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+                if (!pane.atLatest)
+                    pane.loadLatestRequested()
+                timeline.positionViewAtBeginning()
+            }
+        }
+    }
+
+    Composer {
+        id: composer
+        visible: pane.open
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: pane.open ? implicitHeight : 0
+        // After a send, show the bottom, where the message appears.
+        send: function (text) {
+            const taken = pane.send(text)
+            if (taken)
+                Qt.callLater(timeline.positionViewAtBeginning)
+            return taken
+        }
+    }
+
+    // A new chat: start at the bottom with an empty field, ready to type.
+    onChatIdChanged: {
+        timeline.stick = true
+        composer.clear()
+        if (pane.open)
+            composer.focusField()
+    }
+
+    // ---------------------------------------------------------------- no chat open
+    Rectangle {
+        visible: !pane.open && pane.haveChats
+        anchors.centerIn: parent
+        width: hint.implicitWidth + 24
+        height: hint.implicitHeight + 10
+        radius: height / 2
+        color: Theme.dayPill
+
+        Text {
+            id: hint
+            anchors.centerIn: parent
+            text: qsTr("Select a chat to start messaging")
+            color: Theme.dark ? Theme.text : "#3d4650"
+            font.pixelSize: Theme.fontBody
+        }
+    }
+}

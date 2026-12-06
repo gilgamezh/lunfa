@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 futures = "0.3.31"
+# The same rand presage and libsignal-service use, for sync-message padding.
+rand = "0.9.5"
 lunfa-core.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true

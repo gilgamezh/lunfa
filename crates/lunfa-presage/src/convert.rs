@@ -57,6 +57,15 @@ impl Chat {
     }
 
     /// What kind of chat.
+    /// The store thread holding this chat's messages. `me` is this account's ACI.
+    pub(crate) fn thread(&self, me: Aci) -> Thread {
+        match self {
+            Self::NoteToSelf => Thread::Contact(me.into()),
+            Self::Direct(person) => Thread::Contact(*person),
+            Self::Group(key) => Thread::Group(*key),
+        }
+    }
+
     pub(crate) fn kind(&self) -> ChatKind {
         match self {
             Self::NoteToSelf => ChatKind::NoteToSelf,

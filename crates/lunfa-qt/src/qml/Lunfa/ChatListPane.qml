@@ -3,7 +3,7 @@
 // Delegates read only their model roles and this pane's properties, never `hub`: the
 // pane reports clicks with `chatActivated` and Main.qml calls the hub.
 import QtQuick
-import QtQuick.Controls.Fusion
+import QtQuick.Controls
 
 Rectangle {
     id: pane

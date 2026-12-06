@@ -2,7 +2,7 @@
 //
 // `send(text)` returns whether the hub took the text; only then does the field clear.
 import QtQuick
-import QtQuick.Controls.Fusion
+import QtQuick.Controls
 
 Rectangle {
     id: composer
@@ -47,9 +47,6 @@ Rectangle {
             textFormat: TextArea.PlainText
             font.pixelSize: Theme.fontBody + 1
             selectByMouse: true
-            background: null
-            topPadding: 6
-            bottomPadding: 6
 
             Keys.onReturnPressed: (event) => {
                 if (event.modifiers & Qt.ShiftModifier) {

@@ -5,7 +5,7 @@
 // moves what is on screen. Delegates read only their roles; the pane asks for more with
 // signals and Main.qml calls the hub.
 import QtQuick
-import QtQuick.Controls.Fusion
+import QtQuick.Controls
 
 Rectangle {
     id: pane

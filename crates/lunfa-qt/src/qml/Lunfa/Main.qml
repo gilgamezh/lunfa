@@ -2,7 +2,7 @@
 // (crates/lunfa-qt/src/hub.rs, models.rs), and every action calls a hub slot that sends a
 // core Command. Only this file talks to the hub; the panes get plain properties.
 import QtQuick
-import QtQuick.Controls.Fusion
+import QtQuick.Controls
 
 ApplicationWindow {
     id: window
@@ -13,8 +13,6 @@ ApplicationWindow {
     // Set by `lunfa --screenshot <path>`: save one frame there and quit.
     required property string screenshotPath
     required property int screenshotDelay
-    // LUNFA_DESIGN: a design variant to compare (Theme.qml).
-    required property string design
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme
 
@@ -26,7 +24,6 @@ ApplicationWindow {
     title: window.hub.server === "staging" ? "Lunfa (STAGING)" : "Lunfa"
     color: Theme.backdrop
 
-    Binding { target: Theme; property: "design"; value: window.design }
     Binding { target: Theme; property: "colorScheme"; value: window.colorScheme }
 
     // The few stock controls (text field, scroll bars, spinner) take their colours from

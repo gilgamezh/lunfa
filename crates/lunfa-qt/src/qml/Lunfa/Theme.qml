@@ -1,18 +1,11 @@
-// Colours, sizes and the design variant. Only drawing decisions live here.
-//
-// `design` picks a variant for Nico to compare (U1); Main.qml sets it from LUNFA_DESIGN:
-//   ""        comfortable: avatars, two-line rows, rounded bubbles (Telegram-like)
-//   "compact" smaller rows and bubbles, more on screen
-//   "flat"    no bubbles: messages as lines, like a chat log
+// Colours, sizes and type: every drawing decision the panes share lives here, so a
+// second look (say an IRC-style message list) is new tokens plus its own delegate,
+// not edits all over the panes.
 pragma Singleton
 import QtQuick
 
 QtObject {
     id: theme
-
-    property string design: ""
-    readonly property bool compact: design === "compact"
-    readonly property bool flat: design === "flat"
 
     // "light", "dark", or "" to follow the system (Main.qml sets it from
     // LUNFA_COLOR_SCHEME, for checking both looks without changing the desktop).
@@ -54,16 +47,16 @@ QtObject {
     }
 
     // Sizes
-    readonly property int listWidth: compact ? 280 : 320
-    readonly property int rowHeight: compact ? 48 : 64
-    readonly property int avatarSize: compact ? 32 : 46
+    readonly property int listWidth: 320
+    readonly property int rowHeight: 64
+    readonly property int avatarSize: 46
     readonly property int headerHeight: 56
-    readonly property int bubbleRadius: compact ? 8 : 12
-    readonly property int bubblePadding: compact ? 7 : 10
+    readonly property int bubbleRadius: 12
+    readonly property int bubblePadding: 10
     readonly property int bubbleMaxWidth: 560
 
     // Type
-    readonly property int fontTitle: compact ? 14 : 15
-    readonly property int fontBody: compact ? 13 : 14
+    readonly property int fontTitle: 15
+    readonly property int fontBody: 14
     readonly property int fontSmall: 12
 }

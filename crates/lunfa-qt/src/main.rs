@@ -156,9 +156,6 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotPath", &QString::from(screenshot.as_str()));
     let delay = i32::try_from(args.screenshot_delay_ms).unwrap_or(i32::MAX);
     app.set_initial_property("screenshotDelay", &delay);
-    // A design variant to compare (`LUNFA_DESIGN`): see Theme.qml. Not a setting.
-    let design = std::env::var("LUNFA_DESIGN").unwrap_or_default();
-    app.set_initial_property("design", &QString::from(design.as_str()));
     // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
     let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
         Ok("light") => "light",

@@ -40,7 +40,15 @@ ApplicationWindow {
     palette.mid: Theme.divider
     palette.dark: Theme.secondary
 
-    Component.onCompleted: window.hub.refresh()
+    // The open chat's newest messages are on screen in the active window. The hub
+    // decides what to mark read from this (hub.rs, setViewing).
+    readonly property bool viewingChat: window.active && conversation.atBottom
+    onViewingChatChanged: window.hub.setViewing(window.viewingChat)
+
+    Component.onCompleted: {
+        window.hub.refresh()
+        window.hub.setViewing(window.viewingChat)
+    }
 
     Item {
         id: page

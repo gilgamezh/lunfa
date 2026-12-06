@@ -28,6 +28,8 @@ Rectangle {
     signal loadLatestRequested()
 
     readonly property bool open: chatId.length > 0
+    // The newest messages are on screen: the view is at the bottom.
+    readonly property bool atBottom: open && atLatest && timeline.atYEnd
 
     color: Theme.backdrop
 

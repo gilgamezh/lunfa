@@ -1,4 +1,4 @@
-// One message: an optional day header, then the bubble (or, in the flat design, a line).
+// One message: an optional day header, then the bubble.
 // Reads only its roles (timeline.rs, MessageRow).
 import QtQuick
 
@@ -20,8 +20,8 @@ Item {
     property real sideMargin: 16
     readonly property real viewWidth: width - 2 * sideMargin
 
-    readonly property real topGap: grouped ? 2 : (Theme.compact ? 6 : 8)
-    readonly property real maxBubble: Math.min(Theme.bubbleMaxWidth, viewWidth * (Theme.flat ? 0.9 : 0.72))
+    readonly property real topGap: grouped ? 2 : 8
+    readonly property real maxBubble: Math.min(Theme.bubbleMaxWidth, viewWidth * 0.72)
 
     implicitHeight: column.implicitHeight + topGap
 
@@ -64,35 +64,25 @@ Item {
             Rectangle {
                 id: bubble
 
-                x: Theme.flat ? 0 : (message.mine ? parent.width - width : 0)
-                width: Theme.flat
-                    ? parent.width
-                    : Math.min(message.maxBubble, Math.max(body.implicitWidth, nameText.visible ? nameText.implicitWidth : 0, meta.implicitWidth) + 2 * Theme.bubblePadding)
-                height: content.implicitHeight + 2 * (Theme.flat ? 2 : Theme.bubblePadding)
-                radius: Theme.flat ? 0 : Theme.bubbleRadius
-                color: Theme.flat ? "transparent" : (message.mine ? Theme.bubbleMine : Theme.bubbleTheirs)
+                x: message.mine ? parent.width - width : 0
+                width: Math.min(message.maxBubble, Math.max(body.implicitWidth, nameText.visible ? nameText.implicitWidth : 0, meta.implicitWidth) + 2 * Theme.bubblePadding)
+                height: content.implicitHeight + 2 * Theme.bubblePadding
+                radius: Theme.bubbleRadius
+                color: message.mine ? Theme.bubbleMine : Theme.bubbleTheirs
 
-                // Flat design: a thin bar marks our own lines.
-                Rectangle {
-                    visible: Theme.flat && message.mine
-                    anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-                    width: 3
-                    radius: 1
-                    color: Theme.accent
-                }
 
                 Column {
                     id: content
-                    x: Theme.flat ? 12 : Theme.bubblePadding
-                    y: Theme.flat ? 2 : Theme.bubblePadding
-                    width: bubble.width - x - (Theme.flat ? 0 : Theme.bubblePadding)
+                    x: Theme.bubblePadding
+                    y: Theme.bubblePadding
+                    width: bubble.width - 2 * Theme.bubblePadding
                     spacing: 2
 
                     Text {
                         id: nameText
-                        visible: message.show_sender || (Theme.flat && !message.grouped)
-                        text: message.mine ? qsTr("You") : message.sender
-                        color: message.mine ? Theme.accent : Theme.tint(message.tint)
+                        visible: message.show_sender
+                        text: message.sender
+                        color: Theme.tint(message.tint)
                         font.pixelSize: Theme.fontSmall + 1
                         font.weight: Font.DemiBold
                         textFormat: Text.PlainText
@@ -115,7 +105,7 @@ Item {
                     // Time and ticks
                     Row {
                         id: meta
-                        anchors.right: Theme.flat ? undefined : parent.right
+                        anchors.right: parent.right
                         spacing: 4
 
                         Text {

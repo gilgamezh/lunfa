@@ -276,3 +276,61 @@ fn logs_never_contain_message_text() {
     assert!(stderr.contains("command"), "logging must be on: {stderr}");
     assert!(!stderr.contains(MARKER), "the logs hold the text: {stderr}");
 }
+
+#[test]
+fn send_on_demo_prints_the_new_message_id() {
+    let out = run(
+        &["--backend", "demo", "send", "--chat", "chat-ana", "hola"],
+        "",
+    );
+    assert!(out.starts_with("sent: "), "{out}");
+}
+
+#[test]
+fn the_send_subcommand_obeys_the_allow_list() {
+    // No network here: the guard answers before the backend is asked, and the backend
+    // only says the account is not linked.
+    let run = Run::new();
+    let err = run.fails(&["send", "--account", "acc-1", "--chat", "note-to-self", "x"]);
+    assert!(err.contains("not on the send allow-list"), "{err}");
+    assert!(err.contains("not_allowed"), "{err}");
+
+    let err = run.fails(&[
+        "--allow-send",
+        "note-to-self",
+        "send",
+        "--account",
+        "acc-1",
+        "--chat",
+        "note-to-self",
+        "x",
+    ]);
+    assert!(err.contains("acc-1 is not linked"), "{err}");
+}
+
+#[test]
+fn the_allow_list_env_var_lets_a_chat_through() {
+    let run = Run::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_lunfa-cli"))
+        .args(["send", "--account", "acc-1", "--chat", "note-to-self", "x"])
+        .env("LUNFA_LOG", "off")
+        .env("LUNFA_DATA_DIR", run.data.path())
+        .env("LUNFA_SEND_ALLOW_LIST", "aci:x, note-to-self")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("acc-1 is not linked"), "{err}");
+}
+
+#[test]
+fn receive_needs_a_linked_account() {
+    let err = Run::new().fails(&["receive", "--seconds", "1"]);
+    assert!(err.contains("no account is linked"), "{err}");
+}
+
+#[test]
+fn receive_stops_after_the_given_seconds() {
+    let started = std::time::Instant::now();
+    run(&["--backend", "demo", "receive", "--seconds", "1"], "");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}

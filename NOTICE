@@ -33,3 +33,7 @@ Where code is copied, the original copyright notice is kept in the file.
 - vernam (https://github.com/knpwrs/vernam), crates/backend/src/lib.rs (rev 671cd81):
   the 16 MiB stack for the thread that decrypts messages, followed in lunfa-core's
   engine (CORE_STACK_BYTES).
+- faro, crates/faro-presage/src/backend.rs and convert.rs (rev 80662a2, its D63):
+  the receive loop with reconnect backoff, which contents carry a text, dropping
+  sync messages not from this account, and public group ids. Followed in
+  crates/lunfa-presage/src/receive.rs and crates/lunfa-presage/src/convert.rs.

@@ -14,7 +14,11 @@ QtObject {
     readonly property bool compact: design === "compact"
     readonly property bool flat: design === "flat"
 
-    readonly property bool dark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+    // "light", "dark", or "" to follow the system (Main.qml sets it from
+    // LUNFA_COLOR_SCHEME, for checking both looks without changing the desktop).
+    property string colorScheme: ""
+    readonly property bool dark: colorScheme === "dark"
+        || (colorScheme !== "light" && Application.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
     // Surfaces
     readonly property color sidebar: dark ? "#1b1e23" : "#ffffff"
@@ -22,7 +26,7 @@ QtObject {
     readonly property color header: dark ? "#1b1e23" : "#ffffff"
     readonly property color divider: dark ? "#2a2e35" : "#e1e5ea"
     readonly property color hover: dark ? "#252a31" : "#f1f3f5"
-    readonly property color selected: accent
+    readonly property color selected: dark ? "#2d5f91" : accent
     readonly property color field: dark ? "#23272e" : "#f1f3f5"
 
     // Text

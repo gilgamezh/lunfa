@@ -15,6 +15,8 @@ ApplicationWindow {
     required property int screenshotDelay
     // LUNFA_DESIGN: a design variant to compare (Theme.qml).
     required property string design
+    // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
+    required property string colorScheme
 
     width: 1040
     height: 700
@@ -25,6 +27,21 @@ ApplicationWindow {
     color: Theme.backdrop
 
     Binding { target: Theme; property: "design"; value: window.design }
+    Binding { target: Theme; property: "colorScheme"; value: window.colorScheme }
+
+    // The few stock controls (text field, scroll bars, spinner) take their colours from
+    // the theme too, so they match in light and dark.
+    palette.window: Theme.backdrop
+    palette.windowText: Theme.text
+    palette.base: Theme.field
+    palette.text: Theme.text
+    palette.button: Theme.header
+    palette.buttonText: Theme.text
+    palette.highlight: Theme.accent
+    palette.highlightedText: Theme.accentText
+    palette.placeholderText: Theme.secondary
+    palette.mid: Theme.divider
+    palette.dark: Theme.secondary
 
     Component.onCompleted: window.hub.refresh()
 

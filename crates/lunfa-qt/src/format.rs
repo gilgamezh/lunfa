@@ -122,6 +122,19 @@ pub(crate) fn tint(key: &str) -> i32 {
     i32::try_from(hash % TINT_COUNT).unwrap_or(0)
 }
 
+/// Unread counts stop here: presage's backend caps them (`lunfa-presage`, `UNREAD_CAP`).
+const UNREAD_CAP: u32 = 999;
+
+/// An unread badge: empty for none, the count, or "999+" at the core's cap (the real
+/// count may be higher).
+pub(crate) fn unread_badge(count: u32) -> String {
+    match count {
+        0 => String::new(),
+        n if n >= UNREAD_CAP => format!("{UNREAD_CAP}+"),
+        n => n.to_string(),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -208,5 +221,14 @@ pub(crate) mod tests {
         for key in ["", "a", "chat-ana", "chat-grupo", "Lucía"] {
             assert!((0..max).contains(&tint(key)), "{key}");
         }
+    }
+
+    #[test]
+    fn unread_badges_stop_at_the_cap() {
+        assert_eq!(unread_badge(0), "");
+        assert_eq!(unread_badge(1), "1");
+        assert_eq!(unread_badge(998), "998");
+        assert_eq!(unread_badge(999), "999+", "999 is the cap: maybe more");
+        assert_eq!(unread_badge(5000), "999+");
     }
 }

@@ -118,14 +118,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// Logs go to stderr. Filter with `LUNFA_LOG`.
+/// Logs go to stderr. Filter with `LUNFA_LOG`. Libraries log at `info` and above only,
+/// whatever `LUNFA_LOG` says: some log message text below that
+/// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(
+            lunfa_core::logging::may_log,
+        ))
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
+        )
         .init();
 }
 

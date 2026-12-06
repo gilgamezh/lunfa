@@ -2,7 +2,7 @@
 # Recipes use plain cargo so they also work where make is missing (Windows CI calls cargo directly).
 
 CARGO   ?= cargo
-MSRV    := 1.93.1
+MSRV    := 1.95.0
 SHOTS   := target/screenshots
 export CARGO_BUILD_WARNINGS ?= deny
 export INSTA_UPDATE ?= no

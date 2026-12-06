@@ -16,6 +16,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 lunfa-core.workspace = true
+lunfa-presage.workspace = true
 qtbridge.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true

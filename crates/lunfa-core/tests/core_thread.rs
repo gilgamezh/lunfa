@@ -3,10 +3,99 @@
 
 #![cfg(test)]
 
+use std::time::{Duration, Instant};
+
 use lunfa_core::{
-    AccountId, AccountSummary, Command, Core, ErrorCode, Event, FakeBackend, RequestId,
-    StartupState, registry,
+    AccountId, AccountSummary, Command, Core, ErrorCode, Event, FAKE_LINK_URL, FakeBackend,
+    RequestId, StartupState, registry,
 };
+
+fn link(request_id: u64, timeout_secs: u32) -> Command {
+    Command::LinkDevice {
+        request_id: RequestId(request_id),
+        device_name: "Lunfa".into(),
+        timeout_secs,
+    }
+}
+
+#[test]
+fn link_sends_the_url_first_then_the_answer_and_the_account_is_listed() {
+    let (core, mut events) = Core::spawn(FakeBackend::new).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    let sender = core.sender();
+    sender.submit_blocking(link(1, 5)).unwrap();
+    assert_eq!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl {
+            for_request: RequestId(1),
+            url: FAKE_LINK_URL.into()
+        })
+    );
+    let Some(Event::Linked {
+        request_id,
+        account,
+    }) = events.blocking_recv()
+    else {
+        panic!("expected linked");
+    };
+    assert_eq!(request_id, RequestId(1));
+    sender
+        .submit_blocking(Command::ListAccounts {
+            request_id: RequestId(2),
+        })
+        .unwrap();
+    assert_eq!(
+        events.blocking_recv(),
+        Some(Event::Accounts {
+            request_id: RequestId(2),
+            accounts: vec![account]
+        })
+    );
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn a_phone_that_never_scans_times_out() {
+    let (core, mut events) = Core::spawn(FakeBackend::hanging_link).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    core.sender().submit_blocking(link(1, 1)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    let started = Instant::now();
+    let answer = events.blocking_recv();
+    assert!(
+        matches!(
+            answer,
+            Some(Event::Error {
+                request_id: Some(RequestId(1)),
+                code: ErrorCode::Timeout,
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_interrupts_a_link_in_progress() {
+    let (core, mut events) = Core::spawn(FakeBackend::hanging_link).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    core.sender().submit_blocking(link(1, 900)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    let started = Instant::now();
+    core.shutdown().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown waited for the link"
+    );
+}
 
 #[test]
 fn first_event_is_the_pushed_startup_state() {
@@ -30,7 +119,11 @@ fn every_registry_command_gets_exactly_its_reply() {
     for (n, info) in registry().enumerate() {
         let id = RequestId(u64::try_from(n).unwrap() + 100);
         sender.submit_blocking(info.kind.example(id)).unwrap();
-        let answer = events.blocking_recv().unwrap();
+        let mut answer = events.blocking_recv().unwrap();
+        while let Event::LinkUrl { for_request, .. } = answer {
+            assert_eq!(for_request, id, "progress names its command");
+            answer = events.blocking_recv().unwrap();
+        }
         assert_eq!(answer.request_id(), Some(id), "{}", info.name);
         assert_eq!(
             answer.kind(),

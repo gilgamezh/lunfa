@@ -10,6 +10,7 @@ use strum::IntoEnumIterator;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
 }
@@ -58,7 +59,7 @@ proptest! {
     ) {
         let backend = if failing { FakeBackend::failing("x") } else { FakeBackend::new() };
         let command = kind.example(RequestId(id));
-        let event = runtime().block_on(dispatch(&backend, command));
+        let event = runtime().block_on(dispatch(&backend, command, &mut |_| {}));
         prop_assert_eq!(event.request_id(), Some(RequestId(id)));
         let expected = kind.info().reply;
         prop_assert!(

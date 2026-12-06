@@ -40,7 +40,11 @@ project context; `research/rust-best-practices.md` and
 - **Look at the UI you changed:** `make smoke` saves `target/screenshots/lunfa.png` and fails
   on any QML warning. CI uploads one per OS.
 - **Layer rules are code, not prose:** `cargo xtask layers` fails if `lunfa-core` reaches Qt
-  or any crate but `lunfa-qt` uses the binding.
+  or presage, if any crate but `lunfa-qt` uses the binding, or if any crate but
+  `lunfa-presage` uses presage.
+- **Develop against Signal's staging servers** (the default in debug builds). Tests never
+  reach any Signal server, and never use the real data directory: give each run its own
+  `LUNFA_DATA_DIR`.
 
 ## Scope
 

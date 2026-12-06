@@ -5,24 +5,33 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93.1" # libsignal's minimum; raise deliberately
+rust-version = "1.95.0" # presage uses if-let guards (stable in 1.95); sqlx 0.9 needs 1.94. Raise deliberately
 license = "AGPL-3.0-only"
 publish = false
 repository = "https://github.com/gilgamezh/lunfa"
 
 [workspace.dependencies]
 lunfa-core = { path = "crates/lunfa-core" }
+lunfa-presage = { path = "crates/lunfa-presage" }
+
+# The Signal backend (SPEC.md, D2): upstream presage at a pinned rev. Bump the two revs
+# together; patches go through a gilgamezh/ fork with [patch], never edits here.
+presage = { git = "https://github.com/whisperfish/presage", rev = "529da9b18d96e3b7880bf66db45fa460d546dde3" }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "529da9b18d96e3b7880bf66db45fa460d546dde3" }
 
 anyhow = "1.0.105"
 cargo_metadata = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 insta = { version = "1.49.0", features = ["json"] }
 proptest = "1.12.0"
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 # Pinned exactly: Qt Bridges is a Technology Preview and breaks its API between releases.
 qtbridge = "=0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+directories = "6.0.0"
 strum = { version = "0.28.0", features = ["derive"] }
+tempfile = "3.23.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
@@ -65,5 +74,13 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
-# presage arrives in M0 with its [patch.crates-io] entries and
-# `[profile.dev.package.libcrux-ml-kem] opt-level = 3` (see CLAUDE.md, "Build traps").
+# presage's [patch.crates-io] entries: Cargo ignores a dependency's patches, so they are
+# copied here from presage's Cargo.toml at the rev above (CLAUDE.md, "Build traps").
+# presage's quickcheck_async patch is left out: it is only for presage's own tests.
+[patch.crates-io]
+# SQLCipher for presage-store-sqlite.
+libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b3354c9194700d08aa070f70a131a470e7dc" }
+
+# Unoptimised ML-KEM overflows the stack when decrypting PQXDH prekey messages.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3

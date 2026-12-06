@@ -24,7 +24,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
-    /// Check the layer rules: no Qt in lunfa-core, only lunfa-qt uses the binding.
+    /// Check the layer rules: no Qt or Signal crates in lunfa-core, only lunfa-qt uses the
+    /// binding, only lunfa-presage uses presage.
     Layers,
     /// Generate docs/commands.md from the command registry.
     Docs {
@@ -51,6 +52,19 @@ const QT_CRATES: &[&str] = &[
 ];
 /// The only crate allowed to depend on the binding.
 const BINDING_CRATE: &str = "lunfa-qt";
+/// Crates that mean "Signal" (presage and what it brings: libsignal, SQLCipher).
+const SIGNAL_CRATES: &[&str] = &[
+    "presage",
+    "presage-store-sqlite",
+    "libsignal-service",
+    "libsignal-protocol",
+    "libsignal-core",
+    "libsignal-net",
+    "zkgroup",
+    "libsqlite3-sys",
+];
+/// The only crate allowed to depend on presage.
+const BACKEND_CRATE: &str = "lunfa-presage";
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -88,7 +102,10 @@ fn layers() -> Result<()> {
         .context("cargo metadata failed")?;
     let violations = layer_violations(&meta);
     if violations.is_empty() {
-        say("layers: ok (no Qt in lunfa-core; only lunfa-qt depends on the binding)");
+        say(
+            "layers: ok (no Qt or Signal crates in lunfa-core; only lunfa-qt depends on the \
+             binding; only lunfa-presage depends on presage)",
+        );
         Ok(())
     } else {
         for v in &violations {
@@ -145,12 +162,26 @@ fn layer_violations(meta: &Metadata) -> Vec<String> {
             }
         }
 
+        if name != BACKEND_CRATE {
+            for d in &direct {
+                let dep = names.get(d).copied().unwrap_or("?");
+                if SIGNAL_CRATES.contains(&dep) {
+                    violations.push(format!("{name} depends on {dep}; only {BACKEND_CRATE} may"));
+                }
+            }
+        }
+
         if name == "lunfa-core" {
             for dep in reachable(member, &deps) {
                 let dep = names.get(dep).copied().unwrap_or("?");
                 if QT_CRATES.contains(&dep) {
                     violations.push(format!(
                         "lunfa-core reaches {dep}; the core must not know Qt"
+                    ));
+                }
+                if SIGNAL_CRATES.contains(&dep) || dep == BACKEND_CRATE {
+                    violations.push(format!(
+                        "lunfa-core reaches {dep}; the core must not know presage"
                     ));
                 }
             }
@@ -257,6 +288,9 @@ fn smoke(screenshot: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let _ = std::fs::remove_file(&shot);
+    // A fresh data directory each run: never the developer's real one.
+    let data = root.join("target").join("smoke-data");
+    let _ = std::fs::remove_dir_all(&data);
 
     say(&format!(
         "smoke: running {} --screenshot {}",
@@ -279,6 +313,9 @@ fn smoke(screenshot: &Path) -> Result<()> {
         // Without this, Qt may send QML warnings to journald and we would never see them.
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .env("LUNFA_LOG", "info")
+        .env("LUNFA_DATA_DIR", &data)
+        .arg("--servers")
+        .arg("staging")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

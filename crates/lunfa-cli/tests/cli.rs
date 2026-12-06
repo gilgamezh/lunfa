@@ -1,37 +1,114 @@
 //! Runs the real `lunfa-cli` binary, the way an agent or a script would.
+//!
+//! Every run gets its own empty data directory, so tests never touch the developer's real
+//! data, and none of them reaches Signal's servers.
 
 #![cfg(test)]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+
+struct Run {
+    data: tempfile::TempDir,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            data: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn output(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lunfa-cli"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LUNFA_LOG", "off")
+            .env("LUNFA_DATA_DIR", self.data.path())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str], stdin: &str) -> String {
+        let out = self.output(args, stdin);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.output(args, "");
+        assert!(!out.status.success(), "expected a failure");
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
 
 fn run(args: &[&str], stdin: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lunfa-cli"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("LUNFA_LOG", "off")
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+    Run::new().ok(args, stdin)
 }
 
 #[test]
 fn info() {
-    insta::assert_snapshot!(run(&["info"], ""));
+    insta::assert_snapshot!(run(&["info", "--backend", "fake"], ""));
+}
+
+#[test]
+fn info_on_presage_names_the_servers_and_marks_the_data_dir() {
+    let r = Run::new();
+    let out = r.ok(&["info", "--servers", "staging"], "");
+    insta::assert_snapshot!(out);
+    let marker = r.data.path().join("staging").join("lunfa-server");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "staging\n");
+    assert!(!r.data.path().join("production").exists());
+}
+
+#[test]
+fn a_data_dir_for_the_other_server_is_refused() {
+    let r = Run::new();
+    r.ok(&["info", "--servers", "staging"], "");
+    std::fs::rename(
+        r.data.path().join("staging"),
+        r.data.path().join("production"),
+    )
+    .unwrap();
+    let err = r.fails(&["info", "--servers", "production"]);
+    assert!(err.contains("never mixes"), "{err}");
+}
+
+#[test]
+fn unknown_servers_are_refused() {
+    let err = Run::new().fails(&["info", "--servers", "prod"]);
+    assert!(err.contains("unknown server"), "{err}");
+}
+
+#[test]
+fn linking_to_production_is_refused_until_the_store_is_encrypted() {
+    let r = Run::new();
+    let err = r.fails(&["link", "--servers", "production", "--timeout", "5"]);
+    assert!(err.contains("not encrypted"), "{err}");
+}
+
+#[test]
+fn link_on_the_fake_prints_a_qr_code_and_the_url() {
+    let out = run(&["link", "--backend", "fake"], "");
+    assert!(out.contains(lunfa_core::FAKE_LINK_URL), "{out}");
+    assert!(
+        out.contains('█') || out.contains('▀'),
+        "no QR code drawn: {out}"
+    );
+    assert!(out.trim_end().ends_with("linked: fake-1"), "{out}");
 }
 
 #[test]
@@ -47,10 +124,12 @@ fn commands_json_examples_are_accepted_by_session() {
 
     // Feed every example back through a session: each must be answered by its reply.
     let input: String = list.iter().map(|c| format!("{}\n", c["example"])).collect();
-    let output = run(&["session"], &input);
+    let output = run(&["session", "--backend", "fake"], &input);
     let events: Vec<serde_json::Value> = output
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
+        // Progress events (link_url) are not answers.
+        .filter(|e: &serde_json::Value| e["type"] != "link_url")
         .collect();
     assert_eq!(
         events.len(),
@@ -77,13 +156,17 @@ fn session_transcript() {
 not json
 {"type":"ping","request_id":5,"extra":true}
 {"type":"get_startup_state","request_id":6}
+{"type":"link_device","request_id":7,"device_name":"Lunfa"}
+{"type":"link_device","request_id":8,"device_name":""}
+{"type":"link_device","request_id":9,"device_name":"Lunfa","timeout_secs":0}
+{"type":"list_accounts","request_id":10}
 "#;
-    insta::assert_snapshot!(run(&["session"], input));
+    insta::assert_snapshot!(run(&["session", "--backend", "fake"], input));
 }
 
 #[test]
 fn session_with_no_input_still_reports_startup() {
-    let out = run(&["session"], "");
+    let out = run(&["session", "--backend", "fake"], "");
     assert_eq!(
         out,
         "{\"type\":\"startup_state\",\"request_id\":null,\"state\":\"ready\"}\n"

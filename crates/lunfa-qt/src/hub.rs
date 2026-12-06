@@ -20,6 +20,7 @@ pub(crate) struct UiHub {
     pending_pings: HashMap<RequestId, Instant>,
     version: String,
     backend: String,
+    server: String,
     startup_state: String,
     accounts: String,
     last_ping: String,
@@ -46,6 +47,7 @@ impl UiHub {
             pending_pings: HashMap::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
+            server: String::new(),
             startup_state: waiting.clone(),
             accounts: waiting,
             last_ping: String::from("never"),
@@ -58,6 +60,8 @@ impl UiHub {
 impl UiHub {
     qproperty!("version", Member = version, Constant);
     qproperty!("backend", Member = backend, Notify = backend_changed);
+    // "staging", "production", or "" when the backend talks to no servers.
+    qproperty!("server", Member = server, Notify = server_changed);
     qproperty!(
         "startupState",
         Member = startup_state,
@@ -73,6 +77,8 @@ impl UiHub {
 
     #[qsignal]
     fn backend_changed(&mut self);
+    #[qsignal]
+    fn server_changed(&mut self);
     #[qsignal]
     fn startup_state_changed(&mut self);
     #[qsignal]
@@ -125,12 +131,21 @@ impl UiHub {
                     self.last_ping_changed();
                 }
             }
-            Event::Info { backend, .. } => {
+            Event::Info {
+                backend, server, ..
+            } => {
                 if self.backend != backend {
                     self.backend = backend;
                     self.backend_changed();
                 }
+                let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
+                if self.server != server {
+                    self.server = server;
+                    self.server_changed();
+                }
             }
+            // The window cannot link yet (M1); lunfa-cli can.
+            Event::LinkUrl { .. } | Event::Linked { .. } => {}
             Event::StartupState { state, .. } => {
                 let state = state.as_str().to_owned();
                 if self.startup_state != state {
@@ -208,6 +223,7 @@ mod tests {
         }
         hub.apply_events(got);
         assert_eq!(hub.backend, "fake (no Signal connection)");
+        assert_eq!(hub.server, "", "the fake talks to no servers");
         assert_eq!(hub.startup_state, StartupState::Ready.as_str());
         assert_eq!(hub.accounts, "none linked");
         assert_eq!(hub.last_error, "");
@@ -244,6 +260,20 @@ mod tests {
         hub.ping();
         assert_eq!(hub.last_error, "the core has stopped");
         assert!(hub.pending_pings.is_empty());
+    }
+
+    #[test]
+    fn server_comes_from_info() {
+        let (mut hub, core, _events) = hub_and_core();
+        hub.apply_events(vec![Event::Info {
+            request_id: RequestId(1),
+            core_version: "0".into(),
+            api_version: 2,
+            backend: "presage".into(),
+            server: Some(lunfa_core::Server::Staging),
+        }]);
+        assert_eq!(hub.server, "staging");
+        core.shutdown().unwrap();
     }
 
     #[test]

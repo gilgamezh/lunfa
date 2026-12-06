@@ -147,6 +147,19 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::MarkRead {
+            request_id,
+            account,
+            chat,
+            up_to,
+        } => match backend.mark_read(&account, &chat, &up_to).await {
+            Ok(()) => Event::MarkedRead {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::LinkDevice {
             request_id,
             device_name,

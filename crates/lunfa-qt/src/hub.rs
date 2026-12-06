@@ -389,6 +389,8 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            // The new unread count arrives as chat_updated; nothing to do with the answer.
+            Event::MarkedRead { .. } => {}
             Event::StartupState { state, .. } => {
                 update!(
                     self.startup_state = state.as_str().to_owned(),

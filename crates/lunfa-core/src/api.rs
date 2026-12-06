@@ -110,6 +110,20 @@ pub enum Command {
         /// The text: 1 to [`TEXT_MAX_CHARS`] characters, not only whitespace.
         text: String,
     },
+    /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
+    /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
+    /// follows as [`Event::ChatUpdated`]. On Signal this also tells our other devices,
+    /// and sends read receipts to the senders if the account's Signal setting allows.
+    MarkRead {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The newest message read; every message up to it counts as read.
+        up_to: MessageId,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -146,7 +160,8 @@ impl Command {
             | Self::LinkDevice { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
-            | Self::SendText { request_id, .. } => *request_id,
+            | Self::SendText { request_id, .. }
+            | Self::MarkRead { request_id, .. } => *request_id,
         }
     }
 
@@ -246,6 +261,16 @@ pub enum Event {
         /// The new message.
         message: Message,
     },
+    /// Answer to [`Command::MarkRead`]. The new unread count follows as
+    /// [`Event::ChatUpdated`].
+    MarkedRead {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -289,7 +314,8 @@ impl Event {
             | Self::Linked { request_id, .. }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
-            | Self::MessageSent { request_id, .. } => Some(*request_id),
+            | Self::MessageSent { request_id, .. }
+            | Self::MarkedRead { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
@@ -418,6 +444,10 @@ impl CommandKind {
                 "Send a text message; progress follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::MarkRead => (
+                "Mark a chat read up to a message; the new unread count follows as chat_updated.",
+                EventKind::MarkedRead,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -456,6 +486,12 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 text: "hola".to_owned(),
+            },
+            Self::MarkRead => Command::MarkRead {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                up_to: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
             },
         }
     }

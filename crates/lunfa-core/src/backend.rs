@@ -166,6 +166,21 @@ pub trait Backend {
         text: &str,
     ) -> Result<Message, BackendError>;
 
+    /// Marks a chat's messages as read up to and including `up_to`, then pushes the
+    /// chat's new row (its unread count) through [`Backend::next_update`]. A Signal
+    /// backend also tells our other devices, and sends read receipts if the account's
+    /// Signal setting allows them.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message.
+    async fn mark_read(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        up_to: &MessageId,
+    ) -> Result<(), BackendError>;
+
     /// Waits for the next thing that happened on its own (a message arrived, a status
     /// changed). The core pushes each one to the UI as an event.
     ///

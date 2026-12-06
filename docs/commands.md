@@ -14,6 +14,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (pass `before` to scroll up). |
 | `send_text` | `message_sent` | Send a text message; progress follows as message_updated. |
+| `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 
 ## Examples
 
@@ -26,6 +27,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola"}
+{"type":"mark_read","request_id":1,"account":"demo-1","chat":"chat-ana","up_to":"chat-ana-0000"}
 ```
 
 Try them: `echo '<line>' | lunfa-cli session`.

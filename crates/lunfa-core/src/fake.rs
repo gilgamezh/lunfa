@@ -25,6 +25,8 @@ pub const FAKE_LINK_URL: &str = "sgnl://linkdevice?uuid=fake&pub_key=fake";
 pub const DEMO_ACCOUNT: &str = "demo-1";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// A demo message the command examples use: the first of Ana's.
+pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// The time the static demo's history ends at: 06/12/2026 12:00 UTC.
 pub const DEMO_STATIC_NOW_MS: u64 = 1_796_558_400_000;
 
@@ -455,6 +457,46 @@ impl Backend for FakeBackend {
         Ok(message)
     }
 
+    async fn mark_read(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        up_to: &MessageId,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let read = c
+            .messages
+            .iter()
+            .position(|m| &m.id == up_to)
+            .ok_or_else(|| BackendError::not_found(format!("no message {up_to} in {chat}")))?;
+        // What is still unread: messages from others after `up_to`. Never more than
+        // before: reading older messages leaves newer read ones read.
+        let after = c
+            .messages
+            .get(read.saturating_add(1)..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| !m.from_me)
+            .count();
+        let after = u32::try_from(after).unwrap_or(u32::MAX);
+        c.summary.unread_count = c.summary.unread_count.min(after);
+        let row = c.summary.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            }),
+        );
+        Ok(())
+    }
+
     async fn next_update(&self) -> Update {
         loop {
             let due = self.queue.borrow().front().map(|(at, _)| *at);
@@ -767,6 +809,53 @@ mod tests {
             panic!("{update:?}");
         };
         assert_eq!(chat.last_message_preview.as_deref(), Some("hola"));
+    }
+
+    #[test]
+    fn mark_read_clears_what_was_read_and_pushes_the_row() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let martin = chat("chat-martin");
+        let unread = |fake: &FakeBackend| {
+            rt.block_on(fake.chats(&account()))
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == martin)
+                .unwrap()
+                .unread_count
+        };
+        assert_eq!(unread(&fake), 2);
+
+        // Up to the first of the two unread: one is left.
+        let id = |n: &str| MessageId::try_from(n).unwrap();
+        rt.block_on(fake.mark_read(&account(), &martin, &id("chat-martin-0003")))
+            .unwrap();
+        let Update::ChatUpdated { chat: row, .. } = rt.block_on(fake.next_update()) else {
+            panic!("expected the chat row");
+        };
+        assert_eq!(row.unread_count, 1);
+
+        // Reading something older never makes messages unread again.
+        rt.block_on(fake.mark_read(&account(), &martin, &id("chat-martin-0000")))
+            .unwrap();
+        assert_eq!(unread(&fake), 1);
+
+        rt.block_on(fake.mark_read(&account(), &martin, &id("chat-martin-0004")))
+            .unwrap();
+        assert_eq!(unread(&fake), 0);
+    }
+
+    #[test]
+    fn mark_read_of_unknown_things_is_not_found() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let id = MessageId::try_from("chat-martin-0004").unwrap();
+        for (chat_id, message) in [("chat-nope", id.clone()), ("chat-sofia", id)] {
+            let err = rt
+                .block_on(fake.mark_read(&account(), &chat(chat_id), &message))
+                .unwrap_err();
+            assert_eq!(err.kind, crate::BackendErrorKind::NotFound, "{chat_id}");
+        }
     }
 
     #[test]

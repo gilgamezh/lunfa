@@ -136,8 +136,9 @@ xtask               cargo xtask layers | docs [--check] | smoke
   Cargo ignores a dependency's patches, so they must be copied.
 - **Set `[profile.dev.package.libcrux-ml-kem] opt-level = 3`.** Without it, PQXDH
   decryption overflows the stack in debug builds.
-- **`rust-version` must be at least 1.94.0:** sqlx 0.9, used by presage's SQLite store,
-  needs it (06/12/2026); libsignal alone needs 1.93.1. Use edition 2024,
+- **`rust-version` must be at least 1.95.0** (06/12/2026): presage declares none, but
+  since 28/11/2026 it uses `if let` guards (stable in 1.95). sqlx 0.9 needs 1.94 and
+  libsignal 1.93.1. presage tracks recent stable, so expect to raise it again. Use edition 2024,
   resolver 3, and `publish = false` on every crate.
 - **presage is `!Send` in places,** so run its `Manager` on a dedicated thread inside a
   tokio `LocalSet`. faro does the same (its D30/D39).
@@ -164,7 +165,7 @@ xtask               cargo xtask layers | docs [--check] | smoke
   - cmake 4.5.1
 - **Also installed:** clang (libsignal and SQLCipher need it).
 - **Also installed:** `cargo-nextest`, `cargo-deny`.
-- **Not installed:** the 1.94.0 toolchain, so `make msrv` runs only in CI. Ask Nico
+- **Not installed:** the 1.95.0 toolchain, so `make msrv` runs only in CI. Ask Nico
   before installing anything.
 - **Keyring: KeePassXC acts as the Secret Service.** Flare hung forever at "Preparing
   to receive messages" until a group was exposed to Secret Service, because Flare's

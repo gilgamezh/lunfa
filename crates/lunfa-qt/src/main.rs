@@ -64,9 +64,11 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
     /// Which backend to use: `presage` talks to Signal; `demo` shows fake chats and
-    /// never touches the network (for building the UI).
-    #[arg(long, value_enum, default_value_t = BackendChoice::Presage)]
-    backend: BackendChoice,
+    /// never touches the network (for building the UI). Defaults to LUNFA_BACKEND, then
+    /// presage (a test bundle sets LUNFA_BACKEND=demo, since double-clicking passes no
+    /// arguments).
+    #[arg(long, value_enum)]
+    backend: Option<BackendChoice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -79,6 +81,29 @@ enum BackendChoice {
 
 fn parse_chat_id(value: &str) -> Result<ChatId, String> {
     ChatId::try_from(value).map_err(|err| err.to_string())
+}
+
+/// `--backend`, else `LUNFA_BACKEND` (`demo` or `presage`), else presage. An unknown
+/// value in the variable is ignored, with a warning.
+fn backend_choice(flag: Option<BackendChoice>) -> BackendChoice {
+    backend_from(flag, std::env::var("LUNFA_BACKEND").ok().as_deref())
+}
+
+fn backend_from(flag: Option<BackendChoice>, env: Option<&str>) -> BackendChoice {
+    if let Some(choice) = flag {
+        return choice;
+    }
+    match env {
+        Some("demo") => BackendChoice::Demo,
+        Some("presage") | None => BackendChoice::Presage,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "LUNFA_BACKEND must be demo or presage; using presage"
+            );
+            BackendChoice::Presage
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -105,7 +130,7 @@ fn init_logging() {
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
-    let (core, events) = match args.backend {
+    let (core, events) = match backend_choice(args.backend) {
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
         BackendChoice::Presage => {
             let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
@@ -239,6 +264,15 @@ mod tests {
         let batches = RefCell::new(Vec::new());
         pump_events(rx, |batch| batches.borrow_mut().push(batch.len()));
         assert_eq!(batches.into_inner(), vec![3]);
+    }
+
+    #[test]
+    fn the_backend_flag_beats_the_variable_which_beats_presage() {
+        use BackendChoice::{Demo, Presage};
+        assert_eq!(backend_from(Some(Presage), Some("demo")), Presage);
+        assert_eq!(backend_from(None, Some("demo")), Demo);
+        assert_eq!(backend_from(None, None), Presage);
+        assert_eq!(backend_from(None, Some("nonsense")), Presage);
     }
 
     #[test]

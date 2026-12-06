@@ -1,0 +1,324 @@
+//! The chat list: which rows, in which order, and what each shows.
+//!
+//! [`ChatList`] keeps the account's chat summaries sorted (most recent activity first) and
+//! turns every change into [`ModelOp`]s for [`crate::models::ChatListModel`].
+
+use lunfa_core::{ChatId, ChatKind, ChatSummary};
+use qtbridge::QModelItem;
+
+use crate::format::{self, Clock};
+use crate::models::ModelOp;
+
+/// One chat-list row, as QML draws it. Each field is a role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, QModelItem)]
+pub(crate) struct ChatRow {
+    /// The chat id, echoed back to `hub.openChat`. (QML reserves `id`.)
+    pub(crate) key: String,
+    pub(crate) title: String,
+    /// The last message, one line; empty for an empty chat.
+    pub(crate) preview: String,
+    /// `14:05`, `Yesterday`, `Thu` or `28/11/26`.
+    pub(crate) time: String,
+    pub(crate) unread: i32,
+    /// Avatar letters.
+    pub(crate) initials: String,
+    /// Avatar colour, an index into QML's `Theme.tints`.
+    pub(crate) tint: i32,
+    /// `direct`, `group` or `note_to_self`.
+    pub(crate) kind: String,
+}
+
+/// The wire name of a chat kind.
+pub(crate) fn kind_name(kind: ChatKind) -> &'static str {
+    match kind {
+        ChatKind::Direct => "direct",
+        ChatKind::Group => "group",
+        ChatKind::NoteToSelf => "note_to_self",
+    }
+}
+
+fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
+    let initials = match chat.kind {
+        // QML draws a bookmark-like mark for Note to Self; the letters are a fallback.
+        ChatKind::NoteToSelf => String::from("NS"),
+        ChatKind::Direct | ChatKind::Group => format::initials(&chat.title),
+    };
+    ChatRow {
+        key: chat.id.as_str().to_owned(),
+        title: chat.title.clone(),
+        preview: chat.last_message_preview.clone().unwrap_or_default(),
+        time: if chat.last_activity_ms == 0 {
+            String::new()
+        } else {
+            format::list_time(clock, chat.last_activity_ms)
+        },
+        unread: i32::try_from(chat.unread_count).unwrap_or(i32::MAX),
+        initials,
+        tint: format::tint(chat.id.as_str()),
+        kind: kind_name(chat.kind).to_owned(),
+    }
+}
+
+/// Most recent first; the id breaks ties so the order is stable.
+fn comes_before(a: &ChatSummary, b: &ChatSummary) -> bool {
+    (b.last_activity_ms, &a.id) < (a.last_activity_ms, &b.id)
+}
+
+/// The chat list's state.
+#[derive(Debug, Default)]
+pub(crate) struct ChatList {
+    /// Sorted with [`comes_before`]; the rows match the model's.
+    entries: Vec<(ChatSummary, ChatRow)>,
+}
+
+impl ChatList {
+    /// Replaces the whole list.
+    pub(crate) fn replace(
+        &mut self,
+        clock: &dyn Clock,
+        mut chats: Vec<ChatSummary>,
+    ) -> Vec<ModelOp<ChatRow>> {
+        chats.sort_by(|a, b| {
+            b.last_activity_ms
+                .cmp(&a.last_activity_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        chats.dedup_by(|a, b| a.id == b.id);
+        self.entries = chats
+            .into_iter()
+            .map(|chat| {
+                let row = row(clock, &chat);
+                (chat, row)
+            })
+            .collect();
+        vec![ModelOp::Reset(
+            self.entries.iter().map(|(_, row)| row.clone()).collect(),
+        )]
+    }
+
+    /// Adds or changes one chat, moving it to its place.
+    pub(crate) fn upsert(&mut self, clock: &dyn Clock, chat: ChatSummary) -> Vec<ModelOp<ChatRow>> {
+        let new_row = row(clock, &chat);
+        let mut ops = Vec::new();
+        if let Some(old) = self.entries.iter().position(|(c, _)| c.id == chat.id) {
+            let target = self.target_index(&chat, Some(old));
+            if target == old {
+                if let Some(entry) = self.entries.get_mut(old) {
+                    let changed = entry.1 != new_row;
+                    *entry = (chat, new_row.clone());
+                    if changed {
+                        ops.push(ModelOp::Set(old, new_row));
+                    }
+                }
+                return ops;
+            }
+            self.entries.remove(old);
+            ops.push(ModelOp::Remove(old));
+        }
+        let target = self.target_index(&chat, None);
+        self.entries.insert(target, (chat, new_row.clone()));
+        ops.push(ModelOp::Insert(target, new_row));
+        ops
+    }
+
+    /// Where `chat` belongs, ignoring the entry at `skip` (its old place).
+    fn target_index(&self, chat: &ChatSummary, skip: Option<usize>) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, (c, _))| Some(*i) != skip && comes_before(c, chat))
+            .count()
+    }
+
+    /// Re-labels the times ("14:05" becomes "Yesterday" after midnight).
+    pub(crate) fn relabel(&mut self, clock: &dyn Clock) -> Vec<ModelOp<ChatRow>> {
+        let mut ops = Vec::new();
+        for (index, (chat, old)) in self.entries.iter_mut().enumerate() {
+            let new = row(clock, chat);
+            if *old != new {
+                *old = new.clone();
+                ops.push(ModelOp::Set(index, new));
+            }
+        }
+        ops
+    }
+
+    /// A chat's summary, if it is in the list.
+    pub(crate) fn get(&self, id: &ChatId) -> Option<&ChatSummary> {
+        self.entries.iter().map(|(c, _)| c).find(|c| &c.id == id)
+    }
+
+    /// How many chats there are.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The rows, as the model should hold them.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> Vec<ChatRow> {
+        self.entries.iter().map(|(_, r)| r.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::format::tests::{CLOCK, DAY, HOUR, NOW};
+
+    pub(crate) fn chat(id: &str, title: &str, activity: u64) -> ChatSummary {
+        ChatSummary {
+            id: ChatId::try_from(id).unwrap(),
+            kind: ChatKind::Direct,
+            title: title.to_owned(),
+            last_message_preview: Some(format!("last in {title}")),
+            last_activity_ms: activity,
+            unread_count: 0,
+        }
+    }
+
+    /// Plays ops onto a plain Vec, as the model would.
+    pub(crate) fn play<T: Clone>(rows: &mut Vec<T>, ops: Vec<ModelOp<T>>) {
+        for op in ops {
+            match op {
+                ModelOp::Reset(new) => *rows = new,
+                ModelOp::Insert(i, row) => {
+                    assert!(i <= rows.len(), "insert at {i} into {}", rows.len());
+                    rows.insert(i, row);
+                }
+                ModelOp::Set(i, row) => *rows.get_mut(i).expect("set in range") = row,
+                ModelOp::Remove(i) => {
+                    assert!(i < rows.len(), "remove {i} from {}", rows.len());
+                    rows.remove(i);
+                }
+            }
+        }
+    }
+
+    fn titles(rows: &[ChatRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    #[test]
+    fn replace_sorts_most_recent_first_and_fills_rows() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        let mut group = chat("chat-g", "asado del sábado", NOW - DAY);
+        group.kind = ChatKind::Group;
+        group.unread_count = 3;
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("chat-a", "Ana", NOW - 2 * DAY),
+                    group,
+                    chat("chat-b", "Beto", NOW - HOUR),
+                ],
+            ),
+        );
+        assert_eq!(titles(&model), ["Beto", "asado del sábado", "Ana"]);
+        let g = &model[1];
+        assert_eq!(
+            (g.time.as_str(), g.unread, g.kind.as_str()),
+            ("Yesterday", 3, "group")
+        );
+        assert_eq!(g.initials, "AD");
+        assert_eq!(model[0].time, "12:00");
+        assert_eq!(model, list.rows());
+    }
+
+    #[test]
+    fn a_new_message_moves_the_chat_to_the_top() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("chat-a", "Ana", NOW - 3 * HOUR),
+                    chat("chat-b", "Beto", NOW - 2 * HOUR),
+                    chat("chat-c", "Caro", NOW - HOUR),
+                ],
+            ),
+        );
+        let mut ana = chat("chat-a", "Ana", NOW);
+        ana.last_message_preview = Some("hola".into());
+        ana.unread_count = 1;
+        let ops = list.upsert(&CLOCK, ana);
+        assert_eq!(ops.len(), 2, "one remove, one insert: {ops:?}");
+        play(&mut model, ops);
+        assert_eq!(titles(&model), ["Ana", "Caro", "Beto"]);
+        assert_eq!((model[0].preview.as_str(), model[0].unread), ("hola", 1));
+        assert_eq!(model, list.rows());
+    }
+
+    #[test]
+    fn a_change_in_place_is_one_set_and_no_change_is_nothing() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("chat-a", "Ana", NOW),
+                    chat("chat-b", "Beto", NOW - HOUR),
+                ],
+            ),
+        );
+        let mut ana = chat("chat-a", "Ana", NOW);
+        assert!(list.upsert(&CLOCK, ana.clone()).is_empty());
+        ana.unread_count = 2;
+        let ops = list.upsert(&CLOCK, ana);
+        assert!(matches!(ops.as_slice(), [ModelOp::Set(0, _)]), "{ops:?}");
+        play(&mut model, ops);
+        assert_eq!(model, list.rows());
+    }
+
+    #[test]
+    fn an_unknown_chat_is_inserted_in_order() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("chat-a", "Ana", NOW),
+                    chat("chat-c", "Caro", NOW - 2 * HOUR),
+                ],
+            ),
+        );
+        play(
+            &mut model,
+            list.upsert(&CLOCK, chat("chat-b", "Beto", NOW - HOUR)),
+        );
+        assert_eq!(titles(&model), ["Ana", "Beto", "Caro"]);
+        assert_eq!(model, list.rows());
+    }
+
+    #[test]
+    fn relabel_changes_only_rows_whose_time_text_changed() {
+        let mut list = ChatList::default();
+        play(
+            &mut Vec::new(),
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("chat-a", "Ana", NOW - HOUR),
+                    chat("chat-b", "Beto", NOW - 30 * DAY),
+                ],
+            ),
+        );
+        let tomorrow = crate::format::tests::FixedClock {
+            now_ms: NOW + DAY,
+            ..CLOCK
+        };
+        let ops = list.relabel(&tomorrow);
+        assert!(
+            matches!(ops.as_slice(), [ModelOp::Set(0, r)] if r.time == "Yesterday"),
+            "{ops:?}"
+        );
+    }
+}

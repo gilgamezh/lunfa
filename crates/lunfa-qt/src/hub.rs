@@ -4,20 +4,67 @@
 //!   It never blocks and never does I/O (research/qt-bridges-best-practices.md §5).
 //! - Core [`Event`]s arrive in batches on the Qt thread through [`UiHub::apply_events`],
 //!   which updates properties and emits their notify signals.
+//! - The chat list and the open chat's messages are list models. The hub decides what
+//!   changes ([`ChatList`], [`Timeline`]) and hands the changes to a [`ModelSink`], which
+//!   applies them after the hub's borrow ends (see `models.rs`).
 //! - Nothing here may panic: a panic in a slot aborts the app (§6, §7). Failures become
 //!   the `lastError` property and the `errorOccurred` signal.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use lunfa_core::{Command, CommandSender, Event, RequestId};
+use lunfa_core::{
+    AccountId, ChatId, ChatKind, Command, CommandSender, Event, LOAD_MESSAGES_DEFAULT, Message,
+    MessageId, MessageStatus, RequestId, TEXT_MAX_CHARS,
+};
 use qtbridge::qobject;
+
+use crate::chats::{ChatList, kind_name};
+use crate::format::{self, Clock};
+use crate::models::ModelSink;
+use crate::timeline::Timeline;
+
+/// What a request we sent was for, so its answer lands in the right place.
+#[derive(Debug)]
+enum Pending {
+    Ping(Instant),
+    ListChats,
+    /// The newest messages of a chat.
+    LoadLatest(ChatId),
+    /// A page above the oldest loaded message.
+    LoadOlder(ChatId),
+    /// A send, shown at once as the local echo `local`.
+    Send {
+        local: MessageId,
+    },
+}
+
+/// Sets a member and emits its notify signal, only if the value changed.
+macro_rules! update {
+    ($self:ident . $field:ident = $value:expr, $signal:ident) => {{
+        let value = $value;
+        if $self.$field != value {
+            $self.$field = value;
+            $self.$signal();
+        }
+    }};
+}
 
 /// UI state for the main window. Created in Rust and handed to QML as `hub`.
 pub(crate) struct UiHub {
     commands: CommandSender,
+    sink: Box<dyn ModelSink>,
+    clock: Box<dyn Clock>,
     next_request: u64,
-    pending_pings: HashMap<RequestId, Instant>,
+    next_local: u64,
+    pending: HashMap<RequestId, Pending>,
+    /// The account whose chats are shown: the first linked one, for now.
+    account: Option<AccountId>,
+    chats: ChatList,
+    timeline: Timeline,
+    /// A chat to open as soon as the list arrives (`lunfa --open-chat`).
+    open_on_start: Option<ChatId>,
+
     version: String,
     backend: String,
     server: String,
@@ -25,6 +72,15 @@ pub(crate) struct UiHub {
     accounts: String,
     last_ping: String,
     last_error: String,
+    chat_count: i32,
+    current_chat_id: String,
+    current_chat_title: String,
+    current_chat_kind: String,
+    current_chat_initials: String,
+    current_chat_tint: i32,
+    has_older: bool,
+    loading_older: bool,
+    at_latest: bool,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -32,19 +88,32 @@ impl std::fmt::Debug for UiHub {
         f.debug_struct("UiHub")
             .field("next_request", &self.next_request)
             .field("startup_state", &self.startup_state)
+            .field("current_chat_id", &self.current_chat_id)
             .finish_non_exhaustive()
     }
 }
 
 impl UiHub {
-    /// A hub that sends its commands to this core.
+    /// A hub that sends its commands to this core and its list changes to `sink`.
     #[must_use]
-    pub(crate) fn new(commands: CommandSender) -> Self {
+    pub(crate) fn new(
+        commands: CommandSender,
+        sink: Box<dyn ModelSink>,
+        clock: Box<dyn Clock>,
+        open_on_start: Option<ChatId>,
+    ) -> Self {
         let waiting = String::from("…");
         Self {
             commands,
+            sink,
+            clock,
             next_request: 1,
-            pending_pings: HashMap::new(),
+            next_local: 1,
+            pending: HashMap::new(),
+            account: None,
+            chats: ChatList::default(),
+            timeline: Timeline::default(),
+            open_on_start,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
             server: String::new(),
@@ -52,6 +121,15 @@ impl UiHub {
             accounts: waiting,
             last_ping: String::from("never"),
             last_error: String::new(),
+            chat_count: 0,
+            current_chat_id: String::new(),
+            current_chat_title: String::new(),
+            current_chat_kind: String::new(),
+            current_chat_initials: String::new(),
+            current_chat_tint: 0,
+            has_older: false,
+            loading_older: false,
+            at_latest: true,
         }
     }
 }
@@ -74,6 +152,47 @@ impl UiHub {
         Member = last_error,
         Notify = last_error_changed
     );
+    qproperty!(
+        "chatCount",
+        Member = chat_count,
+        Notify = chat_count_changed
+    );
+    // The open chat; all empty when none is open.
+    qproperty!(
+        "currentChatId",
+        Member = current_chat_id,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatTitle",
+        Member = current_chat_title,
+        Notify = current_chat_changed
+    );
+    // "direct", "group" or "note_to_self".
+    qproperty!(
+        "currentChatKind",
+        Member = current_chat_kind,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatInitials",
+        Member = current_chat_initials,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatTint",
+        Member = current_chat_tint,
+        Notify = current_chat_changed
+    );
+    // Older messages exist above the loaded ones.
+    qproperty!("hasOlder", Member = has_older, Notify = has_older_changed);
+    qproperty!(
+        "loadingOlder",
+        Member = loading_older,
+        Notify = loading_older_changed
+    );
+    // False after scrolling far up dropped the newest rows; scrolling down reloads them.
+    qproperty!("atLatest", Member = at_latest, Notify = at_latest_changed);
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -87,6 +206,16 @@ impl UiHub {
     fn last_ping_changed(&mut self);
     #[qsignal]
     fn last_error_changed(&mut self);
+    #[qsignal]
+    fn chat_count_changed(&mut self);
+    #[qsignal]
+    fn current_chat_changed(&mut self);
+    #[qsignal]
+    fn has_older_changed(&mut self);
+    #[qsignal]
+    fn loading_older_changed(&mut self);
+    #[qsignal]
+    fn at_latest_changed(&mut self);
 
     /// A command failed. `request_id` matches the id the slot used.
     #[qsignal]
@@ -111,8 +240,128 @@ impl UiHub {
     #[qslot]
     fn ping(&mut self) {
         let request_id = self.request_id();
-        self.pending_pings.insert(request_id, Instant::now());
+        self.pending
+            .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// Opens a chat: shows its header at once and loads its newest messages.
+    #[qslot]
+    fn open_chat(&mut self, chat_id: String) {
+        let Ok(chat) = ChatId::try_from(chat_id) else {
+            self.report_error(None, String::from("That chat id is not valid."));
+            return;
+        };
+        if self.timeline.chat() == Some(&chat) {
+            return;
+        }
+        let group = self
+            .chats
+            .get(&chat)
+            .is_some_and(|c| c.kind == ChatKind::Group);
+        let ops = self.timeline.open(Some(chat.clone()), group);
+        self.sink.messages(ops);
+        self.sync_header();
+        self.sync_window();
+        self.load_latest_of(chat);
+    }
+
+    /// Loads the page above the oldest loaded message. Does nothing while a page is
+    /// loading or when there is nothing older.
+    #[qslot]
+    fn load_older(&mut self) {
+        if self.loading_older || !self.timeline.has_older() {
+            return;
+        }
+        let (Some(account), Some(chat), Some(before)) = (
+            self.account.clone(),
+            self.timeline.chat().cloned(),
+            self.timeline.oldest().cloned(),
+        ) else {
+            return;
+        };
+        update!(self.loading_older = true, loading_older_changed);
+        let request_id = self.request_id();
+        self.pending
+            .insert(request_id, Pending::LoadOlder(chat.clone()));
+        self.submit(Command::LoadMessages {
+            request_id,
+            account,
+            chat,
+            before: Some(before),
+            limit: LOAD_MESSAGES_DEFAULT,
+        });
+    }
+
+    /// Reloads the newest messages, after scrolling far up dropped them.
+    #[qslot]
+    fn load_latest(&mut self) {
+        if self.timeline.at_latest() {
+            return;
+        }
+        if let Some(chat) = self.timeline.chat().cloned() {
+            self.load_latest_of(chat);
+        }
+    }
+
+    /// Sends `text` to the open chat. Returns whether it was taken (the composer then
+    /// clears): the message shows at once as "sending".
+    #[qslot]
+    fn send_text(&mut self, text: String) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let chars = text.chars().count();
+        if chars > TEXT_MAX_CHARS {
+            self.report_error(
+                None,
+                format!(
+                    "The message is too long: {chars} characters, the most is {TEXT_MAX_CHARS}."
+                ),
+            );
+            return false;
+        }
+        let (Some(account), Some(chat)) = (self.account.clone(), self.timeline.chat().cloned())
+        else {
+            return false;
+        };
+        let Some(local) = self.local_id() else {
+            return false;
+        };
+        let echo = Message {
+            id: local.clone(),
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms: self.clock.now_ms(),
+            status: Some(MessageStatus::Sending),
+        };
+        if !self.timeline.at_latest() {
+            // The echo goes at the bottom; show the bottom first.
+            self.load_latest_of(chat.clone());
+        }
+        let ops = self.timeline.add_newest(&*self.clock, echo);
+        self.sink.messages(ops);
+        let request_id = self.request_id();
+        self.pending.insert(request_id, Pending::Send { local });
+        self.submit(Command::SendText {
+            request_id,
+            account,
+            chat,
+            text: text.to_owned(),
+        });
+        true
+    }
+
+    /// Re-labels times and day headers; QML calls it every minute.
+    #[qslot]
+    fn refresh_times(&mut self) {
+        let ops = self.chats.relabel(&*self.clock);
+        self.sink.chats(ops);
+        let ops = self.timeline.relabel(&*self.clock);
+        self.sink.messages(ops);
     }
 
     /// Applies a batch of core events. Runs on the Qt thread.
@@ -125,7 +374,7 @@ impl UiHub {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Pong { request_id } => {
-                if let Some(sent) = self.pending_pings.remove(&request_id) {
+                if let Some(Pending::Ping(sent)) = self.pending.remove(&request_id) {
                     let micros = sent.elapsed().as_micros();
                     self.last_ping = format!("answered in {micros} µs");
                     self.last_ping_changed();
@@ -134,40 +383,99 @@ impl UiHub {
             Event::Info {
                 backend, server, ..
             } => {
-                if self.backend != backend {
-                    self.backend = backend;
-                    self.backend_changed();
-                }
+                update!(self.backend = backend, backend_changed);
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
-                if self.server != server {
-                    self.server = server;
-                    self.server_changed();
-                }
+                update!(self.server = server, server_changed);
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
-            // Chats and messages: the UI team's first task draws these.
-            Event::Chats { .. }
-            | Event::Messages { .. }
-            | Event::MessageSent { .. }
-            | Event::MessageAdded { .. }
-            | Event::MessageUpdated { .. }
-            | Event::ChatUpdated { .. } => {}
             Event::StartupState { state, .. } => {
-                let state = state.as_str().to_owned();
-                if self.startup_state != state {
-                    self.startup_state = state;
-                    self.startup_state_changed();
-                }
+                update!(
+                    self.startup_state = state.as_str().to_owned(),
+                    startup_state_changed
+                );
             }
             Event::Accounts { accounts, .. } => {
                 let text = match accounts.len() {
                     0 => String::from("none linked"),
                     n => n.to_string(),
                 };
-                if self.accounts != text {
-                    self.accounts = text;
-                    self.accounts_changed();
+                update!(self.accounts = text, accounts_changed);
+                self.use_account(accounts.into_iter().next().map(|a| a.id));
+            }
+            Event::Chats {
+                request_id,
+                account,
+                chats,
+            } => {
+                let asked = matches!(self.pending.remove(&request_id), Some(Pending::ListChats));
+                if !asked || self.account.as_ref() != Some(&account) {
+                    return;
+                }
+                let ops = self.chats.replace(&*self.clock, chats);
+                self.sink.chats(ops);
+                self.sync_chat_count();
+                self.sync_header();
+                if let Some(chat) = self.open_on_start.take() {
+                    if self.chats.get(&chat).is_some() {
+                        self.open_chat(chat.as_str().to_owned());
+                    } else {
+                        tracing::warn!("--open-chat: no such chat");
+                    }
+                }
+            }
+            Event::Messages {
+                request_id,
+                messages,
+                has_more,
+                ..
+            } => match self.pending.remove(&request_id) {
+                Some(Pending::LoadLatest(chat)) if self.timeline.chat() == Some(&chat) => {
+                    let ops = self.timeline.show_latest(&*self.clock, messages, has_more);
+                    self.sink.messages(ops);
+                    self.sync_window();
+                }
+                Some(Pending::LoadOlder(chat)) => {
+                    update!(self.loading_older = false, loading_older_changed);
+                    if self.timeline.chat() == Some(&chat) {
+                        let ops = self.timeline.add_older(&*self.clock, messages, has_more);
+                        self.sink.messages(ops);
+                        self.sync_window();
+                    }
+                }
+                // An answer for a chat that is no longer open.
+                _ => {}
+            },
+            Event::MessageSent {
+                request_id,
+                account,
+                message,
+            } => {
+                if let Some(Pending::Send { local }) = self.pending.remove(&request_id)
+                    && self.account.as_ref() == Some(&account)
+                {
+                    let ops = self.timeline.replace(&*self.clock, &local, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::MessageAdded { account, message } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.add_newest(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::MessageUpdated { account, message } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::ChatUpdated { account, chat } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.chats.upsert(&*self.clock, chat);
+                    self.sink.chats(ops);
+                    self.sync_chat_count();
+                    self.sync_header();
                 }
             }
             Event::Error {
@@ -175,18 +483,130 @@ impl UiHub {
                 message,
                 ..
             } => {
-                if let Some(id) = request_id {
-                    self.pending_pings.remove(&id);
+                match request_id.and_then(|id| self.pending.remove(&id)) {
+                    Some(Pending::LoadOlder(_)) => {
+                        update!(self.loading_older = false, loading_older_changed);
+                    }
+                    Some(Pending::Send { local }) => {
+                        let ops = self.timeline.fail(&*self.clock, &local);
+                        self.sink.messages(ops);
+                    }
+                    _ => {}
                 }
                 self.report_error(request_id, message);
             }
         }
     }
 
+    /// Shows this account's chats (or none), closing whatever was open.
+    fn use_account(&mut self, account: Option<AccountId>) {
+        if self.account == account {
+            return;
+        }
+        self.account = account.clone();
+        let ops = self.chats.replace(&*self.clock, Vec::new());
+        self.sink.chats(ops);
+        let ops = self.timeline.open(None, false);
+        self.sink.messages(ops);
+        self.sync_chat_count();
+        self.sync_header();
+        self.sync_window();
+        if let Some(account) = account {
+            let request_id = self.request_id();
+            self.pending.insert(request_id, Pending::ListChats);
+            self.submit(Command::ListChats {
+                request_id,
+                account,
+            });
+        }
+    }
+
+    fn load_latest_of(&mut self, chat: ChatId) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        let request_id = self.request_id();
+        self.pending
+            .insert(request_id, Pending::LoadLatest(chat.clone()));
+        self.submit(Command::LoadMessages {
+            request_id,
+            account,
+            chat,
+            before: None,
+            limit: LOAD_MESSAGES_DEFAULT,
+        });
+    }
+
+    /// Copies the open chat's list row into the header properties.
+    fn sync_header(&mut self) {
+        let (id, title, kind, initials, tint) = match self.timeline.chat() {
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+            ),
+            Some(chat) => match self.chats.get(chat) {
+                Some(summary) => (
+                    summary.id.as_str().to_owned(),
+                    summary.title.clone(),
+                    kind_name(summary.kind).to_owned(),
+                    format::initials(&summary.title),
+                    format::tint(summary.id.as_str()),
+                ),
+                None => (
+                    chat.as_str().to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::from("?"),
+                    format::tint(chat.as_str()),
+                ),
+            },
+        };
+        let changed = self.current_chat_id != id
+            || self.current_chat_title != title
+            || self.current_chat_kind != kind
+            || self.current_chat_initials != initials
+            || self.current_chat_tint != tint;
+        if changed {
+            self.current_chat_id = id;
+            self.current_chat_title = title;
+            self.current_chat_kind = kind;
+            self.current_chat_initials = initials;
+            self.current_chat_tint = tint;
+            self.current_chat_changed();
+        }
+    }
+
+    fn sync_window(&mut self) {
+        update!(
+            self.has_older = self.timeline.has_older(),
+            has_older_changed
+        );
+        update!(
+            self.at_latest = self.timeline.at_latest(),
+            at_latest_changed
+        );
+    }
+
+    fn sync_chat_count(&mut self) {
+        let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
+        update!(self.chat_count = count, chat_count_changed);
+    }
+
     fn request_id(&mut self) -> RequestId {
         let id = RequestId(self.next_request);
         self.next_request = self.next_request.saturating_add(1);
         id
+    }
+
+    /// An id for a message shown before the core has stored it.
+    fn local_id(&mut self) -> Option<MessageId> {
+        let n = self.next_local;
+        self.next_local = self.next_local.saturating_add(1);
+        // Only letters, digits and '-': always valid.
+        MessageId::try_from(format!("local-{n}")).ok()
     }
 
     fn submit(&mut self, command: Command) {
@@ -210,96 +630,426 @@ impl UiHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lunfa_core::{AccountId, AccountSummary, Core, ErrorCode, FakeBackend, StartupState};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
 
-    /// A hub wired to a real core on the fake backend. No Qt app runs: qtbridge makes
-    /// signal emits no-ops until the object is exposed to QML.
-    fn hub_and_core() -> (UiHub, Core, tokio::sync::mpsc::Receiver<Event>) {
-        let (core, events) = Core::spawn(FakeBackend::new).unwrap();
-        (UiHub::new(core.sender()), core, events)
+    use lunfa_core::{
+        AccountSummary, ChatSummary, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, ErrorCode, FakeBackend,
+        StartupState,
+    };
+    use tokio::sync::mpsc::Receiver;
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use crate::chats::ChatRow;
+    use crate::chats::tests::play;
+    use crate::format::tests::CLOCK;
+    use crate::models::ModelOp;
+    use crate::timeline::MessageRow;
+
+    /// A sink that plays every op onto plain vectors, as the Qt models would.
+    #[derive(Debug, Clone, Default)]
+    struct Models {
+        chats: Rc<RefCell<Vec<ChatRow>>>,
+        messages: Rc<RefCell<Vec<MessageRow>>>,
+    }
+
+    impl ModelSink for Models {
+        fn chats(&self, ops: Vec<ModelOp<ChatRow>>) {
+            play(&mut self.chats.borrow_mut(), ops);
+        }
+
+        fn messages(&self, ops: Vec<ModelOp<MessageRow>>) {
+            play(&mut self.messages.borrow_mut(), ops);
+        }
+    }
+
+    impl Models {
+        fn chat_titles(&self) -> Vec<String> {
+            self.chats
+                .borrow()
+                .iter()
+                .map(|r| r.title.clone())
+                .collect()
+        }
+
+        fn message_count(&self) -> usize {
+            self.messages.borrow().len()
+        }
+
+        fn newest(&self) -> MessageRow {
+            self.messages.borrow().first().cloned().unwrap_or_default()
+        }
+    }
+
+    struct Rig {
+        hub: UiHub,
+        models: Models,
+        core: Core,
+        events: Receiver<Event>,
+    }
+
+    /// A hub wired to a real core on `backend`. No Qt app runs: qtbridge makes signal
+    /// emits no-ops until the object is exposed to QML.
+    fn rig(backend: fn() -> FakeBackend, open_on_start: Option<&str>) -> Rig {
+        let (core, events) = Core::spawn(backend).unwrap();
+        let models = Models::default();
+        let hub = UiHub::new(
+            core.sender(),
+            Box::new(models.clone()),
+            Box::new(CLOCK),
+            open_on_start.map(|id| ChatId::try_from(id).unwrap()),
+        );
+        Rig {
+            hub,
+            models,
+            core,
+            events,
+        }
+    }
+
+    impl Rig {
+        /// Feeds events to the hub until the core has been quiet for a while (answers can
+        /// lead to new commands, as accounts lead to the chat list).
+        fn settle(&mut self) {
+            let mut quiet = Duration::ZERO;
+            let step = Duration::from_millis(5);
+            while quiet < Duration::from_millis(150) {
+                match self.events.try_recv() {
+                    Ok(event) => {
+                        self.hub.apply_events(vec![event]);
+                        quiet = Duration::ZERO;
+                    }
+                    Err(TryRecvError::Empty) => {
+                        std::thread::sleep(step);
+                        quiet += step;
+                    }
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+        }
+
+        fn demo() -> Self {
+            let mut rig = rig(FakeBackend::demo_static, None);
+            rig.hub.refresh();
+            rig.settle();
+            rig
+        }
+
+        fn account() -> AccountId {
+            AccountId::try_from(DEMO_ACCOUNT).unwrap()
+        }
+
+        fn finish(self) {
+            self.core.shutdown().unwrap();
+        }
     }
 
     #[test]
     fn refresh_sends_commands_whose_answers_fill_the_window() {
-        let (mut hub, core, mut events) = hub_and_core();
-        hub.refresh();
-        let mut got = Vec::new();
-        // The pushed startup state, then three answers.
-        for _ in 0..4 {
-            got.push(events.blocking_recv().unwrap());
+        let mut rig = rig(FakeBackend::new, None);
+        rig.hub.refresh();
+        rig.settle();
+        assert_eq!(rig.hub.backend, "fake (no Signal connection)");
+        assert_eq!(rig.hub.server, "", "the fake talks to no servers");
+        assert_eq!(rig.hub.startup_state, StartupState::Ready.as_str());
+        assert_eq!(rig.hub.accounts, "none linked");
+        assert_eq!(rig.hub.chat_count, 0);
+        assert_eq!(rig.hub.last_error, "");
+        rig.finish();
+    }
+
+    #[test]
+    fn the_first_account_s_chats_fill_the_list() {
+        let rig = Rig::demo();
+        assert_eq!(
+            rig.models.chat_titles(),
+            [
+                "Martín",
+                "Ana",
+                "Asado del domingo",
+                "Note to Self",
+                "Sofía"
+            ]
+        );
+        assert_eq!(rig.hub.chat_count, 5);
+        let martin = rig.models.chats.borrow()[0].clone();
+        assert_eq!(martin.unread, 2);
+        assert_eq!(martin.preview, "Si hay, llevo el vino 🍷");
+        assert!(rig.hub.current_chat_id.is_empty(), "nothing open yet");
+        rig.finish();
+    }
+
+    #[test]
+    fn opening_a_chat_shows_its_header_and_newest_messages() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        assert_eq!(
+            rig.hub.current_chat_title, "Ana",
+            "the header shows at once"
+        );
+        rig.settle();
+        assert_eq!(rig.models.message_count(), 50);
+        assert!(rig.hub.has_older);
+        assert!(rig.hub.at_latest);
+        assert_eq!(rig.hub.current_chat_kind, "direct");
+        assert_eq!(rig.hub.current_chat_initials, "A");
+        rig.finish();
+    }
+
+    #[test]
+    fn scrolling_up_pages_through_all_300_messages_one_request_at_a_time() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        rig.settle();
+        let mut pages = 0;
+        while rig.hub.has_older {
+            rig.hub.load_older();
+            assert!(rig.hub.loading_older);
+            let before = rig.hub.next_request;
+            rig.hub.load_older();
+            assert_eq!(
+                rig.hub.next_request, before,
+                "no second request while loading"
+            );
+            rig.settle();
+            assert!(!rig.hub.loading_older);
+            pages += 1;
+            assert!(pages < 10, "paging never ends");
         }
-        hub.apply_events(got);
-        assert_eq!(hub.backend, "fake (no Signal connection)");
-        assert_eq!(hub.server, "", "the fake talks to no servers");
-        assert_eq!(hub.startup_state, StartupState::Ready.as_str());
-        assert_eq!(hub.accounts, "none linked");
-        assert_eq!(hub.last_error, "");
-        core.shutdown().unwrap();
+        assert_eq!(pages, 5);
+        assert_eq!(rig.models.message_count(), 300);
+        let ids: std::collections::HashSet<String> = rig
+            .models
+            .messages
+            .borrow()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        assert_eq!(ids.len(), 300, "no duplicates");
+        rig.finish();
+    }
+
+    #[test]
+    fn group_chats_name_their_senders() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("group-asado".to_owned());
+        rig.settle();
+        assert_eq!(rig.hub.current_chat_kind, "group");
+        let rows = rig.models.messages.borrow().clone();
+        let newest = rows.first().unwrap();
+        assert_eq!(
+            (newest.sender.as_str(), newest.show_sender),
+            ("Lucía", true)
+        );
+        assert!(rows.iter().filter(|r| r.mine).all(|r| !r.show_sender));
+        rig.finish();
+    }
+
+    #[test]
+    fn a_stale_answer_for_the_previous_chat_is_dropped() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert_eq!(rig.hub.current_chat_title, "Martín");
+        assert_eq!(
+            rig.models.message_count(),
+            5,
+            "Martín's five, not Ana's fifty"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn open_on_start_opens_the_chat_once_the_list_arrives() {
+        let mut rig = rig(FakeBackend::demo_static, Some("chat-martin"));
+        rig.hub.refresh();
+        rig.settle();
+        assert_eq!(rig.hub.current_chat_title, "Martín");
+        assert_eq!(rig.models.message_count(), 5);
+        rig.finish();
+    }
+
+    #[test]
+    fn a_sent_message_shows_at_once_then_as_stored() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(rig.hub.send_text("  Dale, nos vemos\n".to_owned()));
+        let echo = rig.models.newest();
+        assert_eq!(
+            (echo.text.as_str(), echo.status.as_str()),
+            ("Dale, nos vemos", "sending")
+        );
+        assert!(echo.mine);
+        rig.settle();
+        let stored = rig.models.newest();
+        assert_eq!(stored.status, "sent");
+        assert!(!stored.key.starts_with("local-"), "{}", stored.key);
+        assert_eq!(rig.models.message_count(), 6);
+        // The chat list row follows (Martín was already on top).
+        let row = rig.models.chats.borrow()[0].clone();
+        assert_eq!(
+            (row.title.as_str(), row.preview.as_str()),
+            ("Martín", "Dale, nos vemos")
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn send_text_refuses_what_it_cannot_send() {
+        let mut rig = Rig::demo();
+        assert!(!rig.hub.send_text("hola".to_owned()), "no chat open");
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(!rig.hub.send_text(" \n\t".to_owned()));
+        assert!(!rig.hub.send_text("a".repeat(TEXT_MAX_CHARS + 1)));
+        assert!(
+            rig.hub.last_error.contains("too long"),
+            "{}",
+            rig.hub.last_error
+        );
+        assert_eq!(rig.models.message_count(), 5);
+        rig.finish();
+    }
+
+    #[test]
+    fn a_failed_send_is_marked_failed() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(rig.hub.send_text("hola".to_owned()));
+        let request = RequestId(rig.hub.next_request - 1);
+        // Drop the real answer and fail the request instead.
+        rig.hub.pending.retain(|id, _| *id == request);
+        rig.hub.apply_events(vec![Event::Error {
+            request_id: Some(request),
+            code: ErrorCode::Backend,
+            message: "no network".into(),
+        }]);
+        assert_eq!(rig.models.newest().status, "failed");
+        assert_eq!(rig.hub.last_error, "no network");
+        rig.finish();
+    }
+
+    #[test]
+    fn pushed_messages_reach_only_the_open_chat() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        let incoming = |id: &str, chat: &str| Message {
+            id: MessageId::try_from(id).unwrap(),
+            chat: ChatId::try_from(chat).unwrap(),
+            from_me: false,
+            sender_name: Some("Martín".into()),
+            text: "¿y?".into(),
+            sent_at_ms: crate::format::tests::NOW,
+            status: None,
+        };
+        rig.hub.apply_events(vec![
+            Event::MessageAdded {
+                account: Rig::account(),
+                message: incoming("x-1", "chat-martin"),
+            },
+            Event::MessageAdded {
+                account: Rig::account(),
+                message: incoming("x-2", DEMO_EXAMPLE_CHAT),
+            },
+        ]);
+        assert_eq!(rig.models.message_count(), 6);
+        assert_eq!(rig.models.newest().key, "x-1");
+        rig.finish();
+    }
+
+    #[test]
+    fn chat_updates_reorder_the_list_and_refresh_the_header() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-sofia".to_owned());
+        rig.settle();
+        rig.hub.apply_events(vec![Event::ChatUpdated {
+            account: Rig::account(),
+            chat: ChatSummary {
+                id: ChatId::try_from("chat-sofia").unwrap(),
+                kind: ChatKind::Direct,
+                title: "Sofía R.".into(),
+                last_message_preview: Some("¡Hola!".into()),
+                last_activity_ms: crate::format::tests::NOW + 1,
+                unread_count: 1,
+            },
+        }]);
+        assert_eq!(rig.models.chat_titles()[0], "Sofía R.");
+        assert_eq!(rig.hub.current_chat_title, "Sofía R.");
+        assert_eq!(rig.hub.current_chat_initials, "SR");
+        rig.finish();
     }
 
     #[test]
     fn ping_records_a_round_trip_only_for_its_own_request() {
-        let (mut hub, core, mut events) = hub_and_core();
-        hub.ping();
-        let _startup = events.blocking_recv().unwrap();
-        let pong = events.blocking_recv().unwrap();
+        let mut rig = rig(FakeBackend::new, None);
+        rig.hub.ping();
+        let _startup = rig.events.blocking_recv().unwrap();
+        let pong = rig.events.blocking_recv().unwrap();
         assert!(matches!(pong, Event::Pong { .. }));
 
-        hub.apply_events(vec![Event::Pong {
+        rig.hub.apply_events(vec![Event::Pong {
             request_id: RequestId(999),
         }]);
-        assert_eq!(hub.last_ping, "never", "a pong nobody asked for is ignored");
-
-        hub.apply_events(vec![pong]);
-        assert!(
-            hub.last_ping.starts_with("answered in "),
-            "{}",
-            hub.last_ping
+        assert_eq!(
+            rig.hub.last_ping, "never",
+            "a pong nobody asked for is ignored"
         );
-        core.shutdown().unwrap();
+
+        rig.hub.apply_events(vec![pong]);
+        assert!(
+            rig.hub.last_ping.starts_with("answered in "),
+            "{}",
+            rig.hub.last_ping
+        );
+        rig.finish();
     }
 
     #[test]
     fn a_stopped_core_shows_an_error_instead_of_panicking() {
-        let (mut hub, core, events) = hub_and_core();
-        drop(events);
-        core.shutdown().unwrap();
-        hub.ping();
-        assert_eq!(hub.last_error, "the core has stopped");
-        assert!(hub.pending_pings.is_empty());
+        let mut rig = rig(FakeBackend::new, None);
+        drop(rig.events);
+        rig.core.shutdown().unwrap();
+        rig.hub.ping();
+        assert_eq!(rig.hub.last_error, "the core has stopped");
+        assert!(rig.hub.pending.is_empty());
     }
 
     #[test]
     fn server_comes_from_info() {
-        let (mut hub, core, _events) = hub_and_core();
-        hub.apply_events(vec![Event::Info {
+        let mut rig = rig(FakeBackend::new, None);
+        rig.hub.apply_events(vec![Event::Info {
             request_id: RequestId(1),
             core_version: "0".into(),
             api_version: 2,
             backend: "presage".into(),
             server: Some(lunfa_core::Server::Staging),
         }]);
-        assert_eq!(hub.server, "staging");
-        core.shutdown().unwrap();
+        assert_eq!(rig.hub.server, "staging");
+        rig.finish();
     }
 
     #[test]
-    fn account_count_text() {
-        let (mut hub, core, _events) = hub_and_core();
+    fn account_count_text_and_errors() {
+        let mut rig = rig(FakeBackend::new, None);
         let accounts = vec![AccountSummary {
             id: AccountId::try_from("acc-1").unwrap(),
         }];
-        hub.apply_events(vec![Event::Accounts {
+        rig.hub.apply_events(vec![Event::Accounts {
             request_id: RequestId(1),
             accounts,
         }]);
-        assert_eq!(hub.accounts, "1");
-        hub.apply_events(vec![Event::Error {
+        assert_eq!(rig.hub.accounts, "1");
+        rig.hub.apply_events(vec![Event::Error {
             request_id: None,
             code: ErrorCode::Backend,
             message: "boom".into(),
         }]);
-        assert_eq!(hub.last_error, "boom");
-        core.shutdown().unwrap();
+        assert_eq!(rig.hub.last_error, "boom");
+        rig.finish();
     }
 }

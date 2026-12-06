@@ -1,110 +1,134 @@
-// QML draws, Rust thinks: everything shown here comes from `hub` (crates/lunfa-qt/src/hub.rs),
-// and every button calls a hub slot that sends a core Command.
+// QML draws, Rust thinks: everything shown here comes from `hub`, `chats` and `messages`
+// (crates/lunfa-qt/src/hub.rs, models.rs), and every action calls a hub slot that sends a
+// core Command. Only this file talks to the hub; the panes get plain properties.
 import QtQuick
-import QtQuick.Controls.Fusion
-import QtQuick.Layouts
+import QtQuick.Controls
 
 ApplicationWindow {
     id: window
 
     required property var hub
+    required property var chats
+    required property var messages
     // Set by `lunfa --screenshot <path>`: save one frame there and quit.
     required property string screenshotPath
+    required property int screenshotDelay
+    // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
+    required property string colorScheme
 
-    width: 520
-    height: 380
+    width: 1040
+    height: 700
+    minimumWidth: 640
+    minimumHeight: 420
     visible: true
-    title: "Lunfa"
+    title: window.hub.server === "staging" ? "Lunfa (STAGING)" : "Lunfa"
+    color: Theme.backdrop
+
+    Binding { target: Theme; property: "colorScheme"; value: window.colorScheme }
+
+    // The few stock controls (text field, scroll bars, spinner) take their colours from
+    // the theme too, so they match in light and dark.
+    palette.window: Theme.backdrop
+    palette.windowText: Theme.text
+    palette.base: Theme.field
+    palette.text: Theme.text
+    palette.button: Theme.header
+    palette.buttonText: Theme.text
+    palette.highlight: Theme.accent
+    palette.highlightedText: Theme.accentText
+    palette.placeholderText: Theme.secondary
+    palette.mid: Theme.divider
+    palette.dark: Theme.secondary
 
     Component.onCompleted: window.hub.refresh()
 
-    Pane {
+    Item {
         id: page
         anchors.fill: parent
-        padding: 24
 
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 12
+        ChatListPane {
+            id: chatList
+            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+            width: Theme.listWidth
+            model: window.chats
+            currentChatId: window.hub.currentChatId
+            server: window.hub.server
+            demo: window.hub.backend.startsWith("demo")
+            emptyText: window.hub.accounts === "none linked"
+                ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
+                : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
+            onChatActivated: (chatId) => window.hub.openChat(chatId)
+        }
 
-            RowLayout {
-                spacing: 12
+        ConversationPane {
+            id: conversation
+            anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
+            model: window.messages
+            chatId: window.hub.currentChatId
+            title: window.hub.currentChatTitle
+            kind: window.hub.currentChatKind
+            initials: window.hub.currentChatInitials
+            tint: window.hub.currentChatTint
+            hasOlder: window.hub.hasOlder
+            loadingOlder: window.hub.loadingOlder
+            atLatest: window.hub.atLatest
+            haveChats: window.hub.chatCount > 0
+            send: function (text) { return window.hub.sendText(text) }
+            onLoadOlderRequested: window.hub.loadOlder()
+            onLoadLatestRequested: window.hub.loadLatest()
+        }
 
-                Label {
-                    text: "Lunfa"
-                    font.pixelSize: 28
-                    font.bold: true
-                }
+        // Errors show for a few seconds at the bottom, then go.
+        Rectangle {
+            id: toast
+            property string message: ""
+            anchors { horizontalCenter: conversation.horizontalCenter; bottom: parent.bottom; bottomMargin: 80 }
+            width: Math.min(toastText.implicitWidth + 32, conversation.width - 48)
+            height: toastText.implicitHeight + 16
+            radius: 8
+            color: Theme.danger
+            opacity: message.length > 0 ? 0.95 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 150 } }
 
-                // Staging is Signal's test environment: say so loudly, so a test
-                // account is never mistaken for a real one.
-                Rectangle {
-                    visible: window.hub.server === "staging"
-                    color: "darkorange"
-                    radius: 4
-                    implicitWidth: stagingLabel.implicitWidth + 16
-                    implicitHeight: stagingLabel.implicitHeight + 6
-
-                    Label {
-                        id: stagingLabel
-                        anchors.centerIn: parent
-                        text: qsTr("STAGING")
-                        color: "white"
-                        font.bold: true
-                    }
-                }
-            }
-
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Unofficial Signal client. Not affiliated with Signal Messenger LLC.")
+            Text {
+                id: toastText
+                anchors.centerIn: parent
+                width: parent.width - 32
+                text: toast.message
+                color: "white"
                 wrapMode: Text.Wrap
-                opacity: 0.7
+                horizontalAlignment: Text.AlignHCenter
+                textFormat: Text.PlainText
+                font.pixelSize: Theme.fontBody
             }
 
-            GridLayout {
-                columns: 2
-                columnSpacing: 16
-                rowSpacing: 6
-
-                Label { text: qsTr("Version"); opacity: 0.7 }
-                Label { text: window.hub.version }
-
-                Label { text: qsTr("Backend"); opacity: 0.7 }
-                Label { text: window.hub.backend }
-
-                Label { text: qsTr("Servers"); opacity: 0.7 }
-                Label { text: window.hub.server.length > 0 ? window.hub.server : qsTr("none") }
-
-                Label { text: qsTr("Startup"); opacity: 0.7 }
-                Label { text: window.hub.startupState }
-
-                Label { text: qsTr("Accounts"); opacity: 0.7 }
-                Label { text: window.hub.accounts }
-
-                Label { text: qsTr("Last ping"); opacity: 0.7 }
-                Label { text: window.hub.lastPing }
+            Timer {
+                id: toastTimer
+                interval: 5000
+                onTriggered: toast.message = ""
             }
-
-            Button {
-                text: qsTr("Ping the core")
-                onClicked: window.hub.ping()
-            }
-
-            Label {
-                Layout.fillWidth: true
-                visible: window.hub.lastError.length > 0
-                text: window.hub.lastError
-                color: "firebrick"
-                wrapMode: Text.Wrap
-            }
-
-            Item { Layout.fillHeight: true }
         }
     }
 
+    Connections {
+        target: window.hub
+        function onErrorOccurred(requestId, message) {
+            toast.message = message
+            toastTimer.restart()
+        }
+    }
+
+    // "14:05" turns into "Yesterday" at midnight.
     Timer {
-        interval: 500
+        interval: 60000
+        repeat: true
+        running: true
+        onTriggered: window.hub.refreshTimes()
+    }
+
+    Timer {
+        interval: window.screenshotDelay
         running: window.screenshotPath.length > 0
         onTriggered: {
             const started = page.grabToImage(function (result) {

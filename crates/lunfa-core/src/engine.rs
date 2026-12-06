@@ -22,6 +22,11 @@ use crate::ids::RequestId;
 pub const COMMAND_QUEUE: usize = 64;
 /// How many events may wait for the UI or CLI before the core waits for them.
 pub const EVENT_QUEUE: usize = 256;
+/// The core thread's stack. Decrypting a message runs deep, generic futures (presage's
+/// and libsignal-service's); unoptimised in debug builds they overflowed the default
+/// 2 MiB on the first message received. vernam hit the same and uses the same size
+/// (`crates/backend/src/lib.rs`, `BACKEND_STACK`, rev 671cd81).
+pub const CORE_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Runs one command against a backend and returns its one answer.
 ///
@@ -348,6 +353,7 @@ impl Core {
         let thread_cancel = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("lunfa-core".to_owned())
+            .stack_size(CORE_STACK_BYTES)
             .spawn(move || {
                 let local = tokio::task::LocalSet::new();
                 local.block_on(

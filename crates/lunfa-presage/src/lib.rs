@@ -4,26 +4,53 @@
 //! core drives a [`PresageBackend`] on its own thread inside a tokio `LocalSet`, because
 //! presage's futures are `!Send`; faro does the same (`crates/faro-presage`, its D30/D39).
 //!
+//! Receiving starts by itself once an account is linked: the first time the core asks
+//! for an update ([`Backend::next_update`]), a task on the core's `LocalSet` opens the
+//! connection and keeps it open (`src/receive.rs`). Text messages come out as
+//! [`Update::MessageAdded`] plus [`Update::ChatUpdated`]; chat ids are described in
+//! `src/convert.rs`.
+//!
 //! M0 scope, and what is not done yet:
 //! - One account per server, in the slot [`ACCOUNT_SLOT`]. Several accounts come in M1.
+//! - Text only, in and out. Sending to groups, receipts, reactions, edits and
+//!   attachments come later; listing chats and history is C2.
+//! - No read state: chat rows carry `unread_count: 0`.
 //! - The account store is **plain SQLite, not encrypted**: the passphrase will come from
 //!   the OS keyring (M1). Until then, [`PresageBackend::link_device`] refuses production
 //!   servers, so no real account's keys are written to disk unencrypted.
 //! - presage sends its own user agent (`presage-rs-<version>`); Lunfa's own needs a
 //!   patch (`SPEC.md`, D2).
 
+mod convert;
+mod receive;
+
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use lunfa_core::{
     AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, Message, MessageId,
-    MessagePage, Server,
+    MessagePage, MessageStatus, Server, Update,
 };
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
+use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::model::identity::OnNewIdentity;
+use presage::proto::DataMessage;
 use presage::store::StateStore;
 use presage_store_sqlite::SqliteStore;
+use tokio::sync::{Mutex, mpsc, watch};
+
+use crate::convert::{Chat, Target};
+
+/// A linked account's presage manager.
+type Registered = Manager<SqliteStore, presage::manager::Registered>;
+
+/// How many updates may wait for the core before the receive loop waits.
+const UPDATE_QUEUE: usize = 1024;
+/// How long a send waits for the receive loop to catch up with queued messages.
+const SEND_CATCH_UP: Duration = Duration::from_secs(20);
 
 // Only here for its vendored-OpenSSL feature on Windows (see Cargo.toml).
 #[cfg(windows)]
@@ -35,10 +62,44 @@ pub const ACCOUNT_SLOT: &str = "acc-1";
 pub const STORE_FILE: &str = "presage.sqlite";
 
 /// The presage backend for one Signal server.
+///
+/// Must be driven inside a tokio `LocalSet` (as the core does): receiving runs as a
+/// local task.
 #[derive(Debug)]
 pub struct PresageBackend {
     server: Server,
     server_dir: PathBuf,
+    /// The linked account, once loaded; receiving runs while this is set.
+    live: RefCell<Option<Live>>,
+    /// The receive loop's end of the update queue (cloned into each loop).
+    updates_tx: mpsc::Sender<Update>,
+    /// The core's end. A tokio mutex, so [`Backend::next_update`] stays cancellation
+    /// safe: dropping a waiting `recv` loses nothing.
+    updates_rx: Mutex<mpsc::Receiver<Update>>,
+}
+
+/// A loaded account and its receive loop.
+struct Live {
+    manager: Registered,
+    me: Aci,
+    /// `true` while connected and caught up (see [`receive::run`]).
+    drained: watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the manager: it holds the account's keys.
+        f.debug_struct("Live")
+            .field("drained", &*self.drained.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl PresageBackend {
@@ -47,7 +108,65 @@ impl PresageBackend {
     /// a command needs it.
     #[must_use]
     pub fn new(server: Server, server_dir: PathBuf) -> Self {
-        Self { server, server_dir }
+        let (updates_tx, updates_rx) = mpsc::channel(UPDATE_QUEUE);
+        Self {
+            server,
+            server_dir,
+            live: RefCell::new(None),
+            updates_tx,
+            updates_rx: Mutex::new(updates_rx),
+        }
+    }
+
+    /// The linked account's manager and ACI, starting the receive loop the first time.
+    /// `None` if no account is linked. Cancellation safe: nothing is kept until the end.
+    async fn live(&self) -> Result<Option<(Registered, Aci, watch::Receiver<bool>)>, BackendError> {
+        if let Some(live) = self.live.borrow().as_ref() {
+            return Ok(Some((live.manager.clone(), live.me, live.drained.clone())));
+        }
+        let account = Self::account()?;
+        let path = self.store_path(&account);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let store = Self::open_store(&path).await?;
+        if !store.is_registered().await {
+            return Ok(None);
+        }
+        let manager = Box::pin(Manager::load_registered(store))
+            .await
+            .map_err(|err| BackendError::new(format!("could not load the account: {err}")))?;
+        let me = manager.registration_data().service_ids.aci();
+        let (drained_tx, drained) = watch::channel(false);
+        let task = tokio::task::spawn_local(receive::run(
+            manager.clone(),
+            account.clone(),
+            me,
+            self.updates_tx.clone(),
+            drained_tx,
+        ));
+        tracing::info!(%account, server = %self.server, "receiving");
+        let live = Live {
+            manager: manager.clone(),
+            me,
+            drained: drained.clone(),
+            task,
+        };
+        *self.live.borrow_mut() = Some(live);
+        Ok(Some((manager, me, drained)))
+    }
+
+    /// Checks the account is the one this backend holds and returns its manager.
+    async fn linked(
+        &self,
+        account: &AccountId,
+    ) -> Result<(Registered, Aci, watch::Receiver<bool>), BackendError> {
+        if *account != Self::account()? {
+            return Err(BackendError::not_found(format!("no account {account}")));
+        }
+        self.live()
+            .await?
+            .ok_or_else(|| BackendError::not_found(format!("{account} is not linked")))
     }
 
     fn account() -> Result<AccountId, BackendError> {
@@ -162,8 +281,8 @@ impl Backend for PresageBackend {
         }
     }
 
-    // Chats, messages and sending are the core team's M0 work (`m0-messages`). Until
-    // then they say so plainly instead of returning empty lists that look real.
+    // Listing chats and history from presage's store is task C2. Until then they say so
+    // plainly instead of returning empty lists that look real.
     async fn chats(&self, _account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
         Err(not_yet("listing chats"))
     }
@@ -180,12 +299,99 @@ impl Backend for PresageBackend {
 
     async fn send_text(
         &self,
-        _account: &AccountId,
-        _chat: &ChatId,
-        _text: &str,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
     ) -> Result<Message, BackendError> {
-        Err(not_yet("sending"))
+        let (manager, me, mut drained) = self.linked(account).await?;
+        let recipient: ServiceId = match convert::parse_chat(chat) {
+            Some(Target::NoteToSelf) => me.into(),
+            Some(Target::Direct(person)) => person,
+            Some(Target::Group(_)) => {
+                return Err(BackendError::unsupported(
+                    "sending to groups on presage is not built yet",
+                ));
+            }
+            None => return Err(BackendError::not_found(format!("no chat {chat}"))),
+        };
+        // presage advises sending only after the queued messages are in, so sessions and
+        // keys are current. Do not wait forever: the send itself reports a dead network.
+        if tokio::time::timeout(SEND_CATCH_UP, drained.wait_for(|caught_up| *caught_up))
+            .await
+            .is_err()
+        {
+            tracing::warn!(%account, "sending before catching up with queued messages");
+        }
+
+        let sent_at_ms = now_ms()?;
+        let message = DataMessage {
+            body: Some(text.to_owned()),
+            timestamp: Some(sent_at_ms),
+            ..Default::default()
+        };
+        let mut sender = manager.clone();
+        Box::pin(sender.send_message(recipient, message, sent_at_ms))
+            .await
+            .map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
+        tracing::info!(%account, %chat, "sent a message");
+
+        let target = if recipient == ServiceId::from(me) {
+            Chat::NoteToSelf
+        } else {
+            Chat::Direct(recipient)
+        };
+        let id = convert::message_id(sent_at_ms, &me.into())
+            .ok_or_else(|| BackendError::new("could not build the message id (a bug)"))?;
+        let message = Message {
+            id,
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms,
+            status: Some(MessageStatus::Sent),
+        };
+        let row = ChatSummary {
+            id: chat.clone(),
+            kind: target.kind(),
+            title: receive::chat_title(&manager, &target).await,
+            last_message_preview: Some(convert::preview(text)),
+            last_activity_ms: sent_at_ms,
+            unread_count: 0,
+        };
+        // The chat list follows; never wait here, the core is the one reading.
+        if self
+            .updates_tx
+            .try_send(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            })
+            .is_err()
+        {
+            tracing::warn!(%account, "dropped a chat update: the update queue is full");
+        }
+        Ok(message)
     }
+
+    async fn next_update(&self) -> Update {
+        if let Err(err) = self.live().await {
+            tracing::warn!(error = %err, "could not start receiving");
+        }
+        let mut updates = self.updates_rx.lock().await;
+        match updates.recv().await {
+            Some(update) => update,
+            // Never: this backend holds a sender. Nothing more will come.
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn now_ms() -> Result<u64, BackendError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .ok_or_else(|| BackendError::new("the system clock is before 1970"))
 }
 
 fn not_yet(what: &str) -> BackendError {
@@ -246,6 +452,29 @@ mod tests {
         assert!(err.message.contains("not encrypted"), "{err}");
         assert!(urls.is_empty());
         assert!(!b.store_path(&PresageBackend::account().unwrap()).exists());
+    }
+
+    #[test]
+    fn with_no_account_nothing_is_received_and_no_store_is_created() {
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_millis(50), b.next_update()).await;
+            assert!(waited.is_err(), "nothing can arrive without an account");
+        });
+        assert!(!b.store_path(&PresageBackend::account().unwrap()).exists());
+    }
+
+    #[test]
+    fn sending_without_a_linked_account_is_not_found() {
+        let (_root, b) = backend(Server::Staging);
+        let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
+        let err =
+            block_on(b.send_text(&PresageBackend::account().unwrap(), &chat, "x")).unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+        let other = AccountId::try_from("acc-2").unwrap();
+        let err = block_on(b.send_text(&other, &chat, "x")).unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
     }
 
     #[test]

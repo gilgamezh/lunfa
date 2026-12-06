@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
-    ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS, RequestId,
-    SEND_ALLOW_LIST_ENV, SendAllowList, Server, registry,
+    AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
+    RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, registry,
 };
 use lunfa_presage::PresageBackend;
 use tokio::sync::mpsc;
@@ -80,6 +80,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print messages as they arrive, one per line: chat, sender, text. Stops on Ctrl-C,
+    /// or after --seconds.
+    Receive {
+        /// Stop after this many seconds instead of running until interrupted.
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Send a text message. The chat must be on the send allow-list (--allow-send).
+    Send {
+        /// The chat to send to, for example `note-to-self`.
+        #[arg(long, value_parser = parse_chat)]
+        chat: ChatId,
+        /// From which account; needed only when several are linked.
+        #[arg(long, value_parser = parse_account)]
+        account: Option<AccountId>,
+        /// The text.
+        text: String,
+    },
     /// Read commands as JSON lines on stdin and print events as JSON lines on stdout.
     ///
     /// Each command is answered before the next line is read, so the output order is
@@ -89,6 +107,10 @@ enum Cmd {
 
 fn parse_chat(text: &str) -> Result<ChatId, lunfa_core::InvalidId> {
     ChatId::try_from(text)
+}
+
+fn parse_account(text: &str) -> Result<AccountId, lunfa_core::InvalidAccountId> {
+    AccountId::try_from(text)
 }
 
 fn main() -> Result<()> {
@@ -103,18 +125,35 @@ fn main() -> Result<()> {
             timeout,
         } => link(&cli.opts, &mut out, device_name, timeout),
         Cmd::Commands { json } => commands(&mut out, json),
+        Cmd::Receive { seconds } => receive(&cli.opts, &mut out, seconds),
+        Cmd::Send {
+            chat,
+            account,
+            text,
+        } => send(&cli.opts, &mut out, chat, account, text),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
 
-/// Logs go to stderr, so stdout stays clean JSON. Filter with `LUNFA_LOG`.
+/// Logs go to stderr, so stdout stays clean JSON. Filter with `LUNFA_LOG`. Libraries
+/// log at `info` and above only, whatever `LUNFA_LOG` says: some log message text below
+/// that ([`lunfa_core::logging`]).
 fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(
+            lunfa_core::logging::may_log,
+        ))
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stderr)
+                .with_ansi(io::IsTerminal::is_terminal(&io::stderr())),
+        )
         .init();
 }
 
@@ -232,6 +271,107 @@ fn commands(out: &mut impl Write, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()> {
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    // Make sure an account is linked, so this does not wait forever on nothing.
+    let accounts = client.request(
+        Command::ListAccounts {
+            request_id: RequestId(1),
+        },
+        |_| Ok(()),
+    )?;
+    match accounts {
+        Event::Accounts { accounts, .. } if accounts.is_empty() => {
+            bail!("no account is linked; run `lunfa-cli link` first")
+        }
+        Event::Accounts { .. } => {}
+        Event::Error { message, .. } => bail!("{message}"),
+        other => bail!("the core answered list_accounts with {:?}", other.kind()),
+    }
+    // To stop after a while, queue a ping then; its answer ends the loop below.
+    const STOP: RequestId = RequestId(u64::MAX);
+    if let Some(seconds) = seconds {
+        let sender = client.sender.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            // If the core is gone, the loop below has ended already.
+            let _ = sender.submit_blocking(Command::Ping { request_id: STOP });
+        });
+    }
+    loop {
+        let event = client.next_event()?;
+        match event {
+            Event::MessageAdded { message, .. } => {
+                let from = if message.from_me {
+                    "me"
+                } else {
+                    message.sender_name.as_deref().unwrap_or("?")
+                };
+                writeln!(out, "{}\t{from}\t{}", message.chat, message.text)?;
+                out.flush().context("could not write to stdout")?;
+            }
+            Event::Pong { request_id } if request_id == STOP => break,
+            _ => {}
+        }
+    }
+    client.finish()
+}
+
+fn send(
+    opts: &Opts,
+    out: &mut impl Write,
+    chat: ChatId,
+    account: Option<AccountId>,
+    text: String,
+) -> Result<()> {
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    let account = match account {
+        Some(account) => account,
+        None => only_account(&mut client)?,
+    };
+    let answer = client.request(
+        Command::SendText {
+            request_id: RequestId(2),
+            account,
+            chat,
+            text,
+        },
+        |_| Ok(()),
+    )?;
+    client.finish()?;
+    match answer {
+        Event::MessageSent { message, .. } => {
+            writeln!(out, "sent: {}", message.id)?;
+            Ok(())
+        }
+        Event::Error { code, message, .. } => bail!("{message} ({})", <&str>::from(code)),
+        other => bail!("the core answered send_text with {:?}", other.kind()),
+    }
+}
+
+/// The one linked account, or an error saying to pick one.
+fn only_account(client: &mut Client) -> Result<AccountId> {
+    let answer = client.request(
+        Command::ListAccounts {
+            request_id: RequestId(1),
+        },
+        |_| Ok(()),
+    )?;
+    let Event::Accounts { accounts, .. } = answer else {
+        if let Event::Error { message, .. } = answer {
+            bail!("{message}");
+        }
+        bail!("the core answered list_accounts with {:?}", answer.kind());
+    };
+    match accounts.as_slice() {
+        [] => bail!("no account is linked; run `lunfa-cli link` first"),
+        [only] => Ok(only.id.clone()),
+        _ => bail!("several accounts are linked; pick one with --account"),
+    }
 }
 
 fn session(opts: &Opts, input: impl BufRead, out: &mut impl Write) -> Result<()> {

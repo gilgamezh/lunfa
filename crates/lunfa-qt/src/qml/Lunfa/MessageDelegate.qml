@@ -20,7 +20,7 @@ Item {
     property real sideMargin: 16
     readonly property real viewWidth: width - 2 * sideMargin
 
-    readonly property real topGap: grouped ? 2 : 8
+    readonly property real topGap: grouped ? 2 : 6
     readonly property real maxBubble: Math.min(Theme.bubbleMaxWidth, viewWidth * 0.72)
 
     implicitHeight: column.implicitHeight + topGap

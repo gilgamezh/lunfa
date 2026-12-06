@@ -112,7 +112,9 @@ fn first_event_is_the_pushed_startup_state() {
 
 #[test]
 fn every_registry_command_gets_exactly_its_reply() {
-    let (core, mut events) = Core::spawn(FakeBackend::new).unwrap();
+    // The examples use the demo account; the static demo pushes nothing on its own
+    // except the chat row after send_text, which is checked below.
+    let (core, mut events) = Core::spawn(FakeBackend::demo_static).unwrap();
     let sender = core.sender();
     let _startup = events.blocking_recv().unwrap();
 
@@ -120,8 +122,10 @@ fn every_registry_command_gets_exactly_its_reply() {
         let id = RequestId(u64::try_from(n).unwrap() + 100);
         sender.submit_blocking(info.kind.example(id)).unwrap();
         let mut answer = events.blocking_recv().unwrap();
-        while let Event::LinkUrl { for_request, .. } = answer {
-            assert_eq!(for_request, id, "progress names its command");
+        while answer.request_id().is_none() {
+            if let Event::LinkUrl { for_request, .. } = &answer {
+                assert_eq!(*for_request, id, "progress names its command");
+            }
             answer = events.blocking_recv().unwrap();
         }
         assert_eq!(answer.request_id(), Some(id), "{}", info.name);
@@ -135,11 +139,43 @@ fn every_registry_command_gets_exactly_its_reply() {
     }
     drop(sender);
     core.finish().unwrap();
+    while let Some(extra) = events.blocking_recv() {
+        assert!(
+            matches!(extra, Event::ChatUpdated { .. }),
+            "only pushed chat rows may follow the answers: {extra:?}"
+        );
+    }
+}
+
+#[test]
+fn backend_updates_are_pushed_without_a_request() {
+    let (core, mut events) = Core::spawn(FakeBackend::demo).unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    core.sender()
+        .submit_blocking(Command::SendText {
+            request_id: RequestId(1),
+            account: AccountId::try_from(lunfa_core::DEMO_ACCOUNT).unwrap(),
+            chat: lunfa_core::ChatId::try_from("chat-martin").unwrap(),
+            text: "dale".into(),
+        })
+        .unwrap();
+    let mut seen = Vec::new();
+    while seen.len() < 4 {
+        let event = events.blocking_recv().unwrap();
+        seen.push(event.kind());
+    }
+    use lunfa_core::EventKind as K;
     assert_eq!(
-        events.blocking_recv(),
-        None,
-        "no extra events after the answers"
+        seen,
+        [
+            K::MessageSent,
+            K::ChatUpdated,
+            K::MessageUpdated,
+            K::MessageUpdated
+        ],
+        "answer, the chat row, then delivered and read"
     );
+    core.shutdown().unwrap();
 }
 
 #[test]
@@ -195,10 +231,10 @@ fn a_full_queue_says_busy_instead_of_blocking() {
     // Nobody reads events, so the core stalls and the command queue fills up.
     let mut busy = None;
     for i in 0..10_000 {
-        if let Err(event) = sender.try_submit(Command::Ping {
+        if let Err(err) = sender.try_submit(Command::Ping {
             request_id: RequestId(i),
         }) {
-            busy = Some(event);
+            busy = Some(err.into_event());
             break;
         }
     }
@@ -223,7 +259,8 @@ fn after_shutdown_submits_say_unavailable() {
         .try_submit(Command::Ping {
             request_id: RequestId(1),
         })
-        .unwrap_err();
+        .unwrap_err()
+        .into_event();
     assert!(
         matches!(
             err,

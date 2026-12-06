@@ -15,7 +15,10 @@
 use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
-use lunfa_core::{AccountId, AccountSummary, Backend, BackendError, Server};
+use lunfa_core::{
+    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, Message, MessageId,
+    MessagePage, Server,
+};
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::model::identity::OnNewIdentity;
@@ -158,6 +161,37 @@ impl Backend for PresageBackend {
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
         }
     }
+
+    // Chats, messages and sending are the core team's M0 work (`m0-messages`). Until
+    // then they say so plainly instead of returning empty lists that look real.
+    async fn chats(&self, _account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        Err(not_yet("listing chats"))
+    }
+
+    async fn messages(
+        &self,
+        _account: &AccountId,
+        _chat: &ChatId,
+        _before: Option<&MessageId>,
+        _limit: u32,
+    ) -> Result<MessagePage, BackendError> {
+        Err(not_yet("loading messages"))
+    }
+
+    async fn send_text(
+        &self,
+        _account: &AccountId,
+        _chat: &ChatId,
+        _text: &str,
+    ) -> Result<Message, BackendError> {
+        Err(not_yet("sending"))
+    }
+}
+
+fn not_yet(what: &str) -> BackendError {
+    BackendError::unsupported(format!(
+        "{what} on presage is not built yet; try --backend demo"
+    ))
 }
 
 #[cfg(test)]

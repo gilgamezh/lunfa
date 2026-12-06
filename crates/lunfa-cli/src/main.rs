@@ -37,7 +37,7 @@ struct Opts {
     /// release builds.
     #[arg(long, global = true, value_name = "staging|production", default_value_t = Server::default_for_build())]
     servers: Server,
-    /// Which backend runs the commands. `fake` never talks to Signal (tests, scripts).
+    /// Which backend runs the commands. `fake` and `demo` never talk to Signal.
     #[arg(long, global = true, value_enum, default_value_t = BackendChoice::Presage)]
     backend: BackendChoice,
     /// Where Lunfa keeps its data. Defaults to LUNFA_DATA_DIR, then the platform's data
@@ -50,8 +50,10 @@ struct Opts {
 enum BackendChoice {
     /// Signal, through presage.
     Presage,
-    /// No network: an in-memory stand-in.
+    /// No network, no data: an empty in-memory stand-in (tests).
     Fake,
+    /// No network: believable chats, and messages that arrive on their own.
+    Demo,
 }
 
 #[derive(Debug, Subcommand)]
@@ -242,6 +244,7 @@ impl Client {
     fn start(opts: &Opts) -> Result<Self> {
         let (core, events) = match opts.backend {
             BackendChoice::Fake => Core::spawn(FakeBackend::new),
+            BackendChoice::Demo => Core::spawn(FakeBackend::demo),
             BackendChoice::Presage => {
                 let root = lunfa_core::storage::data_root(opts.data_dir.as_deref())?;
                 let dir = lunfa_core::storage::open_server_dir(&root, opts.servers)?;
@@ -272,8 +275,8 @@ impl Client {
         mut on_event: impl FnMut(&Event) -> Result<()>,
     ) -> Result<Event> {
         let id = command.request_id();
-        if let Err(error_event) = self.sender.submit_blocking(command) {
-            return Ok(error_event);
+        if let Err(err) = self.sender.submit_blocking(command) {
+            return Ok(err.into_event());
         }
         loop {
             let event = self.next_event()?;

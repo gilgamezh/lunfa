@@ -23,6 +23,9 @@ run: ## Run the desktop app
 run-dev: ## Run the app, loading QML from disk (edit QML without rebuilding)
 	LUNFA_QML_DIR=crates/lunfa-qt/src/qml $(CARGO) run --locked --package lunfa-qt --bin lunfa
 
+run-demo: ## Run the app on demo data (no network), QML from disk: the UI team's loop
+	LUNFA_QML_DIR=crates/lunfa-qt/src/qml $(CARGO) run --locked --package lunfa-qt --bin lunfa -- --backend demo
+
 cli: ## Run lunfa-cli: make cli ARGS="info"
 	@$(CARGO) run --quiet --locked --package lunfa-cli -- $(ARGS)
 

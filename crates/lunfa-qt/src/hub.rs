@@ -146,6 +146,13 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            // Chats and messages: the UI team's first task draws these.
+            Event::Chats { .. }
+            | Event::Messages { .. }
+            | Event::MessageSent { .. }
+            | Event::MessageAdded { .. }
+            | Event::MessageUpdated { .. }
+            | Event::ChatUpdated { .. } => {}
             Event::StartupState { state, .. } => {
                 let state = state.as_str().to_owned();
                 if self.startup_state != state {
@@ -183,8 +190,8 @@ impl UiHub {
     }
 
     fn submit(&mut self, command: Command) {
-        if let Err(event) = self.commands.try_submit(command) {
-            self.apply(event);
+        if let Err(err) = self.commands.try_submit(command) {
+            self.apply(err.into_event());
         }
     }
 

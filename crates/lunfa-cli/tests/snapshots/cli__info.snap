@@ -4,6 +4,6 @@ assertion_line: 64
 expression: "run(&[\"info\", \"--backend\", \"fake\"], \"\")"
 ---
 lunfa-cli 0.1.0
-core 0.1.0, protocol 2
+core 0.1.0, protocol 3
 backend: fake (no Signal connection)
 servers: none

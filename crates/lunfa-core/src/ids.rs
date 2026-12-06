@@ -50,6 +50,16 @@ impl AccountId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// For ids written in Lunfa's own source (demo data, examples). A test checks every
+    /// such constant; a bad one trips the debug assertion.
+    pub(crate) fn new_unchecked(value: &str) -> Self {
+        debug_assert!(
+            Self::try_from(value).is_ok(),
+            "bad built-in account id {value:?}"
+        );
+        Self(value.to_owned())
+    }
 }
 
 impl TryFrom<&str> for AccountId {

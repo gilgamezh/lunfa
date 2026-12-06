@@ -1,13 +1,13 @@
 ---
 source: crates/lunfa-cli/tests/cli.rs
-assertion_line: 161
+assertion_line: 169
 expression: "run(&[\"session\", \"--backend\", \"fake\"], input)"
 ---
 {"type":"startup_state","request_id":null,"state":"ready"}
 {"type":"pong","request_id":1}
-{"type":"info","request_id":2,"core_version":"0.1.0","api_version":2,"backend":"fake (no Signal connection)","server":null}
+{"type":"info","request_id":2,"core_version":"0.1.0","api_version":3,"backend":"fake (no Signal connection)","server":null}
 {"type":"accounts","request_id":3,"accounts":[]}
-{"type":"error","request_id":4,"code":"invalid_command","message":"not a valid command: unknown variant `fly`, expected one of `ping`, `get_info`, `get_startup_state`, `list_accounts`, `link_device` at line 1 column 13"}
+{"type":"error","request_id":4,"code":"invalid_command","message":"not a valid command: unknown variant `fly`, expected one of `ping`, `get_info`, `get_startup_state`, `list_accounts`, `link_device`, `list_chats`, `load_messages`, `send_text` at line 1 column 13"}
 {"type":"error","request_id":null,"code":"invalid_command","message":"not a valid command: expected ident at line 1 column 2"}
 {"type":"error","request_id":5,"code":"invalid_command","message":"not a valid command: unknown field `extra`, expected `request_id`"}
 {"type":"startup_state","request_id":6,"state":"ready"}

@@ -13,6 +13,9 @@ futures = "0.3.31"
 lunfa-core.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true
+# One read-only query on presage's store: its traits cannot list threads (history.rs).
+# The same sqlx presage-store-sqlite uses; no features of its own.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true

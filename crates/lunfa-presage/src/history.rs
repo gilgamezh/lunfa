@@ -1,0 +1,461 @@
+//! Chats and history from presage's store, and how a text becomes a [`Message`] and a
+//! chat-list row.
+//!
+//! presage's store traits can read one thread's messages but cannot list threads, and
+//! its contact list holds only people synced from the phone, so a chat with anyone else
+//! would be missing. [`threads`] therefore reads the store's `threads` table directly,
+//! with one read-only query. That ties this file to presage-store-sqlite's schema at the
+//! pinned rev (`migrations/20250112201436_init.sql`); the tests here build a real store
+//! with presage's own code, so a schema change on a presage bump fails them.
+//!
+//! Paging walks back by the store's message key (the envelope timestamp, unique within a
+//! thread), so every message comes out exactly once.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus};
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
+use presage::store::{ContentsStore as _, MessagesQueryParams, Thread};
+use presage_store_sqlite::SqliteStore;
+use sqlx::Connection as _;
+use sqlx::Row as _;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+use crate::convert::{self, Chat, Text};
+
+/// How many stored contents one query reads while looking for texts.
+const SCAN_CHUNK: u64 = 100;
+/// The newest key the store can hold (its timestamps are SQLite integers).
+const NEWEST: u64 = 9_223_372_036_854_775_807;
+
+/// Every thread with at least one stored message.
+///
+/// # Errors
+///
+/// [`BackendError`] if the store cannot be read.
+pub(crate) async fn threads(store_path: &Path) -> Result<Vec<Thread>, BackendError> {
+    let failed = |err: sqlx::Error| BackendError::new(format!("could not list chats: {err}"));
+    // Not created if missing, and only read; presage owns the file and its writes.
+    let options = SqliteConnectOptions::new()
+        .filename(store_path)
+        .create_if_missing(false);
+    let mut db = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(failed)?;
+    // presage stores a person's UUID with sqlx's encoding (16 bytes); the cast also
+    // reads it if an older store wrote text.
+    let rows = sqlx::query(
+        "SELECT CAST(recipient_id AS BLOB) AS person, group_master_key AS grp FROM threads t \
+         WHERE EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.id)",
+    )
+    .fetch_all(&mut db)
+    .await
+    .map_err(failed)?;
+    if let Err(err) = db.close().await {
+        tracing::debug!(error = %err, "closing the chat-list connection failed");
+    }
+
+    let mut found = Vec::with_capacity(rows.len());
+    let mut unreadable = 0_usize;
+    for row in rows {
+        let person: Option<Vec<u8>> = row.try_get("person").map_err(failed)?;
+        let group: Option<Vec<u8>> = row.try_get("grp").map_err(failed)?;
+        match thread_from_row(person.as_deref(), group.as_deref()) {
+            Some(thread) => found.push(thread),
+            None => unreadable += 1,
+        }
+    }
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "skipped threads the store holds in an unknown form"
+        );
+    }
+    Ok(found)
+}
+
+fn thread_from_row(person: Option<&[u8]>, group: Option<&[u8]>) -> Option<Thread> {
+    match (person, group) {
+        (Some(uuid), None) => {
+            let aci = match <[u8; 16]>::try_from(uuid) {
+                Ok(bytes) => Aci::from_uuid_bytes(bytes),
+                Err(_) => Aci::parse_from_service_id_string(std::str::from_utf8(uuid).ok()?)?,
+            };
+            Some(Thread::Contact(aci.into()))
+        }
+        (None, Some(key)) => Some(Thread::Group(GroupMasterKeyBytes::try_from(key).ok()?)),
+        _ => None,
+    }
+}
+
+/// The master keys of the groups that have stored messages.
+pub(crate) fn group_keys(threads: &[Thread]) -> impl Iterator<Item = GroupMasterKeyBytes> + '_ {
+    threads.iter().filter_map(|thread| match thread {
+        Thread::Group(key) => Some(*key),
+        Thread::Contact(_) => None,
+    })
+}
+
+/// Up to `want` texts of a thread sent before `before` (or the newest), oldest first,
+/// and whether older texts exist. Contents that hold no text are skipped.
+///
+/// # Errors
+///
+/// [`BackendError`] if the store cannot be read.
+pub(crate) async fn texts_before(
+    store: &SqliteStore,
+    thread: &Thread,
+    me: Aci,
+    before: Option<u64>,
+    want: usize,
+) -> Result<(Vec<Text>, bool), BackendError> {
+    let failed = |err| BackendError::new(format!("could not read messages: {err}"));
+    let mut texts = Vec::with_capacity(want.saturating_add(1));
+    let mut end = before.unwrap_or(NEWEST);
+    loop {
+        let query = MessagesQueryParams::from(..end).limit(SCAN_CHUNK);
+        let rows = store.messages(thread, query).await.map_err(failed)?;
+        let mut read = 0_u64;
+        let mut oldest = None;
+        for content in rows {
+            let content = content.map_err(failed)?;
+            read += 1;
+            oldest = convert::store_time(&content).or(oldest);
+            if let Some(text) = convert::text(&content, me) {
+                texts.push(text);
+                if texts.len() > want {
+                    texts.truncate(want);
+                    texts.reverse();
+                    return Ok((texts, true));
+                }
+            }
+        }
+        match oldest {
+            Some(time) if read == SCAN_CHUNK && time < end => end = time,
+            _ => break,
+        }
+    }
+    texts.reverse();
+    Ok((texts, false))
+}
+
+/// The newest text of every chat that has one, newest chat first.
+///
+/// Chats whose stored contents hold no text (a group with only membership changes, a
+/// session reset) are left out until Lunfa shows more than text.
+///
+/// # Errors
+///
+/// [`BackendError`] if the store cannot be read.
+pub(crate) async fn newest_texts(
+    store: &SqliteStore,
+    store_path: &Path,
+    me: Aci,
+) -> Result<Vec<(Chat, Text)>, BackendError> {
+    let mut chats = Vec::new();
+    for thread in threads(store_path).await? {
+        let (mut newest, _) = texts_before(store, &thread, me, None, 1).await?;
+        if let Some(text) = newest.pop() {
+            chats.push((convert::chat_of_thread(&thread, me), text));
+        }
+    }
+    chats.sort_by_key(|(_, text)| std::cmp::Reverse(text.sent_at_ms));
+    Ok(chats)
+}
+
+/// Names already looked up, so a page from one sender reads the store once.
+#[derive(Debug, Default)]
+pub(crate) struct Names(HashMap<ServiceId, String>);
+
+impl Names {
+    async fn of(&mut self, store: &SqliteStore, person: &ServiceId) -> String {
+        if let Some(name) = self.0.get(person) {
+            return name.clone();
+        }
+        let name = person_name(store, person)
+            .await
+            .unwrap_or_else(|| "Unknown".to_owned());
+        self.0.insert(*person, name.clone());
+        name
+    }
+}
+
+/// A text as the UI sees it. `None` if its ids cannot be built (a bug; logged).
+pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) -> Option<Message> {
+    let (Some(id), Some(chat)) = (text.id(), text.chat.id()) else {
+        tracing::warn!("skipped a message whose id could not be built (a bug)");
+        return None;
+    };
+    let sender_name = match text.from_me {
+        true => None,
+        false => Some(names.of(store, &text.author).await),
+    };
+    Some(Message {
+        id,
+        chat,
+        from_me: text.from_me,
+        sender_name,
+        text: text.body,
+        sent_at_ms: text.sent_at_ms,
+        // No receipts yet: our own messages stay "sent".
+        status: text.from_me.then_some(MessageStatus::Sent),
+    })
+}
+
+/// A chat-list row for a chat whose newest text is `newest`.
+pub(crate) async fn chat_row(
+    store: &SqliteStore,
+    chat: &Chat,
+    newest: &Text,
+) -> Option<ChatSummary> {
+    Some(ChatSummary {
+        id: chat.id()?,
+        kind: chat.kind(),
+        title: chat_title(store, chat).await,
+        last_message_preview: Some(convert::preview(&newest.body)),
+        last_activity_ms: newest.sent_at_ms,
+        // Lunfa keeps no read state yet (R1, mark_read).
+        unread_count: 0,
+    })
+}
+
+/// The name to show for a chat.
+pub(crate) async fn chat_title(store: &SqliteStore, chat: &Chat) -> String {
+    match chat {
+        Chat::NoteToSelf => "Note to Self".to_owned(),
+        Chat::Direct(person) => person_name(store, person)
+            .await
+            .unwrap_or_else(|| "Unknown".to_owned()),
+        Chat::Group(key) => match store.group(*key).await {
+            Ok(Some(group)) => {
+                convert::display_name(&group.title).unwrap_or_else(|| "Unnamed group".to_owned())
+            }
+            Ok(None) => "Unknown group".to_owned(),
+            Err(error) => {
+                tracing::warn!(%error, "could not read a group from the store");
+                "Unknown group".to_owned()
+            }
+        },
+    }
+}
+
+/// A contact's name from presage's store (synced from the phone), if it has a usable one.
+async fn person_name(store: &SqliteStore, person: &ServiceId) -> Option<String> {
+    match store.contact_by_id(person).await {
+        Ok(contact) => contact.and_then(|c| convert::display_name(&c.name)),
+        Err(error) => {
+            tracing::warn!(%error, "could not read a contact from the store");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use presage::libsignal_service::content::ContentBody;
+    use presage::proto::{DataMessage, NullMessage};
+
+    use super::*;
+    use crate::PresageBackend;
+    use crate::convert::tests::{ME, THEM, aci, content, content_to, data, sent_sync};
+
+    async fn store() -> (tempfile::TempDir, std::path::PathBuf, SqliteStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presage.sqlite");
+        let store = PresageBackend::open_store(&path).await.unwrap();
+        (dir, path, store)
+    }
+
+    fn rt<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn other() -> Aci {
+        aci("0d4ee1f2-37c3-4a3b-8e7e-5b8a2b1c0f99")
+    }
+
+    #[test]
+    fn paging_walks_back_through_history_without_gaps() {
+        rt(async {
+            let (_dir, _path, store) = store().await;
+            let them = Thread::Contact(aci(THEM).into());
+            // 300 contents, texts both ways and a non-text one every 7th: several scan
+            // chunks, so the walk crosses chunk edges.
+            let mut expected = Vec::new();
+            for i in 1..=300_u64 {
+                let at = 1_000 + i;
+                let c = if i % 7 == 0 {
+                    let mut c =
+                        content(aci(THEM), ContentBody::NullMessage(NullMessage::default()));
+                    c.metadata.client_timestamp =
+                        (std::time::UNIX_EPOCH + std::time::Duration::from_millis(at)).into();
+                    c
+                } else if i % 2 == 0 {
+                    content_to(
+                        aci(ME),
+                        aci(THEM),
+                        ContentBody::DataMessage(data("out", at)),
+                    )
+                } else {
+                    content(aci(THEM), ContentBody::DataMessage(data("in", at)))
+                };
+                if i % 7 != 0 {
+                    expected.push(at);
+                }
+                store.save_message(&them, c).await.unwrap();
+            }
+
+            for page in [1_usize, 7, 50, 100, 101, 500] {
+                let mut seen = Vec::new();
+                let mut before = None;
+                loop {
+                    let (texts, more) = texts_before(&store, &them, aci(ME), before, page)
+                        .await
+                        .unwrap();
+                    assert!(texts.len() <= page);
+                    assert!(
+                        texts.windows(2).all(|w| w[0].sent_at_ms < w[1].sent_at_ms),
+                        "oldest first"
+                    );
+                    let first = texts.first().map(|t| t.sent_at_ms);
+                    seen.splice(0..0, texts.iter().map(|t| t.sent_at_ms));
+                    if !more {
+                        break;
+                    }
+                    before = first;
+                }
+                assert_eq!(seen, expected, "page size {page}");
+                let unique: HashSet<_> = seen.iter().collect();
+                assert_eq!(unique.len(), seen.len());
+            }
+        });
+    }
+
+    #[test]
+    fn chats_are_listed_from_the_store_newest_first_strangers_included() {
+        rt(async {
+            let (_dir, path, store) = store().await;
+            let me = aci(ME);
+            // Nobody is in the contact list: presage only learns contacts from the phone.
+            let them = Thread::Contact(aci(THEM).into());
+            let stranger = Thread::Contact(other().into());
+            let note = Thread::Contact(me.into());
+            let key = [5_u8; 32];
+            let group = Thread::Group(key);
+            let mut in_group = data("grupo", 30);
+            in_group.group_v2 = Some(presage::proto::GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision: Some(1),
+                ..Default::default()
+            });
+            store
+                .save_message(
+                    &them,
+                    content(aci(THEM), ContentBody::DataMessage(data("a", 10))),
+                )
+                .await
+                .unwrap();
+            store
+                .save_message(
+                    &stranger,
+                    content(other(), ContentBody::DataMessage(data("b", 40))),
+                )
+                .await
+                .unwrap();
+            store
+                .save_message(&note, content(me, sent_sync(Some(me), data("c", 20))))
+                .await
+                .unwrap();
+            store
+                .save_message(
+                    &group,
+                    content(aci(THEM), ContentBody::DataMessage(in_group)),
+                )
+                .await
+                .unwrap();
+            // A chat with no text at all is left out.
+            let quiet = Thread::Contact(aci("7e57e57e-0000-4000-8000-000000000001").into());
+            store
+                .save_message(
+                    &quiet,
+                    content(aci(THEM), ContentBody::NullMessage(NullMessage::default())),
+                )
+                .await
+                .unwrap();
+
+            let found = threads(&path).await.unwrap();
+            assert_eq!(found.len(), 5, "every thread with a stored content");
+            assert_eq!(group_keys(&found).collect::<Vec<_>>(), vec![key]);
+
+            let chats = newest_texts(&store, &path, me).await.unwrap();
+            let order: Vec<_> = chats.iter().map(|(chat, _)| *chat).collect();
+            assert_eq!(
+                order,
+                vec![
+                    Chat::Direct(other().into()),
+                    Chat::Group(key),
+                    Chat::NoteToSelf,
+                    Chat::Direct(aci(THEM).into()),
+                ]
+            );
+            let (chat, newest) = &chats[2];
+            let row = chat_row(&store, chat, newest).await.unwrap();
+            assert_eq!(row.id.as_str(), "note-to-self");
+            assert_eq!(row.title, "Note to Self");
+            assert_eq!(row.last_message_preview.as_deref(), Some("c"));
+            let stranger_row = chat_row(&store, &chats[0].0, &chats[0].1).await.unwrap();
+            assert_eq!(stranger_row.title, "Unknown");
+        });
+    }
+
+    #[test]
+    fn a_missing_store_lists_nothing_and_creates_nothing() {
+        rt(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("presage.sqlite");
+            assert!(threads(&path).await.is_err());
+            assert!(!path.exists());
+        });
+    }
+
+    #[test]
+    fn messages_carry_names_and_status() {
+        rt(async {
+            let (_dir, _path, store) = store().await;
+            let mut names = Names::default();
+            let incoming = convert::text(
+                &content(aci(THEM), ContentBody::DataMessage(data("hola", 5))),
+                aci(ME),
+            )
+            .unwrap();
+            let m = message(&store, &mut names, incoming).await.unwrap();
+            assert_eq!(m.sender_name.as_deref(), Some("Unknown"));
+            assert_eq!(m.status, None);
+            let outgoing = convert::text(
+                &content_to(
+                    aci(ME),
+                    aci(THEM),
+                    ContentBody::DataMessage(DataMessage {
+                        body: Some("yo".into()),
+                        timestamp: Some(6),
+                        ..Default::default()
+                    }),
+                ),
+                aci(ME),
+            )
+            .unwrap();
+            let m = message(&store, &mut names, outgoing).await.unwrap();
+            assert_eq!(m.sender_name, None);
+            assert_eq!(m.status, Some(MessageStatus::Sent));
+            assert_eq!(m.chat.as_str(), format!("aci:{THEM}"));
+        });
+    }
+}

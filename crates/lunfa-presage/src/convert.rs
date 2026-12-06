@@ -21,6 +21,7 @@ use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::sync_message;
 use presage::proto::{DataMessage, GroupContextV2};
+use presage::store::Thread;
 
 /// The id of Note to Self in every account.
 pub(crate) const NOTE_TO_SELF: &str = "note-to-self";
@@ -148,7 +149,9 @@ pub(crate) struct Text {
     pub(crate) from_me: bool,
     /// The text.
     pub(crate) body: String,
-    /// When the author sent it (ms since the epoch, their clock).
+    /// When the author sent it (ms since the epoch, their clock). This is the envelope's
+    /// timestamp, which is also the key presage's store files the message under, so a
+    /// message has the same id whether it arrives live or is read back from history.
     pub(crate) sent_at_ms: u64,
 }
 
@@ -165,22 +168,67 @@ pub(crate) fn message_id(sent_at_ms: u64, author: &ServiceId) -> Option<MessageI
     MessageId::try_from(format!("{sent_at_ms}:{}", author.service_id_string())).ok()
 }
 
+/// The sent time in a message id made by [`message_id`].
+pub(crate) fn message_time(id: &MessageId) -> Option<u64> {
+    let (time, _author) = id.as_str().split_once(':')?;
+    if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    time.parse().ok()
+}
+
+/// The key presage's store files a content under: its envelope timestamp, in ms.
+pub(crate) fn store_time(content: &Content) -> Option<u64> {
+    u64::try_from(content.metadata.client_timestamp.timestamp_millis()).ok()
+}
+
+/// The chat a presage thread is. `me` is this account's ACI: the thread with ourselves
+/// is Note to Self.
+pub(crate) fn chat_of_thread(thread: &Thread, me: Aci) -> Chat {
+    match thread {
+        Thread::Contact(person) if *person == ServiceId::Aci(me) => Chat::NoteToSelf,
+        Thread::Contact(person) => Chat::Direct(*person),
+        Thread::Group(key) => Chat::Group(*key),
+    }
+}
+
+/// The presage thread for a chat id, or `None` if there is none. A group is found among
+/// `group_keys` (the master keys this account knows) by its public identifier.
+pub(crate) fn thread_of(
+    target: Target,
+    me: Aci,
+    group_keys: impl IntoIterator<Item = GroupMasterKeyBytes>,
+) -> Option<Thread> {
+    match target {
+        Target::NoteToSelf => Some(Thread::Contact(me.into())),
+        Target::Direct(person) => Some(Thread::Contact(person)),
+        Target::Group(identifier) => group_keys
+            .into_iter()
+            .find(|key| group_identifier(*key) == identifier)
+            .map(Thread::Group),
+    }
+}
+
 /// The text message in `content`, if it holds one. `me` is this account's ACI.
+///
+/// It reads both what arrives and what presage's store keeps. The store keeps a text this
+/// device sent as a plain data message from us, addressed to `metadata.destination`.
 ///
 /// Reactions, deletions, edits, receipts, typing, calls, stories and messages with no
 /// text (only attachments or a sticker) give `None` for now.
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
-    let fallback_ms = u64::try_from(content.metadata.client_timestamp.timestamp_millis()).ok()?;
+    let sent_at_ms = store_time(content)?;
     match &content.body {
         ContentBody::DataMessage(data) => {
-            let direct = if sender == me {
-                Chat::NoteToSelf
-            } else {
-                Chat::Direct(sender)
+            let to = content.metadata.destination;
+            let direct = match sender == me {
+                false => Chat::Direct(sender),
+                true if to == me => Chat::NoteToSelf,
+                true => Chat::Direct(to),
             };
-            from_data(data, direct, sender, sender == me, fallback_ms)
+            from_data(data, direct, sender, sender == me, sent_at_ms)
         }
         // Sync messages come only from this account's own devices; one from anyone else
         // is forged (faro's convert.rs notes GHSA-wjhx-4prr-c426), so it is dropped.
@@ -194,13 +242,7 @@ pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
                 Some(to) if to == me => Chat::NoteToSelf,
                 Some(to) => Chat::Direct(to),
             };
-            from_data(
-                data,
-                direct,
-                me,
-                true,
-                sent.timestamp.unwrap_or(fallback_ms),
-            )
+            from_data(data, direct, me, true, sent_at_ms)
         }
         _ => None,
     }
@@ -211,7 +253,7 @@ fn from_data(
     direct: Chat,
     author: ServiceId,
     from_me: bool,
-    fallback_ms: u64,
+    sent_at_ms: u64,
 ) -> Option<Text> {
     if data.reaction.is_some() || data.delete.is_some() {
         return None;
@@ -223,7 +265,7 @@ fn from_data(
         author,
         from_me,
         body: body.to_owned(),
-        sent_at_ms: data.timestamp.unwrap_or(fallback_ms),
+        sent_at_ms,
     })
 }
 
@@ -262,7 +304,7 @@ pub(crate) fn display_name(name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use presage::libsignal_service::content::Metadata;
     use presage::libsignal_service::protocol::DeviceId;
     use presage::proto::SyncMessage;
@@ -270,21 +312,36 @@ mod tests {
 
     use super::*;
 
-    const ME: &str = "1b3c5f2e-0a6d-4c55-9f0e-7d2a1c9b8e44";
-    const THEM: &str = "6f0c4b2e-8d1a-4c3b-9e5f-0a1b2c3d4e5f";
+    pub(crate) const ME: &str = "1b3c5f2e-0a6d-4c55-9f0e-7d2a1c9b8e44";
+    pub(crate) const THEM: &str = "6f0c4b2e-8d1a-4c3b-9e5f-0a1b2c3d4e5f";
 
-    fn aci(uuid: &str) -> Aci {
+    pub(crate) fn aci(uuid: &str) -> Aci {
         Aci::parse_from_service_id_string(uuid).unwrap()
     }
 
-    fn content(sender: Aci, body: ContentBody) -> Content {
-        // The epoch: the tests give every message its own timestamp. Default, so the
-        // tests need no direct chrono dependency (unmaintained, RUSTSEC-2026-0543).
-        let at = Default::default();
+    /// A content as the envelope brings it: its timestamp is the message's (as Signal's
+    /// clients send them).
+    pub(crate) fn content(sender: Aci, body: ContentBody) -> Content {
+        content_to(sender, aci(ME), body)
+    }
+
+    pub(crate) fn content_to(sender: Aci, to: Aci, body: ContentBody) -> Content {
+        let ms = match &body {
+            ContentBody::DataMessage(d) => d.timestamp,
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(sync_message::Content::Sent(sent)),
+                ..
+            }) => sent.timestamp,
+            _ => None,
+        }
+        .unwrap_or(0);
+        // From SystemTime, so the tests need no direct chrono dependency (unmaintained,
+        // RUSTSEC-2026-0543).
+        let at = (std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)).into();
         Content {
             metadata: Metadata {
                 sender: sender.into(),
-                destination: aci(ME).into(),
+                destination: to.into(),
                 sender_device: DeviceId::new(1).unwrap(),
                 pni_verified: None,
                 client_timestamp: at,
@@ -298,7 +355,7 @@ mod tests {
         }
     }
 
-    fn data(body: &str, timestamp: u64) -> DataMessage {
+    pub(crate) fn data(body: &str, timestamp: u64) -> DataMessage {
         DataMessage {
             body: Some(body.to_owned()),
             timestamp: Some(timestamp),
@@ -306,7 +363,7 @@ mod tests {
         }
     }
 
-    fn sent_sync(to: Option<Aci>, message: DataMessage) -> ContentBody {
+    pub(crate) fn sent_sync(to: Option<Aci>, message: DataMessage) -> ContentBody {
         ContentBody::SynchronizeMessage(SyncMessage {
             content: Some(sync_message::Content::Sent(sync_message::Sent {
                 destination_service_id: to.map(|a| a.service_id_string()),
@@ -414,6 +471,65 @@ mod tests {
         for bad in [upper.as_str(), "aci:nope", "group:00", "chat-1", "self"] {
             assert_eq!(parse_chat(&ChatId::try_from(bad).unwrap()), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_text_this_device_sent_is_stored_from_us_to_the_recipient() {
+        let to_them = content_to(aci(ME), aci(THEM), ContentBody::DataMessage(data("yo", 4)));
+        let text = text(&to_them, aci(ME)).unwrap();
+        assert_eq!(text.chat, Chat::Direct(aci(THEM).into()));
+        assert!(text.from_me);
+        let to_me = content_to(aci(ME), aci(ME), ContentBody::DataMessage(data("nota", 6)));
+        assert_eq!(text_chat(&to_me), Chat::NoteToSelf);
+    }
+
+    fn text_chat(c: &Content) -> Chat {
+        text(c, aci(ME)).unwrap().chat
+    }
+
+    #[test]
+    fn the_id_uses_the_envelope_time_the_store_keys_on() {
+        let mut c = content(aci(THEM), ContentBody::DataMessage(data("x", 5)));
+        c.metadata.client_timestamp =
+            (std::time::UNIX_EPOCH + std::time::Duration::from_millis(9)).into();
+        let id = text(&c, aci(ME)).unwrap().id().unwrap();
+        assert_eq!(message_time(&id), Some(9));
+        assert_eq!(store_time(&c), Some(9));
+    }
+
+    #[test]
+    fn message_times_parse_only_from_our_ids() {
+        let id = |s: &str| MessageId::try_from(s).unwrap();
+        assert_eq!(message_time(&id(&format!("12:{THEM}"))), Some(12));
+        assert_eq!(message_time(&id("m1")), None);
+        assert_eq!(message_time(&id(":x")), None);
+        assert_eq!(message_time(&id("-1:x")), None);
+        assert_eq!(message_time(&id("99999999999999999999999:x")), None);
+    }
+
+    #[test]
+    fn threads_and_chats_map_both_ways() {
+        let key = [3_u8; 32];
+        let me = aci(ME);
+        assert_eq!(
+            chat_of_thread(&Thread::Contact(me.into()), me),
+            Chat::NoteToSelf
+        );
+        assert_eq!(
+            chat_of_thread(&Thread::Contact(aci(THEM).into()), me),
+            Chat::Direct(aci(THEM).into())
+        );
+        assert_eq!(chat_of_thread(&Thread::Group(key), me), Chat::Group(key));
+        assert_eq!(
+            thread_of(Target::NoteToSelf, me, []),
+            Some(Thread::Contact(me.into()))
+        );
+        let group = Target::Group(group_identifier(key));
+        assert_eq!(
+            thread_of(group, me, [[1; 32], key]),
+            Some(Thread::Group(key))
+        );
+        assert_eq!(thread_of(group, me, [[1; 32]]), None);
     }
 
     #[test]

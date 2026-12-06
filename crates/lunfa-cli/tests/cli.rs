@@ -192,13 +192,21 @@ fn demo_lists_chats_and_pages_messages() {
 }
 
 #[test]
-fn presage_says_chats_are_not_built_yet() {
+fn presage_chats_and_messages_need_a_linked_account() {
     let out = Run::new().ok(
         &["session", "--servers", "staging"],
-        r#"{"type":"list_chats","request_id":1,"account":"acc-1"}"#,
+        r#"{"type":"list_chats","request_id":1,"account":"acc-1"}
+{"type":"load_messages","request_id":2,"account":"acc-1","chat":"note-to-self"}"#,
     );
-    let answer: serde_json::Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(answer["code"], "unsupported", "{answer}");
+    for line in out.lines().skip(1) {
+        let answer: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(answer["code"], "not_found", "{answer}");
+        assert!(
+            answer["message"].as_str().unwrap().contains("not linked"),
+            "{answer}"
+        );
+    }
+    assert_eq!(out.lines().count(), 3, "{out}");
 }
 
 #[test]

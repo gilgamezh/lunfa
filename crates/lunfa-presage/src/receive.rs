@@ -11,15 +11,15 @@
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use lunfa_core::{AccountId, ChatSummary, Message, MessageStatus, Update};
+use lunfa_core::{AccountId, Update};
 use presage::libsignal_service::prelude::ServiceError;
-use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::protocol::Aci;
 use presage::model::messages::Received;
-use presage::store::ContentsStore as _;
 use tokio::sync::{mpsc, watch};
 
 use crate::Registered;
-use crate::convert::{self, Chat, Text};
+use crate::convert::{self, Text};
+use crate::history;
 
 /// Backoff between reconnection attempts: doubles from the first to the last.
 pub(crate) const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
@@ -97,37 +97,11 @@ async fn push_text(
     updates: &mpsc::Sender<Update>,
     text: Text,
 ) -> bool {
-    let (Some(id), Some(chat_id)) = (text.id(), text.chat.id()) else {
-        tracing::warn!(%account, "skipped a message whose id could not be built (a bug)");
+    let store = manager.store();
+    let chat = history::chat_row(store, &text.chat, &text).await;
+    let message = history::message(store, &mut history::Names::default(), text).await;
+    let (Some(message), Some(chat)) = (message, chat) else {
         return true;
-    };
-    let sender_name = if text.from_me {
-        None
-    } else {
-        Some(
-            person_name(manager, &text.author)
-                .await
-                .unwrap_or_else(|| "Unknown".to_owned()),
-        )
-    };
-    let title = chat_title(manager, &text.chat).await;
-    let message = Message {
-        id,
-        chat: chat_id.clone(),
-        from_me: text.from_me,
-        sender_name,
-        text: text.body,
-        sent_at_ms: text.sent_at_ms,
-        status: text.from_me.then_some(MessageStatus::Sent),
-    };
-    let chat = ChatSummary {
-        id: chat_id,
-        kind: text.chat.kind(),
-        title,
-        last_message_preview: Some(convert::preview(&message.text)),
-        last_activity_ms: message.sent_at_ms,
-        // Lunfa keeps no read state yet (C2, and R1 mark_read).
-        unread_count: 0,
     };
     tracing::debug!(%account, chat = %chat.id, id = %message.id, "message received");
     let account = account.clone();
@@ -142,37 +116,6 @@ async fn push_text(
             .send(Update::ChatUpdated { account, chat })
             .await
             .is_ok()
-}
-
-/// The name to show for a chat.
-pub(crate) async fn chat_title(manager: &Registered, chat: &Chat) -> String {
-    match chat {
-        Chat::NoteToSelf => "Note to Self".to_owned(),
-        Chat::Direct(person) => person_name(manager, person)
-            .await
-            .unwrap_or_else(|| "Unknown".to_owned()),
-        Chat::Group(key) => match manager.store().group(*key).await {
-            Ok(Some(group)) => {
-                convert::display_name(&group.title).unwrap_or_else(|| "Unnamed group".to_owned())
-            }
-            Ok(None) => "Unknown group".to_owned(),
-            Err(error) => {
-                tracing::warn!(%error, "could not read a group from the store");
-                "Unknown group".to_owned()
-            }
-        },
-    }
-}
-
-/// A contact's name from presage's store (synced from the phone), if it has a usable one.
-async fn person_name(manager: &Registered, person: &ServiceId) -> Option<String> {
-    match manager.store().contact_by_id(person).await {
-        Ok(contact) => contact.and_then(|c| convert::display_name(&c.name)),
-        Err(error) => {
-            tracing::warn!(%error, "could not read a contact from the store");
-            None
-        }
-    }
 }
 
 #[cfg(test)]

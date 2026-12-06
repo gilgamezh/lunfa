@@ -22,6 +22,7 @@
 //!   patch (`SPEC.md`, D2).
 
 mod convert;
+mod history;
 mod receive;
 
 use std::cell::RefCell;
@@ -38,7 +39,7 @@ use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::model::identity::OnNewIdentity;
 use presage::proto::DataMessage;
-use presage::store::StateStore;
+use presage::store::{ContentsStore as _, StateStore};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -281,20 +282,70 @@ impl Backend for PresageBackend {
         }
     }
 
-    // Listing chats and history from presage's store is task C2. Until then they say so
-    // plainly instead of returning empty lists that look real.
-    async fn chats(&self, _account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
-        Err(not_yet("listing chats"))
+    async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        let (manager, me, _) = self.linked(account).await?;
+        let store = manager.store();
+        let newest = history::newest_texts(store, &self.store_path(account), me).await?;
+        let mut rows = Vec::with_capacity(newest.len());
+        for (chat, text) in &newest {
+            if let Some(row) = history::chat_row(store, chat, text).await {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
     }
 
     async fn messages(
         &self,
-        _account: &AccountId,
-        _chat: &ChatId,
-        _before: Option<&MessageId>,
-        _limit: u32,
+        account: &AccountId,
+        chat: &ChatId,
+        before: Option<&MessageId>,
+        limit: u32,
     ) -> Result<MessagePage, BackendError> {
-        Err(not_yet("loading messages"))
+        let (manager, me, _) = self.linked(account).await?;
+        let store = manager.store();
+        let no_chat = || BackendError::not_found(format!("no chat {chat}"));
+        let target = convert::parse_chat(chat).ok_or_else(no_chat)?;
+        let thread = match target {
+            Target::Group(_) => {
+                let threads = history::threads(&self.store_path(account)).await?;
+                convert::thread_of(target, me, history::group_keys(&threads))
+            }
+            _ => convert::thread_of(target, me, []),
+        }
+        .ok_or_else(no_chat)?;
+
+        let before_time = match before {
+            None => None,
+            Some(id) => {
+                let no_message = || BackendError::not_found(format!("no message {id} in {chat}"));
+                let time = convert::message_time(id).ok_or_else(no_message)?;
+                let stored = store
+                    .message(&thread, time)
+                    .await
+                    .map_err(|err| BackendError::new(format!("could not read messages: {err}")))?;
+                let same = stored
+                    .and_then(|content| convert::text(&content, me))
+                    .and_then(|text| text.id())
+                    .is_some_and(|found| found == *id);
+                if !same {
+                    return Err(no_message());
+                }
+                Some(time)
+            }
+        };
+
+        let want = usize::try_from(limit).unwrap_or(usize::MAX);
+        let (texts, has_more) =
+            history::texts_before(store, &thread, me, before_time, want).await?;
+        let mut names = history::Names::default();
+        let mut messages = Vec::with_capacity(texts.len());
+        for text in texts {
+            if let Some(message) = history::message(store, &mut names, text).await {
+                messages.push(message);
+            }
+        }
+        Ok(MessagePage { messages, has_more })
     }
 
     async fn send_text(
@@ -354,7 +405,7 @@ impl Backend for PresageBackend {
         let row = ChatSummary {
             id: chat.clone(),
             kind: target.kind(),
-            title: receive::chat_title(&manager, &target).await,
+            title: history::chat_title(manager.store(), &target).await,
             last_message_preview: Some(convert::preview(text)),
             last_activity_ms: sent_at_ms,
             unread_count: 0,
@@ -392,12 +443,6 @@ fn now_ms() -> Result<u64, BackendError> {
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .ok_or_else(|| BackendError::new("the system clock is before 1970"))
-}
-
-fn not_yet(what: &str) -> BackendError {
-    BackendError::unsupported(format!(
-        "{what} on presage is not built yet; try --backend demo"
-    ))
 }
 
 #[cfg(test)]

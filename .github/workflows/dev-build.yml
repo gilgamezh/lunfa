@@ -33,6 +33,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain (with retries)
+        shell: bash
+        run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
@@ -106,6 +109,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain (with retries)
+        shell: bash
+        run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}

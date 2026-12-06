@@ -75,21 +75,17 @@ jobs:
           </plist>
           EOF
           macdeployqt "$app" -qmldir=crates/lunfa-qt/src/qml -verbose=1
+          # The Rust binary has no rpath into the bundle: point @rpath at Contents/Frameworks.
+          install_name_tool -add_rpath @executable_path/../Frameworks "$app/Contents/MacOS/lunfa"
           # macdeployqt rewrites the binaries; arm64 needs at least an ad-hoc signature.
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           du -sh "$app"
       - name: Run the bundle in a real window (no build Qt on any path)
-        env:
-          DYLD_FRAMEWORK_PATH: ""
-          DYLD_LIBRARY_PATH: ""
-          QT_PLUGIN_PATH: ""
-          QML2_IMPORT_PATH: ""
-          QML_IMPORT_PATH: ""
-        run: >
-          cargo xtask smoke --demo --native
-          --exe dist/Lunfa.app/Contents/MacOS/lunfa
-          --screenshot dist/lunfa-macos-native.png
+        run: |
+          # Unset, not empty: an empty DYLD_* path still changes where dyld looks.
+          unset DYLD_FRAMEWORK_PATH DYLD_LIBRARY_PATH QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
+          cargo xtask smoke --demo --native --exe dist/Lunfa.app/Contents/MacOS/lunfa --screenshot dist/lunfa-macos-native.png
       - name: Zip
         run: ditto -c -k --keepParent dist/Lunfa.app dist/lunfa-macos-arm64-test.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -123,6 +119,8 @@ jobs:
         with:
           tool: protoc # presage's Signal crates compile .proto files
       - name: Build
+        # PowerShell, like CI: Git Bash's perl cannot configure the vendored OpenSSL for MSVC.
+        shell: pwsh
         run: cargo build --locked --package lunfa-qt --bin lunfa
       - name: Bundle with Qt
         run: |
@@ -134,11 +132,8 @@ jobs:
           printf '@start "" "%%~dp0lunfa.exe" --backend demo\r\n' > "$dir/run-demo.cmd"
           du -sh "$dir"
       - name: Run the bundle in a real window (no build Qt on any path)
-        env:
-          QT_PLUGIN_PATH: ""
-          QML2_IMPORT_PATH: ""
-          QML_IMPORT_PATH: ""
         run: |
+          unset QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
           # The bundle's own DLLs come first (the exe's folder), but take Qt off PATH too.
           export PATH="$(echo "$PATH" | tr ':' '\n' | grep -vi '/qt/' | paste -sd ':')"
           cargo xtask smoke --demo --native --exe dist/lunfa/lunfa.exe --screenshot dist/lunfa-windows-native.png

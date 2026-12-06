@@ -241,3 +241,38 @@ fn a_bad_allow_list_env_var_stops_the_cli_without_echoing_it() {
         "never echo what looks like a number: {err}"
     );
 }
+
+#[test]
+fn logs_never_contain_message_text() {
+    // Everything Lunfa logs, at the most verbose level, while a message is sent and its
+    // ticks and reply arrive: the marker word must not appear.
+    const MARKER: &str = "zorzal7f3q";
+    let run = Run::new();
+    let input = format!(
+        r#"{{"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"{MARKER}"}}"#
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lunfa-cli"))
+        .args(["--backend", "demo", "session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LUNFA_LOG", "trace")
+        .env("LUNFA_DATA_DIR", run.data.path())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stdout.contains(MARKER),
+        "the message itself must be sent: {stdout}"
+    );
+    assert!(stderr.contains("command"), "logging must be on: {stderr}");
+    assert!(!stderr.contains(MARKER), "the logs hold the text: {stderr}");
+}

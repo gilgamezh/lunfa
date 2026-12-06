@@ -13,6 +13,7 @@ pub mod error;
 pub mod fake;
 pub mod guard;
 pub mod ids;
+pub mod logging;
 pub mod server;
 pub mod session;
 pub mod storage;

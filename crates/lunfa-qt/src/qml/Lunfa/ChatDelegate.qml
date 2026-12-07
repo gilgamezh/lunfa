@@ -8,7 +8,8 @@ Rectangle {
     required property string title
     required property string preview
     required property string time
-    required property int unread
+    // Empty, a count, or "999+" (chats.rs).
+    required property string badge
     required property string initials
     required property int tint
     required property string kind
@@ -67,7 +68,7 @@ Rectangle {
 
         Text {
             id: previewText
-            anchors { left: parent.left; right: badge.visible ? badge.left : parent.right; rightMargin: badge.visible ? 8 : 0; top: titleText.bottom; topMargin: 3 }
+            anchors { left: parent.left; right: unreadPill.visible ? unreadPill.left : parent.right; rightMargin: unreadPill.visible ? 8 : 0; top: titleText.bottom; topMargin: 3 }
             text: row.preview
             color: row.muted
             elide: Text.ElideRight
@@ -77,9 +78,9 @@ Rectangle {
         }
 
         Rectangle {
-            id: badge
+            id: unreadPill
             anchors { right: parent.right; verticalCenter: previewText.verticalCenter }
-            visible: row.unread > 0
+            visible: row.badge.length > 0
             height: 20
             width: Math.max(height, countText.implicitWidth + 12)
             radius: height / 2
@@ -88,7 +89,7 @@ Rectangle {
             Text {
                 id: countText
                 anchors.centerIn: parent
-                text: row.unread > 999 ? "999+" : row.unread
+                text: row.badge
                 color: row.selected ? Theme.accent : Theme.accentText
                 font.pixelSize: Theme.fontSmall
                 font.weight: Font.DemiBold

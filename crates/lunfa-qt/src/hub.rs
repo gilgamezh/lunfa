@@ -22,7 +22,7 @@ use qtbridge::qobject;
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::models::ModelSink;
-use crate::timeline::Timeline;
+use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
 /// What a request we sent was for, so its answer lands in the right place.
 #[derive(Debug)]
@@ -36,6 +36,11 @@ enum Pending {
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
+    },
+    /// Marking `chat` read up to `up_to`.
+    MarkRead {
+        chat: ChatId,
+        up_to: MessageId,
     },
 }
 
@@ -76,6 +81,17 @@ pub(crate) struct UiHub {
     timeline: Timeline,
     /// A chat to open as soon as the list arrives (`lunfa --open-chat`).
     open_on_start: Option<ChatId>,
+    /// QML says the open chat's newest messages are on screen: the window is active
+    /// and the view is at the bottom.
+    viewing: bool,
+    /// The message each chat was last marked read up to (sent, not necessarily
+    /// answered), so the same mark is never sent twice.
+    marked: HashMap<ChatId, MessageId>,
+    /// A message from someone else reached the open chat since it was last marked
+    /// read. Its unread count may not have arrived yet (`chat_updated` follows).
+    unseen: bool,
+    /// The backend answered `unsupported` to a mark_read: stop asking.
+    mark_read_unsupported: bool,
 
     version: String,
     backend: String,
@@ -126,6 +142,10 @@ impl UiHub {
             chats: ChatList::default(),
             timeline: Timeline::default(),
             open_on_start,
+            viewing: false,
+            marked: HashMap::new(),
+            unseen: false,
+            mark_read_unsupported: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
             server: String::new(),
@@ -273,9 +293,19 @@ impl UiHub {
             .is_some_and(|c| c.kind == ChatKind::Group);
         let ops = self.timeline.open(Some(chat.clone()), group);
         self.sink.messages(ops);
+        self.unseen = false;
         self.sync_header();
         self.sync_window();
         self.load_latest_of(chat);
+    }
+
+    /// QML reports whether the open chat's newest messages are on screen: the window is
+    /// active and the view is at the bottom. While they are, the hub marks what arrives
+    /// read; it decides when, QML only reports.
+    #[qslot]
+    fn set_viewing(&mut self, viewing: bool) {
+        self.viewing = viewing;
+        self.maybe_mark_read();
     }
 
     /// Loads the page above the oldest loaded message. Does nothing while a page is
@@ -401,8 +431,12 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
-            // The new unread count arrives as chat_updated; nothing to do with the answer.
-            Event::MarkedRead { .. } => {}
+            // The new unread count arrives as chat_updated: the badge changes only then.
+            Event::MarkedRead { request_id, .. } => {
+                if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
+                    self.pending.remove(&request_id);
+                }
+            }
             Event::StartupState { state, .. } => {
                 update!(
                     self.startup_state = state.as_str().to_owned(),
@@ -448,6 +482,7 @@ impl UiHub {
                     let ops = self.timeline.show_latest(&*self.clock, messages, has_more);
                     self.sink.messages(ops);
                     self.sync_window();
+                    self.maybe_mark_read();
                 }
                 Some(Pending::LoadOlder(chat)) => {
                     update!(self.loading_older = false, loading_older_changed);
@@ -474,8 +509,13 @@ impl UiHub {
             }
             Event::MessageAdded { account, message } => {
                 if self.account.as_ref() == Some(&account) {
+                    let incoming = !message.from_me && self.timeline.chat() == Some(&message.chat);
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
+                    if incoming {
+                        self.unseen = true;
+                        self.maybe_mark_read();
+                    }
                 }
             }
             Event::MessageUpdated { account, message } => {
@@ -486,10 +526,14 @@ impl UiHub {
             }
             Event::ChatUpdated { account, chat } => {
                 if self.account.as_ref() == Some(&account) {
+                    let open = self.timeline.chat() == Some(&chat.id);
                     let ops = self.chats.upsert(&*self.clock, chat);
                     self.sink.chats(ops);
                     self.sync_chat_count();
                     self.sync_header();
+                    if open {
+                        self.maybe_mark_read();
+                    }
                 }
             }
             Event::Error {
@@ -506,6 +550,12 @@ impl UiHub {
                         let ops = self.timeline.fail(&*self.clock, &local);
                         self.sink.messages(ops);
                         send_failure_text(code, message)
+                    }
+                    Some(Pending::MarkRead { chat, up_to }) => {
+                        if self.mark_read_failed(code, chat, &up_to) {
+                            return;
+                        }
+                        message
                     }
                     _ => message,
                 };
@@ -534,6 +584,69 @@ impl UiHub {
                 request_id,
                 account,
             });
+        }
+    }
+
+    /// Marks the open chat read up to its newest stored message, when that is on screen
+    /// (see [`UiHub::set_viewing`]), something in it is unread, and that message was not
+    /// marked already. The badge changes only when the core's `chat_updated` says so.
+    fn maybe_mark_read(&mut self) {
+        if !self.viewing || self.mark_read_unsupported {
+            return;
+        }
+        let (Some(account), Some(chat)) = (self.account.clone(), self.timeline.chat().cloned())
+        else {
+            return;
+        };
+        let unread = self.chats.get(&chat).is_some_and(|c| c.unread_count > 0);
+        if !unread && !self.unseen {
+            return;
+        }
+        let Some(up_to) = self.timeline.newest_stored().map(|m| m.id.clone()) else {
+            return;
+        };
+        if self.marked.get(&chat) == Some(&up_to) {
+            return;
+        }
+        self.unseen = false;
+        self.marked.insert(chat.clone(), up_to.clone());
+        let request_id = self.request_id();
+        self.pending.insert(
+            request_id,
+            Pending::MarkRead {
+                chat: chat.clone(),
+                up_to: up_to.clone(),
+            },
+        );
+        self.submit(Command::MarkRead {
+            request_id,
+            account,
+            chat,
+            up_to,
+        });
+    }
+
+    /// A mark_read failed. Returns whether to stay quiet about it: `unsupported` (this
+    /// backend cannot mark chats read yet) and `not_found` (the chat or message went
+    /// away) are nothing the person can act on. Other failures are shown, and the mark is
+    /// forgotten so the next chance tries again.
+    fn mark_read_failed(&mut self, code: ErrorCode, chat: ChatId, up_to: &MessageId) -> bool {
+        match code {
+            ErrorCode::Unsupported => {
+                tracing::debug!("this backend cannot mark chats read; not asking again");
+                self.mark_read_unsupported = true;
+                true
+            }
+            ErrorCode::NotFound => {
+                tracing::debug!("mark_read: the chat or message is gone");
+                true
+            }
+            _ => {
+                if self.marked.get(&chat) == Some(up_to) {
+                    self.marked.remove(&chat);
+                }
+                false
+            }
         }
     }
 
@@ -622,7 +735,7 @@ impl UiHub {
         let n = self.next_local;
         self.next_local = self.next_local.saturating_add(1);
         // Only letters, digits and '-': always valid.
-        MessageId::try_from(format!("local-{n}")).ok()
+        MessageId::try_from(format!("{LOCAL_ID_PREFIX}{n}")).ok()
     }
 
     fn submit(&mut self, command: Command) {
@@ -817,6 +930,71 @@ mod tests {
             rig.hub.refresh();
             rig.settle();
             rig
+        }
+
+        /// Feeds events for `time`, whatever arrives (the live demo's replies), then
+        /// settles.
+        fn pump_for(&mut self, time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                match self.events.try_recv() {
+                    Ok(event) => self.hub.apply_events(vec![event]),
+                    Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            self.settle();
+        }
+
+        /// The chat-list row of `chat`.
+        fn row(&self, chat: &str) -> ChatRow {
+            self.models
+                .chats
+                .borrow()
+                .iter()
+                .find(|r| r.key == chat)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// (unread, badge) of `chat`'s row.
+        fn badge(&self, chat: &str) -> (i32, String) {
+            let row = self.row(chat);
+            (row.unread, row.badge)
+        }
+
+        /// The mark_read requests waiting for an answer: (chat, up to).
+        fn marks_pending(&self) -> Vec<(String, String)> {
+            self.hub
+                .pending
+                .values()
+                .filter_map(|p| match p {
+                    Pending::MarkRead { chat, up_to } => {
+                        Some((chat.as_str().to_owned(), up_to.as_str().to_owned()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The request id of the one mark_read waiting for an answer.
+        fn mark_request(&self) -> RequestId {
+            let ids: Vec<RequestId> = self
+                .hub
+                .pending
+                .iter()
+                .filter(|(_, p)| matches!(p, Pending::MarkRead { .. }))
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(ids.len(), 1, "{:?}", self.hub.pending);
+            ids[0]
+        }
+
+        fn marked(&self, chat: &str) -> Option<String> {
+            self.hub
+                .marked
+                .get(&ChatId::try_from(chat).unwrap())
+                .map(|id| id.as_str().to_owned())
         }
 
         /// The demo data behind the send allow-list `allow` (as in
@@ -1025,6 +1203,176 @@ mod tests {
         }]);
         assert_eq!(rig.models.newest().status, "failed");
         assert_eq!(rig.hub.last_error, "no network");
+        rig.finish();
+    }
+
+    fn incoming(id: &str, chat: &str) -> Message {
+        Message {
+            id: MessageId::try_from(id).unwrap(),
+            chat: ChatId::try_from(chat).unwrap(),
+            from_me: false,
+            sender_name: Some("Martín".into()),
+            text: "¿y?".into(),
+            sent_at_ms: crate::format::tests::NOW,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn opening_a_chat_marks_it_read_and_the_badge_follows_chat_updated() {
+        let mut rig = Rig::demo();
+        assert_eq!(rig.badge("chat-martin"), (2, "2".into()));
+        rig.hub.set_viewing(false);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(rig.marks_pending().is_empty(), "not on screen: not marked");
+        assert_eq!(rig.marked("chat-martin"), None);
+
+        rig.hub.set_viewing(true);
+        assert_eq!(
+            rig.marks_pending(),
+            [("chat-martin".into(), "chat-martin-0004".into())],
+            "marked up to the newest message"
+        );
+        assert_eq!(
+            rig.badge("chat-martin"),
+            (2, "2".into()),
+            "never cleared before the core says so"
+        );
+        rig.settle();
+        assert_eq!(rig.badge("chat-martin"), (0, String::new()));
+        assert!(rig.hub.pending.is_empty(), "marked_read clears it");
+        assert_eq!(rig.hub.last_error, "");
+
+        // Nothing new: the same mark is not sent again.
+        rig.hub.set_viewing(false);
+        rig.hub.set_viewing(true);
+        assert!(rig.marks_pending().is_empty());
+        rig.finish();
+    }
+
+    #[test]
+    fn opening_a_chat_while_viewing_marks_it_once_its_messages_arrive() {
+        let mut rig = Rig::demo();
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("group-asado".to_owned());
+        assert!(rig.marks_pending().is_empty(), "no messages loaded yet");
+        rig.settle();
+        assert_eq!(rig.badge("group-asado"), (0, String::new()));
+        assert!(rig.marked("group-asado").is_some());
+        rig.finish();
+    }
+
+    #[test]
+    fn a_chat_with_nothing_unread_is_not_marked() {
+        let mut rig = Rig::demo();
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("chat-sofia".to_owned());
+        rig.settle();
+        assert_eq!(rig.marked("chat-sofia"), None);
+        rig.finish();
+    }
+
+    #[test]
+    fn a_reply_is_marked_read_only_while_the_newest_messages_are_on_screen() {
+        // The live demo: Martín replies 3 s after each send.
+        let mut rig = rig(FakeBackend::demo, None);
+        rig.hub.refresh();
+        rig.settle();
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert_eq!(rig.badge("chat-martin").0, 0);
+
+        // Scrolled up, or the window inactive: QML reports both as not viewing.
+        rig.hub.set_viewing(false);
+        assert!(rig.hub.send_text("¿venís?".to_owned()));
+        rig.pump_for(Duration::from_millis(3_500));
+        let reply = rig.models.newest();
+        assert!(!reply.mine, "Martín replied");
+        assert_eq!(rig.badge("chat-martin"), (1, "1".into()), "left unread");
+        assert_ne!(
+            rig.marked("chat-martin").as_deref(),
+            Some(reply.key.as_str())
+        );
+
+        // Back at the bottom of the active window: marked.
+        rig.hub.set_viewing(true);
+        rig.settle();
+        assert_eq!(rig.badge("chat-martin").0, 0);
+        assert_eq!(rig.marked("chat-martin"), Some(reply.key));
+
+        // Viewing while the reply comes in: marked as it arrives.
+        assert!(rig.hub.send_text("dale".to_owned()));
+        rig.pump_for(Duration::from_millis(3_500));
+        let reply = rig.models.newest();
+        assert!(!reply.mine);
+        assert_eq!(rig.marked("chat-martin"), Some(reply.key));
+        assert_eq!(rig.badge("chat-martin").0, 0);
+        assert_eq!(rig.hub.last_error, "");
+        rig.finish();
+    }
+
+    #[test]
+    fn not_found_is_quiet() {
+        let mut rig = Rig::demo();
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        // A message the demo backend does not know: the core answers not_found.
+        rig.hub.apply_events(vec![Event::MessageAdded {
+            account: Rig::account(),
+            message: incoming("x-1", "chat-martin"),
+        }]);
+        assert_eq!(rig.marks_pending(), [("chat-martin".into(), "x-1".into())]);
+        rig.settle();
+        assert!(rig.hub.pending.is_empty(), "not_found clears it");
+        assert_eq!(rig.hub.last_error, "", "no toast");
+        rig.finish();
+    }
+
+    #[test]
+    fn unsupported_is_quiet_and_not_asked_again() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        rig.hub.set_viewing(true);
+        let request = rig.mark_request();
+        // Answer as presage did before it could mark chats read.
+        rig.hub.pending.retain(|id, _| *id == request);
+        rig.hub.apply_events(vec![Event::Error {
+            request_id: Some(request),
+            code: ErrorCode::Unsupported,
+            message: "not yet".into(),
+        }]);
+        assert!(rig.hub.pending.is_empty());
+        assert_eq!(rig.hub.last_error, "", "no toast");
+        rig.hub.apply_events(vec![Event::MessageAdded {
+            account: Rig::account(),
+            message: incoming("x-1", "chat-martin"),
+        }]);
+        assert!(rig.marks_pending().is_empty(), "not asked again");
+        rig.finish();
+    }
+
+    #[test]
+    fn other_mark_read_failures_show_and_are_tried_again() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        rig.hub.set_viewing(true);
+        let request = rig.mark_request();
+        rig.hub.pending.retain(|id, _| *id == request);
+        rig.hub.apply_events(vec![Event::Error {
+            request_id: Some(request),
+            code: ErrorCode::Backend,
+            message: "no network".into(),
+        }]);
+        assert_eq!(rig.hub.last_error, "no network");
+        assert_eq!(rig.marked("chat-martin"), None, "forgotten, to try again");
+        rig.hub.set_viewing(false);
+        rig.hub.set_viewing(true);
+        assert_eq!(rig.marks_pending().len(), 1, "tried again");
         rig.finish();
     }
 

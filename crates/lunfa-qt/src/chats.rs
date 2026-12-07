@@ -20,6 +20,8 @@ pub(crate) struct ChatRow {
     /// `14:05`, `Yesterday`, `Thu` or `28/11/26`.
     pub(crate) time: String,
     pub(crate) unread: i32,
+    /// The unread badge: empty for none, the count, or "999+".
+    pub(crate) badge: String,
     /// Avatar letters.
     pub(crate) initials: String,
     /// Avatar colour, an index into QML's `Theme.tints`.
@@ -53,6 +55,7 @@ fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
             format::list_time(clock, chat.last_activity_ms)
         },
         unread: i32::try_from(chat.unread_count).unwrap_or(i32::MAX),
+        badge: format::unread_badge(chat.unread_count),
         initials,
         tint: format::tint(chat.id.as_str()),
         kind: kind_name(chat.kind).to_owned(),
@@ -219,8 +222,8 @@ pub(crate) mod tests {
         assert_eq!(titles(&model), ["Beto", "asado del sábado", "Ana"]);
         let g = &model[1];
         assert_eq!(
-            (g.time.as_str(), g.unread, g.kind.as_str()),
-            ("Yesterday", 3, "group")
+            (g.time.as_str(), g.unread, g.badge.as_str(), g.kind.as_str()),
+            ("Yesterday", 3, "3", "group")
         );
         assert_eq!(g.initials, "AD");
         assert_eq!(model[0].time, "12:00");

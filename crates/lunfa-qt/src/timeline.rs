@@ -17,6 +17,10 @@ use crate::models::ModelOp;
 
 /// The most messages the model holds at once.
 pub(crate) const WINDOW_MAX: usize = 1_000;
+/// How the ids of local echoes start: messages shown before the core stored them
+/// (`UiHub::send_text`). The core never makes such ids, so they never reach it.
+pub(crate) const LOCAL_ID_PREFIX: &str = "local-";
+
 /// Messages from one sender this close together share one group of bubbles.
 const GROUP_GAP_MS: u64 = 5 * 60_000;
 
@@ -143,6 +147,18 @@ impl Timeline {
     /// The oldest loaded message: the `before` for the next older page.
     pub(crate) fn oldest(&self) -> Option<&MessageId> {
         self.entries.last().map(|e| &e.message.id)
+    }
+
+    /// The newest message the core has stored (not a local echo), if the window reaches
+    /// the newest messages.
+    pub(crate) fn newest_stored(&self) -> Option<&Message> {
+        if !self.at_latest {
+            return None;
+        }
+        self.entries
+            .iter()
+            .map(|e| &e.message)
+            .find(|m| !m.id.as_str().starts_with(LOCAL_ID_PREFIX))
     }
 
     /// Switches to `chat` (or to none), empty until its messages arrive.
@@ -603,5 +619,34 @@ pub(crate) mod tests {
         };
         play(&mut model, t.relabel(&tomorrow));
         assert_eq!(model[0].day, "Yesterday");
+    }
+
+    #[test]
+    fn newest_stored_skips_local_echoes_and_needs_the_newest_page() {
+        let mut timeline = Timeline::default();
+        let _ = timeline.open(Some(ChatId::try_from("chat-1").unwrap()), false);
+        assert!(timeline.newest_stored().is_none(), "nothing loaded");
+        let _ = timeline.show_latest(
+            &CLOCK,
+            vec![
+                msg("m-1", Some("Ana"), NOW - HOUR),
+                msg("m-2", None, NOW - MIN),
+            ],
+            false,
+        );
+        assert_eq!(timeline.newest_stored().map(|m| m.id.as_str()), Some("m-2"));
+        let mut echo = msg(&format!("{LOCAL_ID_PREFIX}1"), None, NOW);
+        echo.status = Some(MessageStatus::Sending);
+        let _ = timeline.add_newest(&CLOCK, echo);
+        assert_eq!(
+            timeline.newest_stored().map(|m| m.id.as_str()),
+            Some("m-2"),
+            "the echo is not stored yet"
+        );
+        timeline.at_latest = false;
+        assert!(
+            timeline.newest_stored().is_none(),
+            "the newest are not loaded"
+        );
     }
 }

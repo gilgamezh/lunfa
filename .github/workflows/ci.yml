@@ -5,10 +5,13 @@
 # - Pushes to main and pull requests run CI; a pushed branch without a PR doesn't (use
 #   "Run workflow" for that). Before, every PR push ran the whole workflow twice.
 # - The `changes` job reads the diff (.github/scripts/ci-changes.sh) and the other jobs skip
-#   what it doesn't touch: a docs-only PR runs nothing else. Skipped jobs count as passed
-#   for required checks, which a workflow-level `paths-ignore` would leave pending forever.
+#   what it doesn't touch: a docs-only PR runs nothing else. (A workflow-level
+#   `paths-ignore` would skip `CI passed` too and leave the required check pending.)
 # - Only main saves the Rust caches. PRs restore main's, so the 10 GB cache limit isn't
 #   spent on one copy per branch and main's caches aren't evicted.
+# - The ruleset on main requires only `CI passed`, the last job. Skipped jobs can't be
+#   required by name: a skipped matrix job reports as `app (${{ matrix.os }})`, never as
+#   `app (macos-15)`, so the required check would stay pending.
 name: CI
 
 on:
@@ -62,7 +65,7 @@ jobs:
           .github/scripts/ci-changes.sh "${range[@]}" | tee -a "$GITHUB_OUTPUT"
 
   checks:
-    name: fmt, clippy, tests, docs, layers # + Linux smoke; name kept for required checks
+    name: fmt, clippy, tests, docs, layers, smoke
     needs: changes
     if: github.event_name != 'schedule' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -189,3 +192,17 @@ jobs:
           name: screenshot-${{ matrix.os }}
           path: target/screenshots/
           if-no-files-found: warn
+
+  # The one required check. It runs whatever happened above and fails if any job failed or
+  # was cancelled; jobs the diff didn't need count as passed.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [changes, checks, deny, msrv, qt]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          case " $RESULTS " in *" failure "* | *" cancelled "*) exit 1 ;; esac

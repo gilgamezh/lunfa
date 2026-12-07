@@ -10,11 +10,11 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 Until 05/12/2026 the code name was "signaal". It was dropped because it means "signal"
 (see the LibreSignal precedent in `research/signal-desktop.md`).
 
-**Status:** skeleton builds (05/12/2026). presage is in (06/12/2026, branch
-`m0-presage`): `lunfa-presage`, `--servers staging|production` (staging by default in
-debug builds), and `lunfa-cli link` reaches Signal's staging servers and shows the QR
-code. Next in **M0** (below): complete a link on staging, then send and receive, then
-Link & Sync. **Rules for any agent are in `AGENTS.md`**; this file adds the Claude-specific parts.
+**Status (07/12/2026):** M0 is nearly done on staging: link, send and receive text,
+chats and history, mark read, and a Link & Sync spike. **The tasks and the plan are
+GitHub issues** (https://github.com/gilgamezh/lunfa/issues, by milestone and label;
+how to use them is in `AGENTS.md`, "Teams"). **Rules for any agent are in `AGENTS.md`**;
+this file adds the Claude-specific parts.
 
 ## How Nico wants to run this
 
@@ -210,8 +210,8 @@ to see QML warnings (the smoke check does).
 
 ## Git and conventions
 
-- Remote: the **private** GitHub repo `gilgamezh/lunfa`. **Ask Nico before making it
-  public.** Work on a branch and push it; Nico merges to `main`.
+- Remote: the GitHub repo `gilgamezh/lunfa`, **public since 06/12/2026** (not
+  announced yet). Work on a branch and push it; Nico merges to `main`.
 - **Stage by path, never `git add -A`.**
 - **Commits:** one logical change each, with an imperative subject. End with the
   attribution lines the session provides.

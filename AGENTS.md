@@ -66,12 +66,23 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
 - **The UI builds on demo data:** `make run-demo` (`--backend demo`) shows believable
   chats, messages that arrive on their own, and ticks and replies after a send. When
   presage catches up, the same screens show real data.
-- **Tasks live outside git, shared by both folders:** `~/code/lunfa/.tasks/`.
-  - `core.md` and `ui.md`: each team edits only its own file.
-  - `api-requests.md`: the UI adds requests; the core team answers them there.
-  - Nico sets the priorities in any of them. Read `.tasks/README.md` first.
+- **Tasks are GitHub issues** on `gilgamezh/lunfa` (since 07/12/2026; the old
+  `.tasks/` files are history).
+  - **Labels:** `core` or `ui` says which team owns it. `api-request`: the UI asks
+    the core for a command or event (#23 explains how). `decision`: Nico decides.
+    `needs-maintainer`: only Nico can unblock it. `live-test`: needs a check against
+    staging. `plan`: a milestone item not started yet.
+  - **Milestones** M0 to M4 and Later follow `SPEC.md`. Take the oldest open
+    milestone first; Nico sets priorities and may say otherwise.
+  - **Taking one:** comment on the issue that you're starting, with your branch name.
+    For a `plan` issue, write its "Done when" checks in the issue before coding.
+  - **Never take** a `decision` or `needs-maintainer` issue: ask Nico. Never register
+    a phone number or link an account for a `live-test` issue; write the steps for Nico.
+  - **Your PR says `Closes #n`.** Status and findings go in issue comments, not in
+    files. Open a new issue for anything found and not fixed.
+  - Issues are public: no phone numbers, real names, keys or message text in them.
 - **Stay in your crates.** Shared files (root `Cargo.toml`, `Cargo.lock`, `Makefile`, CI,
-  docs) change in small separate commits, and you mention them in your task notes.
+  docs) change in small separate commits, and you mention them in your PR.
 - **One task, one PR,** rebased on `main`. UI PRs include screenshots (`make smoke`, or
   the running app) and, when the design is open, two or three variants for Nico.
 

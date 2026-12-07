@@ -14,7 +14,7 @@ use lunfa_core::{
     AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
     RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, registry,
 };
-use lunfa_presage::PresageBackend;
+use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, PresageBackend};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -73,6 +73,11 @@ enum Cmd {
         /// Give up after this many seconds.
         #[arg(long, default_value_t = LINK_TIMEOUT_DEFAULT_SECS)]
         timeout: u32,
+        /// Ask the phone to transfer message history (Link & Sync). Once linked, wait for
+        /// the phone's archive, then download, decrypt and read it, and print counts only.
+        /// Nothing is imported yet. Presage backend only.
+        #[arg(long)]
+        history: bool,
     },
     /// List every command the core accepts.
     Commands {
@@ -123,7 +128,8 @@ fn main() -> Result<()> {
         Cmd::Link {
             device_name,
             timeout,
-        } => link(&cli.opts, &mut out, device_name, timeout),
+            history,
+        } => link(&cli.opts, &mut out, device_name, timeout, history),
         Cmd::Commands { json } => commands(&mut out, json),
         Cmd::Receive { seconds } => receive(&cli.opts, &mut out, seconds),
         Cmd::Send {
@@ -202,8 +208,22 @@ fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn link(opts: &Opts, out: &mut impl Write, device_name: String, timeout_secs: u32) -> Result<()> {
-    let mut client = Client::start(opts)?;
+fn link(
+    opts: &Opts,
+    out: &mut impl Write,
+    device_name: String,
+    timeout_secs: u32,
+    history: bool,
+) -> Result<()> {
+    let (report_tx, report_rx) = std::sync::mpsc::channel();
+    let mut client = if history {
+        if opts.backend != BackendChoice::Presage {
+            bail!("--history needs the presage backend: only Signal's phones send history");
+        }
+        Client::start_with_history(opts, Some(report_tx))?
+    } else {
+        Client::start(opts)?
+    };
     client.drain_startup(|_| Ok(()))?;
     let command = Command::LinkDevice {
         request_id: RequestId(1),
@@ -219,19 +239,117 @@ fn link(opts: &Opts, out: &mut impl Write, device_name: String, timeout_secs: u3
                 "\nOn the phone: Signal > Settings > Linked devices > Link new device, then \
                  scan this code. Waiting up to {timeout_secs} s..."
             )?;
+            if history {
+                writeln!(
+                    out,
+                    "When the phone asks, choose to transfer message history."
+                )?;
+            }
             out.flush()?;
         }
         Ok(())
     })?;
-    client.finish()?;
-    match answer {
+    let linked = match answer {
         Event::Linked { account, .. } => {
             writeln!(out, "linked: {}", account.id)?;
+            out.flush()?;
             Ok(())
         }
-        Event::Error { message, .. } => bail!("{message}"),
-        other => bail!("the core answered link_device with {:?}", other.kind()),
+        Event::Error { message, .. } => Err(anyhow!("{message}")),
+        other => Err(anyhow!(
+            "the core answered link_device with {:?}",
+            other.kind()
+        )),
+    };
+    // The transfer runs inside the core: keep it running until the report arrives.
+    let history = match (&linked, history) {
+        (Ok(()), true) => {
+            writeln!(
+                out,
+                "history: waiting for the phone to upload its archive (up to 30 min)..."
+            )?;
+            out.flush()?;
+            Some(client.wait_for_history(&report_rx))
+        }
+        _ => None,
+    };
+    client.finish()?;
+    linked?;
+    match history {
+        Some(report) => print_history(out, report?),
+        None => Ok(()),
     }
+}
+
+/// Prints how a history transfer ended: counts only, never content.
+fn print_history(out: &mut impl Write, report: HistoryReport) -> Result<()> {
+    match report {
+        Ok(HistoryTransfer::Read(summary)) => {
+            write_summary(out, &summary)?;
+            Ok(())
+        }
+        Ok(HistoryTransfer::NotOffered) => {
+            writeln!(
+                out,
+                "history: the phone sent none (transfer was declined on the phone, or the \
+                 phone cannot)"
+            )?;
+            Ok(())
+        }
+        Ok(HistoryTransfer::ContinueWithoutUpload) => {
+            writeln!(
+                out,
+                "history: the phone stopped the transfer and continued without it"
+            )?;
+            Ok(())
+        }
+        Ok(HistoryTransfer::RelinkRequested) => {
+            bail!(
+                "history: the phone asked to link again; the account stays linked without history"
+            )
+        }
+        Ok(HistoryTransfer::TimedOut) => {
+            bail!("history: the phone did not upload its archive in time; the account stays linked")
+        }
+        Err(err) => bail!("history: {err}; the account stays linked"),
+    }
+}
+
+/// The archive's counts, one kind of count per line.
+fn write_summary(out: &mut impl Write, summary: &ArchiveSummary) -> Result<()> {
+    fn kinds(map: &std::collections::BTreeMap<&'static str, u64>) -> String {
+        if map.is_empty() {
+            return "none".to_owned();
+        }
+        map.iter()
+            .map(|(kind, count)| format!("{kind} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    writeln!(
+        out,
+        "history: read the archive ({} bytes, Backups.proto version {}); nothing imported \
+         yet",
+        summary.encrypted_bytes, summary.version
+    )?;
+    writeln!(
+        out,
+        "  chats: {} ({} with items)",
+        summary.chats, summary.chats_with_items
+    )?;
+    writeln!(
+        out,
+        "  messages: {} (chat items {}, edited {}, without a chat {})",
+        summary.messages(),
+        summary.items,
+        summary.edited,
+        summary.orphan_items
+    )?;
+    writeln!(out, "  item kinds: {}", kinds(&summary.item_kinds))?;
+    writeln!(out, "  directions: {}", kinds(&summary.directions))?;
+    writeln!(out, "  recipients: {}", kinds(&summary.recipients))?;
+    writeln!(out, "  frames: {}", kinds(&summary.frames))?;
+    Ok(())
 }
 
 /// A QR code drawn with Unicode half blocks, dark on light, with its quiet zone.
@@ -407,6 +525,15 @@ struct Client {
 
 impl Client {
     fn start(opts: &Opts) -> Result<Self> {
+        Self::start_with_history(opts, None)
+    }
+
+    /// Like [`Client::start`]; with `history`, the presage backend asks for message
+    /// history when linking and reports on it there.
+    fn start_with_history(
+        opts: &Opts,
+        history: Option<std::sync::mpsc::Sender<HistoryReport>>,
+    ) -> Result<Self> {
         let allow = allow_list(opts)?;
         let (core, events) = match opts.backend {
             BackendChoice::Fake => Core::spawn_with(allow, FakeBackend::new),
@@ -415,7 +542,13 @@ impl Client {
                 let root = lunfa_core::storage::data_root(opts.data_dir.as_deref())?;
                 let dir = lunfa_core::storage::open_server_dir(&root, opts.servers)?;
                 let server = opts.servers;
-                Core::spawn_with(allow, move || PresageBackend::new(server, dir))
+                Core::spawn_with(allow, move || {
+                    let backend = PresageBackend::new(server, dir);
+                    match history {
+                        Some(report) => backend.with_history_transfer(report),
+                        None => backend,
+                    }
+                })
             }
         }
         .context("could not start the core")?;
@@ -453,6 +586,27 @@ impl Client {
         }
     }
 
+    /// Waits for the history transfer's report, dropping the events that arrive
+    /// meanwhile (messages received while waiting stay in the account's store).
+    fn wait_for_history(
+        &mut self,
+        report: &std::sync::mpsc::Receiver<HistoryReport>,
+    ) -> Result<HistoryReport> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match report.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(report) => return Ok(report),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    bail!("the history transfer stopped without a report")
+                }
+            }
+            while let Ok(event) = self.events.try_recv() {
+                drop(event);
+            }
+        }
+    }
+
     /// The next event. Blocks: this binary has no async code.
     fn next_event(&mut self) -> Result<Event> {
         self.events
@@ -469,5 +623,65 @@ impl Client {
         drop(sender);
         drop(events);
         core.finish().context("the core did not stop cleanly")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn printed(report: HistoryReport) -> (bool, String) {
+        let mut out = Vec::new();
+        let ok = print_history(&mut out, report).is_ok();
+        (ok, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_read_archive_prints_counts_only() {
+        let summary = ArchiveSummary {
+            version: 1,
+            encrypted_bytes: 4096,
+            plain_bytes: 9000,
+            frames: BTreeMap::from([("account", 1), ("chat", 2), ("chat_item", 5)]),
+            recipients: BTreeMap::from([("contact", 1), ("self", 1)]),
+            chats: 2,
+            chats_with_items: 1,
+            items: 5,
+            item_kinds: BTreeMap::from([("standard_message", 4), ("update_message", 1)]),
+            directions: BTreeMap::from([("incoming", 3), ("outgoing", 2)]),
+            edited: 1,
+            orphan_items: 0,
+        };
+        let (ok, out) = printed(Ok(HistoryTransfer::Read(summary)));
+        assert!(ok);
+        assert_eq!(
+            out,
+            "history: read the archive (4096 bytes, Backups.proto version 1); nothing \
+             imported yet\n  \
+             chats: 2 (1 with items)\n  \
+             messages: 4 (chat items 5, edited 1, without a chat 0)\n  \
+             item kinds: standard_message 4, update_message 1\n  \
+             directions: incoming 3, outgoing 2\n  \
+             recipients: contact 1, self 1\n  \
+             frames: account 1, chat 2, chat_item 5\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_archive_says_none() {
+        let (ok, out) = printed(Ok(HistoryTransfer::Read(ArchiveSummary::default())));
+        assert!(ok);
+        assert!(out.contains("item kinds: none"), "{out}");
+    }
+
+    #[test]
+    fn the_users_choices_succeed_and_failures_do_not() {
+        assert!(printed(Ok(HistoryTransfer::NotOffered)).0);
+        assert!(printed(Ok(HistoryTransfer::ContinueWithoutUpload)).0);
+        assert!(!printed(Ok(HistoryTransfer::RelinkRequested)).0);
+        assert!(!printed(Ok(HistoryTransfer::TimedOut)).0);
+        assert!(!printed(Err(lunfa_core::BackendError::new("no network"))).0);
     }
 }

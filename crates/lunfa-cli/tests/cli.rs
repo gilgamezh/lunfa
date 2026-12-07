@@ -101,6 +101,29 @@ fn linking_to_production_is_refused_until_the_store_is_encrypted() {
 }
 
 #[test]
+fn linking_with_history_needs_the_presage_backend() {
+    for backend in ["fake", "demo"] {
+        let err = Run::new().fails(&["link", "--history", "--backend", backend]);
+        assert!(err.contains("--history needs the presage backend"), "{err}");
+    }
+}
+
+#[test]
+fn linking_to_production_with_history_is_still_refused() {
+    let r = Run::new();
+    let err = r.fails(&[
+        "link",
+        "--history",
+        "--servers",
+        "production",
+        "--timeout",
+        "5",
+    ]);
+    assert!(err.contains("not encrypted"), "{err}");
+    assert!(!err.contains("history:"), "{err}");
+}
+
+#[test]
 fn link_on_the_fake_prints_a_qr_code_and_the_url() {
     let out = run(&["link", "--backend", "fake"], "");
     assert!(out.contains(lunfa_core::FAKE_LINK_URL), "{out}");

@@ -37,3 +37,22 @@ Where code is copied, the original copyright notice is kept in the file.
   the receive loop with reconnect backoff, which contents carry a text, dropping
   sync messages not from this account, and public group ids. Followed in
   crates/lunfa-presage/src/receive.rs and crates/lunfa-presage/src/convert.rs.
+- faro, crates/faro-presage/src/link.rs and transfer.rs (rev 80662a2, its D164):
+  Link & Sync: adding capabilities=backup5 to the provisioning URL, polling
+  /v1/devices/transfer_archive with the new device's credentials, the archive key
+  derivation, skipping the SBACKUP header, and decoding a lenient subset of
+  Backups.proto with prost. Adapted in crates/lunfa-presage/src/transfer.rs and
+  archive.rs. faro is AGPL-3.0, copyright the faro contributors (harababurel).
+- libsignal, rust/message-backup (tag v0.108.2): the archive layout and key
+  derivation (src/frame.rs, src/key.rs, src/frame/forward_secrecy.rs), followed in
+  crates/lunfa-presage/src/archive.rs. Two encrypted test archives,
+  tests/res/test-cases/valid-encrypted/legacy-account.binproto.encrypted and
+  new-account.binproto.encrypted, with their .source.jsonproto listings, are copied
+  unchanged into crates/lunfa-presage/testdata/backup/. Copyright Signal
+  Messenger, LLC, AGPL-3.0-only.
+- Signal-Desktop (https://github.com/signalapp/Signal-Desktop, rev c1bd1e3):
+  protos/Backups.proto field numbers, getTransferArchive's long poll
+  (ts/textsecure/WebAPI.preload.ts) and getMessageBackupKey
+  (ts/services/backups/crypto.preload.ts), followed in
+  crates/lunfa-presage/src/archive.rs and transfer.rs. Copyright Signal
+  Messenger, LLC, AGPL-3.0-only.

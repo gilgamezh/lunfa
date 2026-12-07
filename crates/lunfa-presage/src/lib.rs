@@ -23,13 +23,21 @@
 //!   servers, so no real account's keys are written to disk unencrypted.
 //! - presage sends its own user agent (`presage-rs-<version>`); Lunfa's own needs a
 //!   patch (`SPEC.md`, D2).
+//! - Link & Sync (`src/transfer.rs`, `src/archive.rs`): with
+//!   [`PresageBackend::with_history_transfer`], linking asks the phone for message
+//!   history, then downloads, decrypts and counts the archive. Nothing is imported yet:
+//!   where history lives is open (`research/link-and-sync.md`).
 
+mod archive;
 mod convert;
 mod history;
 mod marks;
 mod receive;
+mod transfer;
 
+pub use archive::{ArchiveError, ArchiveSummary};
 pub use marks::MARKS_FILE;
+pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -89,6 +97,21 @@ pub struct PresageBackend {
     /// The core's end. A tokio mutex, so [`Backend::next_update`] stays cancellation
     /// safe: dropping a waiting `recv` loses nothing.
     updates_rx: Mutex<mpsc::Receiver<Update>>,
+    /// Where to report a Link & Sync transfer; `None` means linking does not ask for
+    /// history.
+    history: Option<std::sync::mpsc::Sender<HistoryReport>>,
+    /// The running transfer, stopped if the backend goes away first.
+    transfer: RefCell<Option<Transfer>>,
+}
+
+/// A history transfer running on the core's `LocalSet`; aborted when dropped.
+#[derive(Debug)]
+struct Transfer(tokio::task::JoinHandle<()>);
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A loaded account and its receive loop.
@@ -137,7 +160,43 @@ impl PresageBackend {
             live: RefCell::new(None),
             updates_tx,
             updates_rx: Mutex::new(updates_rx),
+            history: None,
+            transfer: RefCell::new(None),
         }
+    }
+
+    /// Makes [`Backend::link_device`] ask the phone for message history (Link & Sync).
+    ///
+    /// Once linked, the backend waits for the phone's archive, downloads it, decrypts
+    /// it and reads it on the core's `LocalSet`, then sends one [`HistoryReport`] to
+    /// `report`: counts only, nothing is imported yet (M0). The account is linked
+    /// whatever the transfer's outcome. Keep the core running until the report
+    /// arrives: stopping it stops the transfer.
+    #[must_use]
+    pub fn with_history_transfer(mut self, report: std::sync::mpsc::Sender<HistoryReport>) -> Self {
+        self.history = Some(report);
+        self
+    }
+
+    /// Starts the history transfer the phone offered when linking `manager`, or reports
+    /// that it offered none.
+    fn start_transfer(&self, manager: &Registered, report: std::sync::mpsc::Sender<HistoryReport>) {
+        let pending = match transfer::Pending::from_linked(manager) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                tracing::info!("the phone did not offer message history");
+                send_report(&report, Ok(HistoryTransfer::NotOffered));
+                return;
+            }
+            Err(err) => {
+                send_report(&report, Err(err));
+                return;
+            }
+        };
+        let task = tokio::task::spawn_local(async move {
+            send_report(&report, pending.run().await);
+        });
+        *self.transfer.borrow_mut() = Some(Transfer(task));
     }
 
     /// The linked account, starting the receive loop the first time. `None` if no
@@ -291,16 +350,25 @@ impl Backend for PresageBackend {
             device_name.to_owned(),
             url_tx,
         );
+        let offer_history = self.history.is_some();
         let show_url = async {
             // An Err here means linking failed before it had a URL; `link` reports why.
             if let Ok(url) = url_rx.await {
+                let url = if offer_history {
+                    transfer::offer_history(&url)
+                } else {
+                    url
+                };
                 on_url(url.to_string());
             }
         };
         let (linked, ()) = futures::join!(link, show_url);
         match linked {
-            Ok(_manager) => {
+            Ok(manager) => {
                 tracing::info!(%account, server = %self.server, "linked");
+                if let Some(report) = &self.history {
+                    self.start_transfer(&manager, report.clone());
+                }
                 Ok(AccountSummary { id: account })
             }
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
@@ -598,6 +666,13 @@ impl Handle {
     }
 }
 
+/// Sends a transfer report; nobody waiting for it is not an error.
+fn send_report(report: &std::sync::mpsc::Sender<HistoryReport>, outcome: HistoryReport) {
+    if report.send(outcome).is_err() {
+        tracing::info!("a history transfer ended with nobody waiting for its report");
+    }
+}
+
 fn now_ms() -> Result<u64, BackendError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -658,6 +733,20 @@ mod tests {
         assert!(err.message.contains("not encrypted"), "{err}");
         assert!(urls.is_empty());
         assert!(!b.store_path(&PresageBackend::account().unwrap()).exists());
+    }
+
+    #[test]
+    fn production_linking_with_history_is_refused_and_reports_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = lunfa_core::storage::open_server_dir(root.path(), Server::Production).unwrap();
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let b = PresageBackend::new(Server::Production, dir).with_history_transfer(report_tx);
+        let mut urls = Vec::new();
+        let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+        assert!(err.message.contains("not encrypted"), "{err}");
+        assert!(urls.is_empty());
+        assert!(b.transfer.borrow().is_none());
+        assert!(report_rx.try_recv().is_err());
     }
 
     #[test]

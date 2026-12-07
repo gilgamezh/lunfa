@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use lunfa_core::{ChatId, Core, Event, FakeBackend, Server};
+use lunfa_core::{ChatId, Core, Event, FakeBackend, SEND_ALLOW_LIST_ENV, SendAllowList, Server};
 use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
@@ -118,25 +118,68 @@ fn main() -> ExitCode {
     }
 }
 
-/// Logs go to stderr. Filter with `LUNFA_LOG`.
+/// Logs go to stderr. Filter with `LUNFA_LOG`. Libraries log at `info` and above only,
+/// whatever `LUNFA_LOG` says: some log message text below that
+/// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(
+            lunfa_core::logging::may_log,
+        ))
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
+        )
         .init();
+}
+
+/// The send allow-list from `LUNFA_SEND_ALLOW_LIST` ([`lunfa_core::guard`]). Empty when
+/// the variable is unset, and also when it is invalid, with a warning: the window must
+/// start either way, and an empty list sends nothing.
+fn send_allow_list() -> SendAllowList {
+    match std::env::var(SEND_ALLOW_LIST_ENV) {
+        Ok(text) => allow_list_from(Some(&text)),
+        Err(std::env::VarError::NotPresent) => allow_list_from(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!("{SEND_ALLOW_LIST_ENV} is not valid UTF-8; nothing can be sent");
+            SendAllowList::default()
+        }
+    }
+}
+
+fn allow_list_from(value: Option<&str>) -> SendAllowList {
+    let Some(text) = value else {
+        return SendAllowList::default();
+    };
+    match SendAllowList::parse(text) {
+        Ok(list) => list,
+        Err(_) => {
+            // The value is not logged: it names chats.
+            tracing::warn!(
+                "{SEND_ALLOW_LIST_ENV} holds an invalid chat id; ignoring it, so nothing can \
+                 be sent"
+            );
+            SendAllowList::default()
+        }
+    }
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
     let (core, events) = match backend_choice(args.backend) {
+        // The demo talks to no server: nobody to protect, so no allow-list.
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
         BackendChoice::Presage => {
             let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
             let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
             let server = args.servers;
-            Core::spawn(move || PresageBackend::new(server, dir))
+            Core::spawn_with(send_allow_list(), move || PresageBackend::new(server, dir))
         }
     }
     .context("could not start the core")?;
@@ -273,6 +316,20 @@ mod tests {
         assert_eq!(backend_from(None, Some("demo")), Demo);
         assert_eq!(backend_from(None, None), Presage);
         assert_eq!(backend_from(None, Some("nonsense")), Presage);
+    }
+
+    #[test]
+    fn the_allow_list_comes_from_the_variable_and_a_bad_one_is_empty() {
+        let chat = |id: &str| ChatId::try_from(id).unwrap();
+        assert!(allow_list_from(None).is_empty(), "unset: nothing allowed");
+        assert!(allow_list_from(Some("")).is_empty());
+        let list = allow_list_from(Some("note-to-self, group:01"));
+        assert_eq!(list.len(), 2);
+        assert!(list.allows(&chat("note-to-self")));
+        assert!(list.allows(&chat("group:01")));
+        // One bad entry empties the whole list, instead of panicking or half-applying it.
+        assert!(allow_list_from(Some("note-to-self,bad/id")).is_empty());
+        assert!(allow_list_from(Some("not a chat!")).is_empty());
     }
 
     #[test]

@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use lunfa_core::{
-    AccountId, ChatId, ChatKind, Command, CommandSender, Event, LOAD_MESSAGES_DEFAULT, Message,
-    MessageId, MessageStatus, RequestId, TEXT_MAX_CHARS,
+    AccountId, ChatId, ChatKind, Command, CommandSender, ErrorCode, Event, LOAD_MESSAGES_DEFAULT,
+    Message, MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, TEXT_MAX_CHARS,
 };
 use qtbridge::qobject;
 
@@ -37,6 +37,18 @@ enum Pending {
     Send {
         local: MessageId,
     },
+}
+
+/// What the window says when a send fails. A send the allow-list refused never left the
+/// computer, and the core's own text names `lunfa-cli`'s flag, so the window says it in
+/// its own words.
+fn send_failure_text(code: ErrorCode, message: String) -> String {
+    match code {
+        ErrorCode::NotAllowed => {
+            format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
+        }
+        _ => message,
+    }
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -482,19 +494,21 @@ impl UiHub {
             }
             Event::Error {
                 request_id,
+                code,
                 message,
-                ..
             } => {
-                match request_id.and_then(|id| self.pending.remove(&id)) {
+                let message = match request_id.and_then(|id| self.pending.remove(&id)) {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
+                        message
                     }
                     Some(Pending::Send { local }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);
                         self.sink.messages(ops);
+                        send_failure_text(code, message)
                     }
-                    _ => {}
-                }
+                    _ => message,
+                };
                 self.report_error(request_id, message);
             }
         }
@@ -637,8 +651,8 @@ mod tests {
     use std::time::Duration;
 
     use lunfa_core::{
-        AccountSummary, ChatSummary, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, ErrorCode, FakeBackend,
-        StartupState,
+        AccountSummary, Backend, BackendError, ChatSummary, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT,
+        FakeBackend, MessagePage, SendAllowList, Server, StartupState, Update,
     };
     use tokio::sync::mpsc::Receiver;
     use tokio::sync::mpsc::error::TryRecvError;
@@ -695,6 +709,73 @@ mod tests {
     /// emits no-ops until the object is exposed to QML.
     fn rig(backend: fn() -> FakeBackend, open_on_start: Option<&str>) -> Rig {
         let (core, events) = Core::spawn(backend).unwrap();
+        wire(core, events, open_on_start)
+    }
+
+    /// The demo data, but claiming to talk to Signal's staging servers, so the core
+    /// guards its sends with the allow-list exactly as it guards presage's.
+    #[derive(Debug)]
+    struct OnStaging(FakeBackend);
+
+    impl Backend for OnStaging {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+
+        fn server(&self) -> Option<Server> {
+            Some(Server::Staging)
+        }
+
+        async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
+            self.0.accounts().await
+        }
+
+        async fn link_device(
+            &self,
+            device_name: &str,
+            on_url: &mut dyn FnMut(String),
+        ) -> Result<AccountSummary, BackendError> {
+            self.0.link_device(device_name, on_url).await
+        }
+
+        async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+            self.0.chats(account).await
+        }
+
+        async fn messages(
+            &self,
+            account: &AccountId,
+            chat: &ChatId,
+            before: Option<&MessageId>,
+            limit: u32,
+        ) -> Result<MessagePage, BackendError> {
+            self.0.messages(account, chat, before, limit).await
+        }
+
+        async fn send_text(
+            &self,
+            account: &AccountId,
+            chat: &ChatId,
+            text: &str,
+        ) -> Result<Message, BackendError> {
+            self.0.send_text(account, chat, text).await
+        }
+
+        async fn mark_read(
+            &self,
+            account: &AccountId,
+            chat: &ChatId,
+            up_to: &MessageId,
+        ) -> Result<(), BackendError> {
+            self.0.mark_read(account, chat, up_to).await
+        }
+
+        async fn next_update(&self) -> Update {
+            self.0.next_update().await
+        }
+    }
+
+    fn wire(core: Core, events: Receiver<Event>, open_on_start: Option<&str>) -> Rig {
         let models = Models::default();
         let hub = UiHub::new(
             core.sender(),
@@ -733,6 +814,18 @@ mod tests {
 
         fn demo() -> Self {
             let mut rig = rig(FakeBackend::demo_static, None);
+            rig.hub.refresh();
+            rig.settle();
+            rig
+        }
+
+        /// The demo data behind the send allow-list `allow` (as in
+        /// `LUNFA_SEND_ALLOW_LIST`), the way the window runs presage.
+        fn on_staging(allow: &str) -> Self {
+            let allow = SendAllowList::parse(allow).unwrap();
+            let (core, events) =
+                Core::spawn_with(allow, || OnStaging(FakeBackend::demo_static())).unwrap();
+            let mut rig = wire(core, events, None);
             rig.hub.refresh();
             rig.settle();
             rig
@@ -933,6 +1026,57 @@ mod tests {
         assert_eq!(rig.models.newest().status, "failed");
         assert_eq!(rig.hub.last_error, "no network");
         rig.finish();
+    }
+
+    #[test]
+    fn a_send_the_allow_list_refuses_says_so_and_is_marked_not_sent() {
+        let mut rig = Rig::on_staging("");
+        assert_eq!(rig.hub.server, "staging");
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(rig.hub.send_text("hola".to_owned()));
+        rig.settle();
+        let refused = rig.models.newest();
+        assert!(refused.mine);
+        assert_eq!(refused.status, "failed", "the bubble shows it was not sent");
+        assert!(
+            refused.key.starts_with("local-"),
+            "never stored: {}",
+            refused.key
+        );
+        assert_eq!(
+            rig.hub.last_error,
+            "Not sent: this chat isn't on the send allow-list (LUNFA_SEND_ALLOW_LIST)."
+        );
+        assert!(rig.hub.pending.is_empty());
+        // The chat list did not move: nothing was sent.
+        let row = rig.models.chats.borrow()[0].clone();
+        assert_eq!(row.preview, "Si hay, llevo el vino 🍷");
+        rig.finish();
+    }
+
+    #[test]
+    fn a_chat_on_the_allow_list_sends_as_usual() {
+        let mut rig = Rig::on_staging("note-to-self, chat-martin");
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert!(rig.hub.send_text("hola".to_owned()));
+        rig.settle();
+        assert_eq!(rig.models.newest().status, "sent");
+        assert_eq!(rig.hub.last_error, "");
+        rig.finish();
+    }
+
+    #[test]
+    fn other_send_failures_keep_the_core_s_words() {
+        assert_eq!(
+            send_failure_text(ErrorCode::Backend, "no network".into()),
+            "no network"
+        );
+        assert!(
+            send_failure_text(ErrorCode::NotAllowed, "add it with --allow-send".into())
+                .starts_with("Not sent: ")
+        );
     }
 
     #[test]

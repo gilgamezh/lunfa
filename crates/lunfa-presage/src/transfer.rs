@@ -134,7 +134,7 @@ impl Pending {
             pni: Some(data.service_ids.pni),
             phonenumber,
             // Moved, not copied: libsignal-service keeps it in a plain `String` we cannot
-            // wipe (#21), so at least there is only that one copy.
+            // wipe (#58), so at least there is only that one copy.
             password: Some(std::mem::take(&mut *password)),
             device_id: data.device_id.and_then(|id| id.try_into().ok()),
         };

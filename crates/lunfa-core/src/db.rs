@@ -18,10 +18,10 @@
 use std::fmt;
 use std::path::Path;
 
-use sqlx::ConnectOptions as _;
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
+use sqlx::{ConnectOptions as _, Connection as _};
 use zeroize::Zeroizing;
 
 /// The app database's file name inside an account directory.
@@ -103,6 +103,11 @@ impl From<sqlx::Error> for DbError {
 }
 
 /// One account's open app database. Cheap to clone: clones share the connection.
+///
+/// **Close it with [`AppDb::close`] before the process exits.** Dropping it leaves sqlx's
+/// connection thread to close SQLite on its own, and if that races the process exiting,
+/// SQLCipher frees its cipher state while the C runtime tears the libraries down, and the
+/// process crashes with SIGSEGV (seen in CI on 08/12/2026).
 #[derive(Debug, Clone)]
 pub struct AppDb {
     pool: SqlitePool,
@@ -119,45 +124,39 @@ impl AppDb {
     ///   a plaintext SQLite file.
     /// - [`DbError::Migrate`] or [`DbError::Sql`] if the file cannot be opened or updated.
     pub async fn open(path: &Path, key: &DbKey) -> Result<Self, DbError> {
+        // The key check connects with pragmas that don't read the file. Under a wrong key
+        // the first read fails, and a connection that fails inside sqlx (in `connect`, or
+        // in a pool after an error) is dropped there without being closed (see the type's
+        // docs). `synchronous` reads the file, so only the pool sets it.
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .pragma("key", String::clone(&key.pragma_value()))
             .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
             .disable_statement_logging();
+
+        // Check the key on one connection of our own, closed whatever the outcome, before
+        // any pool exists.
+        let mut conn = SqliteConnection::connect_with(&options).await?;
+        let checked = check_and_set_up(&mut conn).await;
+        let closed = conn.close().await;
+        checked?;
+        closed?;
+
         // One connection: the core thread is the only writer, and reads are small.
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(options)
+            .connect_with(options.synchronous(SqliteSynchronous::Normal))
             .await?;
-        let db = Self { pool };
-        db.check_encrypted().await?;
-        sqlx::migrate!()
-            .run(&db.pool)
-            .await
-            .map_err(|err| match err {
+        let migrated = sqlx::migrate!().run(&pool).await;
+        if let Err(err) = migrated {
+            pool.close().await;
+            return Err(match err {
                 sqlx::migrate::MigrateError::Execute(sql) => DbError::from(sql),
                 other => DbError::Migrate(other),
-            })?;
-        Ok(db)
-    }
-
-    /// Fails unless SQLCipher is present and the key decrypts the file.
-    async fn check_encrypted(&self) -> Result<(), DbError> {
-        // Plain SQLite ignores `PRAGMA key` silently; only SQLCipher answers this.
-        let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
-            .fetch_optional(&self.pool)
-            .await?;
-        if version.is_none_or(|v| v.is_empty()) {
-            return Err(DbError::NotEncrypted);
+            });
         }
-        // The first read of the file: fails with SQLITE_NOTADB under a wrong key.
-        sqlx::query("SELECT count(*) FROM sqlite_master")
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        Ok(Self { pool })
     }
 
     /// The newest schema version applied.
@@ -182,6 +181,31 @@ impl AppDb {
     fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+}
+
+/// Fails unless SQLCipher is present and the key decrypts the file, then turns on WAL
+/// (stored in the file, so every later connection uses it).
+async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
+    // Plain SQLite ignores `PRAGMA key` silently; only SQLCipher answers this.
+    let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
+        .fetch_optional(&mut *conn)
+        .await?;
+    if version.is_none_or(|v| v.is_empty()) {
+        return Err(DbError::NotEncrypted);
+    }
+    // The first read of the file: fails with SQLITE_NOTADB under a wrong key.
+    sqlx::query("SELECT count(*) FROM sqlite_master")
+        .execute(&mut *conn)
+        .await?;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(DbError::Sql(sqlx::Error::Protocol(format!(
+            "the database stayed in journal mode {mode}, not WAL"
+        ))));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -247,6 +271,7 @@ mod tests {
         let db = open_new(&dir).await;
         assert_eq!(db.schema_version().await.unwrap(), 20_261_208_120_000);
         sample(&db).await;
+        db.close().await;
     }
 
     #[tokio::test]
@@ -267,6 +292,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied, 1);
+        db.close().await;
     }
 
     #[tokio::test]
@@ -371,6 +397,7 @@ mod tests {
             .await
             .unwrap();
         assert!(search("cosa").await.is_empty());
+        db.close().await;
     }
 
     #[tokio::test]
@@ -399,6 +426,7 @@ mod tests {
         ] {
             assert!(exec(&db, bad).await.is_err(), "accepted: {bad}");
         }
+        db.close().await;
     }
 
     #[tokio::test]
@@ -424,6 +452,7 @@ mod tests {
                     .unwrap();
             assert_eq!(count, 0, "{table}");
         }
+        db.close().await;
     }
 
     #[tokio::test]
@@ -448,5 +477,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(unread().await, 0);
+        db.close().await;
     }
 }

@@ -6,9 +6,12 @@
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
 mod chats;
+mod desktop;
 mod format;
 mod hub;
 mod models;
+mod notify;
+mod settings;
 mod timeline;
 
 use std::cell::RefCell;
@@ -24,6 +27,7 @@ use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
 use tokio::sync::mpsc;
 
+use crate::desktop::TrayNotifier;
 use crate::format::LocalClock;
 use crate::hub::UiHub;
 use crate::models::{ChatListModel, MessageListModel, QtSink};
@@ -196,14 +200,37 @@ fn run(args: &Args) -> Result<ExitCode> {
         messages: messages.borrow().get_thread_handle(),
     };
 
+    // The window's settings. Without a data root (no home directory) it still starts,
+    // with defaults, and nothing is saved.
+    let settings_path = match lunfa_core::storage::data_root(args.data_dir.as_deref()) {
+        Ok(root) => Some(root.join(settings::FILE_NAME)),
+        Err(err) => {
+            tracing::warn!("no data directory, so settings won't be saved: {err}");
+            None
+        }
+    };
+    let privacy = settings_path
+        .as_deref()
+        .map(settings::load_privacy)
+        .unwrap_or_default();
+
     let hub = Rc::new(RefCell::new(UiHub::new(
         core.sender(),
         Box::new(sink),
         Box::new(LocalClock),
         args.open_chat.clone(),
+        privacy,
     )));
     UiHub::attach_qobject(&hub);
     let handle = hub.borrow().get_thread_handle();
+    let notifier = desktop_notifier(&hub);
+    hub.borrow_mut().set_notifier(notifier);
+    if let Some(path) = settings_path {
+        // The thread ends on its own once the hub, and with it the saver, is dropped.
+        let (saver, _detached) = settings::Saver::start(path)?;
+        hub.borrow_mut()
+            .on_privacy_changed(Box::new(move |privacy| saver.save(privacy)));
+    }
 
     let pump = std::thread::Builder::new()
         .name("lunfa-ui-pump".to_owned())
@@ -245,6 +272,17 @@ fn run(args: &Args) -> Result<ExitCode> {
         Ok(code) => ExitCode::from(code),
         Err(_) => ExitCode::FAILURE,
     })
+}
+
+/// Where notifications go: the desktop's notification service on Linux, else the tray
+/// icon's message (see `desktop.rs`).
+fn desktop_notifier(hub: &Rc<RefCell<UiHub>>) -> Box<dyn notify::Notifier> {
+    #[cfg(target_os = "linux")]
+    match desktop::dbus::DbusNotifier::start(hub.borrow().get_thread_handle()) {
+        Ok(notifier) => return Box::new(notifier),
+        Err(err) => tracing::info!("using the tray for notifications: {err:#}"),
+    }
+    Box::new(TrayNotifier::new(hub.borrow().get_thread_handle()))
 }
 
 /// Moves core events to the Qt thread: waits for one, takes whatever else is already

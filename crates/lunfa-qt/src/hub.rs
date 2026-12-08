@@ -7,6 +7,8 @@
 //! - The chat list and the open chat's messages are list models. The hub decides what
 //!   changes ([`ChatList`], [`Timeline`]) and hands the changes to a [`ModelSink`], which
 //!   applies them after the hub's borrow ends (see `models.rs`).
+//! - Desktop notifications: [`Notifications`] decides, a [`Notifier`] shows them. The hub
+//!   says which messages count: not our own, and not the open chat while it is on screen.
 //! - Nothing here may panic: a panic in a slot aborts the app (§6, §7). Failures become
 //!   the `lastError` property and the `errorOccurred` signal.
 
@@ -15,13 +17,15 @@ use std::time::Instant;
 
 use lunfa_core::{
     AccountId, ChatId, ChatKind, Command, CommandSender, ErrorCode, Event, LOAD_MESSAGES_DEFAULT,
-    Message, MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, TEXT_MAX_CHARS,
+    Message, MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, StartupState,
+    TEXT_MAX_CHARS,
 };
 use qtbridge::qobject;
 
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::models::ModelSink;
+use crate::notify::{ChatInfo, Group, Notifications, Notifier, NotifyOp, Privacy, Toast};
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
 /// What a request we sent was for, so its answer lands in the right place.
@@ -92,6 +96,12 @@ pub(crate) struct UiHub {
     unseen: bool,
     /// The backend answered `unsupported` to a mark_read: stop asking.
     mark_read_unsupported: bool,
+    notifications: Notifications,
+    notifier: Box<dyn Notifier>,
+    /// The group of the last notification shown as a tray message, for when it's clicked.
+    tray_group: Option<Group>,
+    /// Called with the new level when the person changes it, to save it.
+    save_privacy: Box<dyn FnMut(Privacy)>,
 
     version: String,
     backend: String,
@@ -109,6 +119,8 @@ pub(crate) struct UiHub {
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
+    unread_total: i32,
+    notification_privacy: String,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -129,6 +141,7 @@ impl UiHub {
         sink: Box<dyn ModelSink>,
         clock: Box<dyn Clock>,
         open_on_start: Option<ChatId>,
+        privacy: Privacy,
     ) -> Self {
         let waiting = String::from("…");
         Self {
@@ -146,6 +159,10 @@ impl UiHub {
             marked: HashMap::new(),
             unseen: false,
             mark_read_unsupported: false,
+            notifications: Notifications::new(privacy),
+            notifier: Box::new(NoNotifier),
+            tray_group: None,
+            save_privacy: Box::new(|_| {}),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
             server: String::new(),
@@ -162,6 +179,34 @@ impl UiHub {
             has_older: false,
             loading_older: false,
             at_latest: true,
+            unread_total: 0,
+            notification_privacy: privacy.as_str().to_owned(),
+        }
+    }
+
+    /// Sends notifications here from now on (the desktop's, once the hub has a thread
+    /// handle to give it).
+    pub(crate) fn set_notifier(&mut self, notifier: Box<dyn Notifier>) {
+        self.notifier = notifier;
+    }
+
+    /// Calls `save` whenever the person picks another privacy level.
+    pub(crate) fn on_privacy_changed(&mut self, save: Box<dyn FnMut(Privacy)>) {
+        self.save_privacy = save;
+    }
+}
+
+/// Shows nothing: until the desktop's notifier is set, and where there is none.
+#[derive(Debug)]
+pub(crate) struct NoNotifier;
+
+impl Notifier for NoNotifier {
+    fn apply(&self, ops: Vec<NotifyOp>) {
+        if !ops.is_empty() {
+            tracing::debug!(
+                count = ops.len(),
+                "no notifier: dropping notification changes"
+            );
         }
     }
 }
@@ -225,6 +270,18 @@ impl UiHub {
     );
     // False after scrolling far up dropped the newest rows; scrolling down reloads them.
     qproperty!("atLatest", Member = at_latest, Notify = at_latest_changed);
+    // Unread messages in every chat, for the tray.
+    qproperty!(
+        "unreadTotal",
+        Member = unread_total,
+        Notify = unread_total_changed
+    );
+    // "name_and_message", "name_only" or "nothing".
+    qproperty!(
+        "notificationPrivacy",
+        Member = notification_privacy,
+        Notify = notification_privacy_changed
+    );
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -248,6 +305,19 @@ impl UiHub {
     fn loading_older_changed(&mut self);
     #[qsignal]
     fn at_latest_changed(&mut self);
+    #[qsignal]
+    fn unread_total_changed(&mut self);
+    #[qsignal]
+    fn notification_privacy_changed(&mut self);
+
+    /// Bring the window to the front: a notification was clicked.
+    #[qsignal]
+    fn raise_requested(&mut self);
+
+    /// Show this as the tray icon's message: the fallback where the desktop has no
+    /// notification service Lunfa can use.
+    #[qsignal]
+    fn tray_message(&mut self, title: String, body: String);
 
     /// A command failed. `request_id` matches the id the slot used.
     #[qsignal]
@@ -397,6 +467,34 @@ impl UiHub {
         true
     }
 
+    /// Picks what notifications say: `name_and_message`, `name_only` or `nothing`. Saved
+    /// for the next start.
+    #[qslot]
+    fn set_notification_privacy(&mut self, name: String) {
+        let Some(privacy) = Privacy::from_name(&name) else {
+            tracing::warn!("unknown notification privacy level; keeping the current one");
+            return;
+        };
+        if privacy == self.notifications.privacy() {
+            return;
+        }
+        let ops = self.notifications.set_privacy(privacy);
+        self.notifier.apply(ops);
+        update!(
+            self.notification_privacy = privacy.as_str().to_owned(),
+            notification_privacy_changed
+        );
+        (self.save_privacy)(privacy);
+    }
+
+    /// The tray's message (the fallback notification) was clicked.
+    #[qslot]
+    fn tray_message_clicked(&mut self) {
+        if let Some(group) = self.tray_group.take() {
+            self.notification_activated(&group);
+        }
+    }
+
     /// Re-labels times and day headers; QML calls it every minute.
     #[qslot]
     fn refresh_times(&mut self) {
@@ -438,6 +536,9 @@ impl UiHub {
                 }
             }
             Event::StartupState { state, .. } => {
+                if state == StartupState::Ready {
+                    self.notifications.queue_drained();
+                }
                 update!(
                     self.startup_state = state.as_str().to_owned(),
                     startup_state_changed
@@ -510,6 +611,7 @@ impl UiHub {
             Event::MessageAdded { account, message } => {
                 if self.account.as_ref() == Some(&account) {
                     let incoming = !message.from_me && self.timeline.chat() == Some(&message.chat);
+                    self.maybe_notify(&message);
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                     if incoming {
@@ -527,6 +629,12 @@ impl UiHub {
             Event::ChatUpdated { account, chat } => {
                 if self.account.as_ref() == Some(&account) {
                     let open = self.timeline.chat() == Some(&chat.id);
+                    if let Some(op) = self
+                        .notifications
+                        .unread_changed(&chat.id, chat.unread_count)
+                    {
+                        self.notifier.apply(vec![op]);
+                    }
                     let ops = self.chats.upsert(&*self.clock, chat);
                     self.sink.chats(ops);
                     self.sync_chat_count();
@@ -570,6 +678,8 @@ impl UiHub {
             return;
         }
         self.account = account.clone();
+        let ops = self.notifications.clear();
+        self.notifier.apply(ops);
         let ops = self.chats.replace(&*self.clock, Vec::new());
         self.sink.chats(ops);
         let ops = self.timeline.open(None, false);
@@ -585,6 +695,54 @@ impl UiHub {
                 account,
             });
         }
+    }
+
+    /// Notifies about `message` unless it is ours or its chat is on screen. Before the
+    /// queue is drained [`Notifications`] says no.
+    fn maybe_notify(&mut self, message: &Message) {
+        if message.from_me || (self.viewing && self.timeline.chat() == Some(&message.chat)) {
+            return;
+        }
+        let fallback = message.sender_name.as_deref().unwrap_or("New chat");
+        let info = match self.chats.get(&message.chat) {
+            Some(chat) => ChatInfo {
+                title: &chat.title,
+                kind: chat.kind,
+            },
+            None => ChatInfo {
+                title: fallback,
+                kind: ChatKind::Direct,
+            },
+        };
+        if let Some(op) = self.notifications.incoming(info, message) {
+            self.notifier.apply(vec![op]);
+        }
+    }
+
+    /// A notification was clicked: close it, open its chat and bring the window up.
+    pub(crate) fn notification_activated(&mut self, group: &Group) {
+        tracing::info!("a notification was clicked; opening its chat");
+        self.notifications.dismissed(group);
+        // Some servers (dunst) leave a clicked notification up until it times out.
+        self.notifier.apply(vec![NotifyOp::Close(group.clone())]);
+        if let Group::Chat(chat) = group
+            && self.chats.get(chat).is_some()
+        {
+            self.open_chat(chat.as_str().to_owned());
+        }
+        self.raise_requested();
+    }
+
+    /// The desktop closed a notification (dismissed, or timed out where the server
+    /// removes them): its count starts again.
+    pub(crate) fn notification_closed(&mut self, group: &Group) {
+        self.notifications.dismissed(group);
+    }
+
+    /// Shows a notification as the tray icon's message ([`TrayNotifier`]).
+    pub(crate) fn show_tray_message(&mut self, toast: Toast) {
+        self.tray_group = Some(toast.group);
+        self.tray_message(toast.title, toast.body);
     }
 
     /// Marks the open chat read up to its newest stored message, when that is on screen
@@ -722,6 +880,8 @@ impl UiHub {
     fn sync_chat_count(&mut self) {
         let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
         update!(self.chat_count = count, chat_count_changed);
+        let unread = i32::try_from(self.chats.unread_total()).unwrap_or(i32::MAX);
+        update!(self.unread_total = unread, unread_total_changed);
     }
 
     fn request_id(&mut self) -> RequestId {
@@ -816,6 +976,18 @@ mod tests {
         models: Models,
         core: Core,
         events: Receiver<Event>,
+        /// Every notification change the hub asked for, in order.
+        notes: Rc<RefCell<Vec<NotifyOp>>>,
+    }
+
+    /// Records notification changes instead of showing them.
+    #[derive(Debug)]
+    struct Recorder(Rc<RefCell<Vec<NotifyOp>>>);
+
+    impl Notifier for Recorder {
+        fn apply(&self, ops: Vec<NotifyOp>) {
+            self.0.borrow_mut().extend(ops);
+        }
     }
 
     /// A hub wired to a real core on `backend`. No Qt app runs: qtbridge makes signal
@@ -890,17 +1062,21 @@ mod tests {
 
     fn wire(core: Core, events: Receiver<Event>, open_on_start: Option<&str>) -> Rig {
         let models = Models::default();
-        let hub = UiHub::new(
+        let mut hub = UiHub::new(
             core.sender(),
             Box::new(models.clone()),
             Box::new(CLOCK),
             open_on_start.map(|id| ChatId::try_from(id).unwrap()),
+            Privacy::default(),
         );
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        hub.set_notifier(Box::new(Recorder(Rc::clone(&notes))));
         Rig {
             hub,
             models,
             core,
             events,
+            notes,
         }
     }
 
@@ -1011,6 +1187,29 @@ mod tests {
 
         fn account() -> AccountId {
             AccountId::try_from(DEMO_ACCOUNT).unwrap()
+        }
+
+        /// The notifications shown since the last call, as (title, body).
+        fn take_shown(&self) -> Vec<(String, String)> {
+            self.take_notes()
+                .into_iter()
+                .filter_map(|op| match op {
+                    NotifyOp::Show(t) => Some((t.title, t.body)),
+                    NotifyOp::Close(_) => None,
+                })
+                .collect()
+        }
+
+        fn take_notes(&self) -> Vec<NotifyOp> {
+            std::mem::take(&mut *self.notes.borrow_mut())
+        }
+
+        /// Delivers `message` as if it had just arrived.
+        fn arrive(&mut self, message: Message) {
+            self.hub.apply_events(vec![Event::MessageAdded {
+                account: Rig::account(),
+                message,
+            }]);
         }
 
         fn finish(self) {
@@ -1544,6 +1743,167 @@ mod tests {
             message: "boom".into(),
         }]);
         assert_eq!(rig.hub.last_error, "boom");
+        rig.finish();
+    }
+
+    fn from(id: &str, chat: &str, sender: &str, text: &str) -> Message {
+        Message {
+            sender_name: Some(sender.into()),
+            text: text.into(),
+            ..incoming(id, chat)
+        }
+    }
+
+    #[test]
+    fn nothing_notifies_before_the_queue_is_drained() {
+        let mut rig = rig(FakeBackend::demo_static, None);
+        // By hand, before the core's own events: the account is known, `ready` is not.
+        rig.hub.apply_events(vec![Event::Accounts {
+            request_id: RequestId(999),
+            accounts: vec![AccountSummary { id: Rig::account() }],
+        }]);
+        rig.arrive(from("n-1", "chat-martin", "Martín", "backlog"));
+        assert_eq!(rig.take_notes(), Vec::new(), "still draining");
+        rig.hub.apply_events(vec![Event::StartupState {
+            request_id: None,
+            state: StartupState::DrainQueue,
+        }]);
+        rig.arrive(from("n-2", "chat-martin", "Martín", "backlog"));
+        assert_eq!(rig.take_notes(), Vec::new(), "still draining");
+        rig.hub.apply_events(vec![Event::StartupState {
+            request_id: None,
+            state: StartupState::Ready,
+        }]);
+        rig.arrive(from("n-3", "chat-martin", "Martín", "¿venís?"));
+        assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
+        rig.finish();
+    }
+
+    #[test]
+    fn messages_notify_unless_ours_or_on_screen() {
+        let mut rig = Rig::demo();
+        assert!(rig.hub.notifications.live(), "the demo core reported ready");
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        rig.take_notes();
+
+        // Ours (sent from the phone, say): never.
+        let mine = Message {
+            from_me: true,
+            sender_name: None,
+            ..incoming("n-1", "group-asado")
+        };
+        rig.arrive(mine);
+        assert_eq!(rig.take_notes(), Vec::new());
+
+        // The open chat while it's on screen: no; scrolled up or the window inactive: yes.
+        rig.hub.set_viewing(true);
+        rig.arrive(from("n-2", "chat-martin", "Martín", "uno"));
+        assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+        rig.hub.set_viewing(false);
+        rig.arrive(from("n-3", "chat-martin", "Martín", "dos"));
+        assert_eq!(rig.take_shown(), [("Martín".into(), "dos".into())]);
+
+        // Another chat: yes, titled from the chat list, with the sender in groups.
+        rig.hub.set_viewing(true);
+        rig.arrive(from("n-4", "group-asado", "Lucía", "Llevo el vino"));
+        assert_eq!(
+            rig.take_shown(),
+            [("Asado del domingo".into(), "Lucía: Llevo el vino".into())]
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn reading_the_chat_closes_its_notification() {
+        let mut rig = Rig::demo();
+        rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+        rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+        assert_eq!(
+            rig.take_shown(),
+            [
+                ("Martín".into(), "uno".into()),
+                ("Martín (2)".into(), "dos".into())
+            ]
+        );
+        // Read here: open it on screen; the core marks it read and sends unread 0.
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert_eq!(rig.badge("chat-martin"), (0, String::new()));
+        let martin = ChatId::try_from("chat-martin").unwrap();
+        assert_eq!(rig.take_notes(), [NotifyOp::Close(Group::Chat(martin))]);
+        rig.finish();
+    }
+
+    #[test]
+    fn clicking_a_notification_opens_its_chat_and_restarts_the_count() {
+        let mut rig = Rig::demo();
+        rig.arrive(from("n-1", "group-asado", "Lucía", "uno"));
+        let asado = Group::Chat(ChatId::try_from("group-asado").unwrap());
+        rig.take_notes();
+        rig.hub.notification_activated(&asado);
+        assert_eq!(rig.hub.current_chat_title, "Asado del domingo");
+        assert_eq!(rig.take_notes(), [NotifyOp::Close(asado.clone())]);
+        rig.settle();
+        rig.take_notes();
+        rig.arrive(from("n-2", "group-asado", "Lucía", "dos"));
+        assert_eq!(
+            rig.take_shown(),
+            [("Asado del domingo".into(), "Lucía: dos".into())],
+            "not (2): the clicked one is gone"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn the_privacy_level_changes_the_text_and_is_saved() {
+        let mut rig = Rig::demo();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&saved);
+        rig.hub
+            .on_privacy_changed(Box::new(move |p| log.borrow_mut().push(p)));
+        assert_eq!(rig.hub.notification_privacy, "name_and_message");
+        rig.arrive(from("n-1", "chat-martin", "Martín", "secreto"));
+        rig.take_notes();
+
+        rig.hub.set_notification_privacy("name_only".into());
+        assert_eq!(rig.hub.notification_privacy, "name_only");
+        let martin = ChatId::try_from("chat-martin").unwrap();
+        assert_eq!(
+            rig.take_notes(),
+            [NotifyOp::Close(Group::Chat(martin))],
+            "the old text goes"
+        );
+        rig.arrive(from("n-2", "chat-martin", "Martín", "secreto"));
+        assert_eq!(rig.take_shown(), [("Martín".into(), "New message".into())]);
+
+        rig.hub.set_notification_privacy("nothing".into());
+        rig.take_notes();
+        rig.arrive(from("n-3", "chat-martin", "Martín", "secreto"));
+        assert_eq!(rig.take_shown(), [("Lunfa".into(), "New message".into())]);
+
+        rig.hub.set_notification_privacy("loud".into());
+        rig.hub.set_notification_privacy("nothing".into());
+        assert_eq!(rig.hub.notification_privacy, "nothing");
+        assert_eq!(
+            *saved.borrow(),
+            [Privacy::NameOnly, Privacy::Nothing],
+            "saved once per real change"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn the_unread_total_follows_the_chat_list() {
+        let mut rig = Rig::demo();
+        let sum: i32 = rig.models.chats.borrow().iter().map(|r| r.unread).sum();
+        assert!(sum > 0);
+        assert_eq!(rig.hub.unread_total, sum);
+        rig.hub.set_viewing(true);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        assert_eq!(rig.hub.unread_total, sum - 2, "Martín's 2 were read");
         rig.finish();
     }
 }

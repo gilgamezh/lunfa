@@ -1,0 +1,444 @@
+//! Desktop notifications: what to show, when, and what it says.
+//!
+//! [`Notifications`] is plain Rust with no Qt and no D-Bus. The hub tells it what happened
+//! (an incoming message, a chat's new unread count, startup reaching `ready`) and it answers
+//! with [`NotifyOp`]s, which a [`Notifier`] shows on the desktop. The rules follow
+//! `SPEC.md` ("Startup", "The Telegram feel"):
+//!
+//! - **Nothing before the queue is drained.** The phone may already have read what arrived
+//!   while Lunfa was closed.
+//! - **One notification per chat,** updated in place as more messages arrive, and closed
+//!   when the chat's unread count reaches 0, wherever it was read (here or on the phone).
+//! - **Three privacy levels** ([`Privacy`]). With [`Privacy::Nothing`] every chat shares one
+//!   notification, so not even the number of chats writing to you shows.
+//!
+//! Which messages count (not our own, not the chat being looked at) is the hub's call: it
+//! knows what is on screen.
+
+use std::collections::{BTreeSet, HashMap};
+
+use lunfa_core::{ChatId, ChatKind, Message};
+
+/// The most characters of a message a notification shows.
+const BODY_MAX_CHARS: usize = 200;
+
+/// What a notification may say about a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum Privacy {
+    /// The chat's name and the message (Signal Desktop's default).
+    #[default]
+    NameAndMessage,
+    /// The chat's name, and how many messages; never their text.
+    NameOnly,
+    /// Only that something arrived: "Lunfa", "New message".
+    Nothing,
+}
+
+impl Privacy {
+    /// Every level, in the order a menu lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::NameAndMessage, Self::NameOnly, Self::Nothing];
+
+    /// The name used in settings and in QML.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NameAndMessage => "name_and_message",
+            Self::NameOnly => "name_only",
+            Self::Nothing => "nothing",
+        }
+    }
+
+    /// The level with this name, if there is one.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+}
+
+/// Which notification a message goes into.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Group {
+    /// One per chat.
+    Chat(ChatId),
+    /// One for everything ([`Privacy::Nothing`]).
+    All,
+}
+
+/// One notification, as the desktop shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Toast {
+    /// Which notification this is; showing the same group again replaces it.
+    pub(crate) group: Group,
+    /// The first line: the chat's name, or "Lunfa".
+    pub(crate) title: String,
+    /// The rest: the newest message, or a count.
+    pub(crate) body: String,
+}
+
+/// A change to the desktop's notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotifyOp {
+    /// Show this notification, replacing the group's earlier one.
+    Show(Toast),
+    /// Take the group's notification away.
+    Close(Group),
+}
+
+/// Where the hub sends its notification changes: the desktop, or a recorder in tests.
+pub(crate) trait Notifier: std::fmt::Debug {
+    /// Shows or closes notifications. Must not block: the hub runs on the Qt thread.
+    fn apply(&self, ops: Vec<NotifyOp>);
+}
+
+/// A chat as a notification needs it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChatInfo<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) kind: ChatKind,
+}
+
+/// What one group's notification is showing.
+#[derive(Debug, Default)]
+struct Shown {
+    /// Messages in it since it was last closed.
+    count: u32,
+    /// The chats in it: one for [`Group::Chat`], any number for [`Group::All`].
+    chats: BTreeSet<ChatId>,
+}
+
+/// The notification state of one account.
+#[derive(Debug, Default)]
+pub(crate) struct Notifications {
+    privacy: Privacy,
+    /// The core reported the queue drained at least once.
+    live: bool,
+    shown: HashMap<Group, Shown>,
+}
+
+impl Notifications {
+    pub(crate) fn new(privacy: Privacy) -> Self {
+        Self {
+            privacy,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn privacy(&self) -> Privacy {
+        self.privacy
+    }
+
+    /// Whether incoming messages notify yet.
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> bool {
+        self.live
+    }
+
+    /// The core reported the queue drained (startup state `ready`): from now on, messages
+    /// notify.
+    //
+    // TODO(#29): a reconnect drains a backlog too. Startup only goes forward, so core will
+    // add a separate connection-state event; until then that backlog notifies.
+    pub(crate) fn queue_drained(&mut self) {
+        self.live = true;
+    }
+
+    /// A message to notify about arrived in `chat`. `None` before the queue is drained.
+    pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<NotifyOp> {
+        if !self.live {
+            return None;
+        }
+        let group = self.group_of(&message.chat);
+        let shown = self.shown.entry(group.clone()).or_default();
+        shown.count = shown.count.saturating_add(1);
+        shown.chats.insert(message.chat.clone());
+        let toast = toast(self.privacy, group, shown, chat, message);
+        Some(NotifyOp::Show(toast))
+    }
+
+    /// `chat` now has `unread` unread messages. At 0 its notification closes: it was read,
+    /// here or on another device. With [`Privacy::Nothing`] the shared notification closes
+    /// once every chat in it is read.
+    pub(crate) fn unread_changed(&mut self, chat: &ChatId, unread: u32) -> Option<NotifyOp> {
+        if unread > 0 {
+            return None;
+        }
+        let group = self.group_of(chat);
+        let shown = self.shown.get_mut(&group)?;
+        shown.chats.remove(chat);
+        if !shown.chats.is_empty() {
+            return None;
+        }
+        self.shown.remove(&group);
+        Some(NotifyOp::Close(group))
+    }
+
+    /// The desktop says this notification went away (dismissed or clicked): start its count
+    /// again.
+    pub(crate) fn dismissed(&mut self, group: &Group) {
+        self.shown.remove(group);
+    }
+
+    /// Changes the privacy level. Notifications already shown were written for the old
+    /// level, so they close.
+    pub(crate) fn set_privacy(&mut self, privacy: Privacy) -> Vec<NotifyOp> {
+        if privacy == self.privacy {
+            return Vec::new();
+        }
+        self.privacy = privacy;
+        let mut groups: Vec<Group> = self.shown.drain().map(|(g, _)| g).collect();
+        groups.sort();
+        groups.into_iter().map(NotifyOp::Close).collect()
+    }
+
+    /// Closes everything, as when the account goes away.
+    pub(crate) fn clear(&mut self) -> Vec<NotifyOp> {
+        let mut groups: Vec<Group> = self.shown.drain().map(|(g, _)| g).collect();
+        groups.sort();
+        groups.into_iter().map(NotifyOp::Close).collect()
+    }
+
+    fn group_of(&self, chat: &ChatId) -> Group {
+        match self.privacy {
+            Privacy::Nothing => Group::All,
+            Privacy::NameAndMessage | Privacy::NameOnly => Group::Chat(chat.clone()),
+        }
+    }
+}
+
+/// "New message", "3 new messages".
+fn count_text(count: u32) -> String {
+    match count {
+        0 | 1 => String::from("New message"),
+        n => format!("{n} new messages"),
+    }
+}
+
+/// The chat's name, with the count once there is more than one: "Martín (3)".
+fn titled(title: &str, count: u32) -> String {
+    if count > 1 {
+        format!("{title} ({count})")
+    } else {
+        title.to_owned()
+    }
+}
+
+fn toast(
+    privacy: Privacy,
+    group: Group,
+    shown: &Shown,
+    chat: ChatInfo<'_>,
+    message: &Message,
+) -> Toast {
+    let (title, body) = match privacy {
+        Privacy::NameAndMessage => {
+            let text = one_line(&message.text, BODY_MAX_CHARS);
+            let text = if text.is_empty() {
+                String::from("Message")
+            } else {
+                text
+            };
+            let body = match (chat.kind, message.sender_name.as_deref()) {
+                (ChatKind::Group, Some(sender)) => format!("{sender}: {text}"),
+                _ => text,
+            };
+            (titled(chat.title, shown.count), body)
+        }
+        Privacy::NameOnly => (chat.title.to_owned(), count_text(shown.count)),
+        Privacy::Nothing => (String::from("Lunfa"), count_text(shown.count)),
+    };
+    Toast { group, title, body }
+}
+
+/// The text on one line, cut to `max` characters with an ellipsis.
+fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(chat: &str) -> ChatId {
+        ChatId::try_from(chat).unwrap()
+    }
+
+    fn message(chat: &str, sender: Option<&str>, text: &str) -> Message {
+        Message {
+            id: lunfa_core::MessageId::try_from("m1").unwrap(),
+            chat: id(chat),
+            from_me: false,
+            sender_name: sender.map(str::to_owned),
+            text: text.to_owned(),
+            sent_at_ms: 1,
+            status: None,
+        }
+    }
+
+    const MARTIN: ChatInfo<'static> = ChatInfo {
+        title: "Martín",
+        kind: ChatKind::Direct,
+    };
+    const ASADO: ChatInfo<'static> = ChatInfo {
+        title: "Asado del domingo",
+        kind: ChatKind::Group,
+    };
+
+    fn live(privacy: Privacy) -> Notifications {
+        let mut n = Notifications::new(privacy);
+        n.queue_drained();
+        n
+    }
+
+    fn shown(op: Option<NotifyOp>) -> Toast {
+        match op {
+            Some(NotifyOp::Show(toast)) => toast,
+            other => panic!("expected a notification, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nothing_notifies_until_the_queue_is_drained() {
+        let mut n = Notifications::new(Privacy::NameAndMessage);
+        assert!(!n.live());
+        assert_eq!(
+            n.incoming(MARTIN, &message("chat-martin", None, "hola")),
+            None
+        );
+        n.queue_drained();
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "hola")));
+        assert_eq!(
+            (toast.title.as_str(), toast.body.as_str()),
+            ("Martín", "hola")
+        );
+        assert_eq!(
+            toast.group,
+            Group::Chat(id("chat-martin")),
+            "the backlog was not counted"
+        );
+    }
+
+    #[test]
+    fn each_privacy_level_says_only_what_it_allows() {
+        let msg = message("group-asado", Some("Lucía"), "Llevo el vino");
+        let toast = shown(live(Privacy::NameAndMessage).incoming(ASADO, &msg));
+        assert_eq!(toast.title, "Asado del domingo");
+        assert_eq!(toast.body, "Lucía: Llevo el vino");
+
+        let toast = shown(live(Privacy::NameOnly).incoming(ASADO, &msg));
+        assert_eq!(toast.title, "Asado del domingo");
+        assert_eq!(toast.body, "New message");
+        assert!(!toast.body.contains("vino") && !toast.body.contains("Lucía"));
+
+        let toast = shown(live(Privacy::Nothing).incoming(ASADO, &msg));
+        assert_eq!(
+            (toast.title.as_str(), toast.body.as_str()),
+            ("Lunfa", "New message")
+        );
+        assert_eq!(toast.group, Group::All);
+    }
+
+    #[test]
+    fn a_chat_keeps_one_notification_that_counts_up() {
+        let mut n = live(Privacy::NameAndMessage);
+        shown(n.incoming(MARTIN, &message("chat-martin", None, "uno")));
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "dos")));
+        assert_eq!(toast.title, "Martín (2)");
+        assert_eq!(toast.body, "dos", "the newest message");
+        assert_eq!(toast.group, Group::Chat(id("chat-martin")));
+
+        let mut n = live(Privacy::NameOnly);
+        for _ in 0..3 {
+            n.incoming(MARTIN, &message("chat-martin", None, "x"));
+        }
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "x")));
+        assert_eq!(
+            (toast.title.as_str(), toast.body.as_str()),
+            ("Martín", "4 new messages")
+        );
+    }
+
+    #[test]
+    fn reading_a_chat_closes_its_notification_and_restarts_the_count() {
+        let mut n = live(Privacy::NameAndMessage);
+        n.incoming(MARTIN, &message("chat-martin", None, "uno"));
+        n.incoming(MARTIN, &message("chat-martin", None, "dos"));
+        assert_eq!(n.unread_changed(&id("chat-martin"), 1), None);
+        assert_eq!(
+            n.unread_changed(&id("chat-martin"), 0),
+            Some(NotifyOp::Close(Group::Chat(id("chat-martin"))))
+        );
+        assert_eq!(n.unread_changed(&id("chat-martin"), 0), None, "closed once");
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        assert_eq!(toast.title, "Martín");
+    }
+
+    #[test]
+    fn the_shared_notification_closes_when_every_chat_in_it_is_read() {
+        let mut n = live(Privacy::Nothing);
+        n.incoming(MARTIN, &message("chat-martin", None, "a"));
+        let toast = shown(n.incoming(ASADO, &message("group-asado", Some("Lucía"), "b")));
+        assert_eq!(toast.body, "2 new messages");
+        assert_eq!(n.unread_changed(&id("chat-martin"), 0), None);
+        assert_eq!(
+            n.unread_changed(&id("group-asado"), 0),
+            Some(NotifyOp::Close(Group::All))
+        );
+    }
+
+    #[test]
+    fn changing_the_level_closes_what_was_written_for_the_old_one() {
+        let mut n = live(Privacy::NameAndMessage);
+        n.incoming(MARTIN, &message("chat-martin", None, "a"));
+        n.incoming(ASADO, &message("group-asado", None, "b"));
+        assert_eq!(n.set_privacy(Privacy::NameAndMessage), Vec::new());
+        assert_eq!(
+            n.set_privacy(Privacy::Nothing),
+            vec![
+                NotifyOp::Close(Group::Chat(id("chat-martin"))),
+                NotifyOp::Close(Group::Chat(id("group-asado"))),
+            ]
+        );
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "c")));
+        assert_eq!(
+            (toast.title.as_str(), toast.body.as_str()),
+            ("Lunfa", "New message")
+        );
+    }
+
+    #[test]
+    fn a_dismissed_notification_starts_counting_again() {
+        let mut n = live(Privacy::NameOnly);
+        n.incoming(MARTIN, &message("chat-martin", None, "a"));
+        n.dismissed(&Group::Chat(id("chat-martin")));
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "b")));
+        assert_eq!(toast.body, "New message");
+        assert_eq!(
+            n.clear(),
+            vec![NotifyOp::Close(Group::Chat(id("chat-martin")))]
+        );
+    }
+
+    #[test]
+    fn long_or_empty_messages_stay_short_and_on_one_line() {
+        let mut n = live(Privacy::NameAndMessage);
+        let long = "a\n".repeat(400);
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, &long)));
+        assert_eq!(toast.body.chars().count(), BODY_MAX_CHARS);
+        assert!(toast.body.ends_with('…') && !toast.body.contains('\n'));
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "  ")));
+        assert_eq!(toast.body, "Message");
+    }
+
+    #[test]
+    fn privacy_names_round_trip() {
+        for level in Privacy::ALL {
+            assert_eq!(Privacy::from_name(level.as_str()), Some(level));
+        }
+        assert_eq!(Privacy::from_name("loud"), None);
+        assert_eq!(Privacy::default(), Privacy::NameAndMessage);
+    }
+}

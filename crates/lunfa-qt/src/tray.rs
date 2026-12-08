@@ -92,7 +92,13 @@ mod tests {
             if update {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(&path, &want).unwrap();
-            } else if std::fs::read_to_string(&path).ok().as_deref() != Some(want.as_str()) {
+            } else if std::fs::read_to_string(&path)
+                .ok()
+                // A Windows checkout may turn the line ending into CRLF.
+                .map(|text| text.replace("\r\n", "\n"))
+                .as_deref()
+                != Some(want.as_str())
+            {
                 stale.push(path.display().to_string());
             }
         }

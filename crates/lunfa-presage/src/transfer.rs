@@ -125,21 +125,17 @@ impl Pending {
             return Ok(None);
         };
         let key = Zeroizing::new(key);
-        // presage keeps the device password crate-private but serialises it with the
-        // registration data (its store saves it the same way), so read it from there.
-        // A presage patch could expose the credentials instead (research/link-and-sync.md).
-        let password = serde_json::to_value(data)
-            .ok()
-            .and_then(|value| value.get("password")?.as_str().map(str::to_owned))
-            .ok_or_else(|| BackendError::new("could not read this device's credentials"))?;
         let phonenumber = (&data.phone_number)
             .try_into_e164()
             .map_err(|_| BackendError::new("the account's phone number is not valid"))?;
+        let mut password = device_password(data)?;
         let credentials = ServiceCredentials {
             aci: Some(data.service_ids.aci),
             pni: Some(data.service_ids.pni),
             phonenumber,
-            password: Some(password),
+            // Moved, not copied: libsignal-service keeps it in a plain `String` we cannot
+            // wipe (#21), so at least there is only that one copy.
+            password: Some(std::mem::take(&mut *password)),
             device_id: data.device_id.and_then(|id| id.try_into().ok()),
         };
         let push = PushService::new(data.signal_servers, Some(credentials), USER_AGENT);
@@ -290,6 +286,51 @@ async fn wait_for_archive(push: &PushService, until: Instant) -> Result<Offer, B
     }
 }
 
+/// This device's password, read from presage's registration data.
+///
+/// presage keeps the password crate-private but serialises it with the registration
+/// data (its store saves it the same way), so read it from there. The serialised form
+/// also holds the profile key and the phone number, so it goes into one buffer that is
+/// sized up front (growing would leave unwiped copies behind) and wiped on drop, and
+/// only the `password` field is parsed out of it. A presage patch could expose the
+/// credentials instead (`research/link-and-sync.md`).
+///
+/// # Errors
+///
+/// If the data does not serialise or has no `password` string.
+fn device_password(data: &impl serde::Serialize) -> Result<Zeroizing<String>, BackendError> {
+    #[derive(serde::Deserialize)]
+    struct Credentials {
+        password: String,
+    }
+
+    let unreadable = || BackendError::new("could not read this device's credentials");
+    let json = serialise_wiped(data).map_err(|_| unreadable())?;
+    let Credentials { password } = serde_json::from_slice(&json).map_err(|_| unreadable())?;
+    Ok(Zeroizing::new(password))
+}
+
+/// Serialises `value` as JSON into a buffer that is wiped on drop and never reallocates.
+fn serialise_wiped(value: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    /// Counts the bytes written, so the real buffer can be sized exactly.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(count.0));
+    serde_json::to_writer(&mut *json, value)?;
+    Ok(json)
+}
+
 /// Downloads the archive from the transit CDN, at most [`MAX_ARCHIVE_BYTES`].
 async fn download(push: &mut PushService, cdn: u32, key: String) -> Result<Vec<u8>, BackendError> {
     let failed = |err: &dyn std::fmt::Display| {
@@ -419,5 +460,50 @@ mod tests {
             key: "secret-cdn-key".to_owned(),
         };
         assert_eq!(format!("{offer:?}"), "Archive { cdn: 3, .. }");
+    }
+
+    /// presage's real `RegistrationData`, from fake values. Deserialised because its
+    /// password field is crate-private; a presage bump that renames it fails here.
+    fn registration_data(password: &str) -> presage::manager::RegistrationData {
+        use presage::libsignal_service::prelude::phonenumber;
+
+        let phone_number = phonenumber::parse(None, "+15555550100").unwrap();
+        // From text, not `from_value`: presage's profile key reads a borrowed string.
+        let json = serde_json::json!({
+            "signal_servers": "Staging",
+            "device_name": "lunfa test",
+            "phone_number": phone_number,
+            "uuid": "00000000-0000-4000-8000-000000000001",
+            "pni": "00000000-0000-4000-8000-000000000002",
+            "password": password,
+            "device_id": 2,
+            "registration_id": 1234,
+            "profile_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+        });
+        serde_json::from_str(&json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn the_device_password_is_read_from_presage_registration_data() {
+        let data = registration_data("not-a-real-password");
+        let password = device_password(&data).unwrap();
+        assert_eq!(password.as_str(), "not-a-real-password");
+    }
+
+    #[test]
+    fn data_without_a_password_is_an_error_that_shows_no_data() {
+        let err = device_password(&serde_json::json!({ "profile_key": "c2VjcmV0" })).unwrap_err();
+        assert_eq!(err.to_string(), "could not read this device's credentials");
+        let err = device_password(&serde_json::json!({ "password": 7 })).unwrap_err();
+        assert_eq!(err.to_string(), "could not read this device's credentials");
+    }
+
+    #[test]
+    fn the_serialised_registration_data_never_reallocates() {
+        // Growing the buffer would free a partial copy without wiping it.
+        let data = registration_data("not-a-real-password");
+        let json = serialise_wiped(&data).unwrap();
+        assert_eq!(json.capacity(), json.len());
+        assert_eq!(&json[..], serde_json::to_vec(&data).unwrap());
     }
 }

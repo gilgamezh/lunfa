@@ -3,6 +3,7 @@
 // core Command. Only this file talks to the hub; the panes get plain properties.
 import QtQuick
 import QtQuick.Controls
+import Qt.labs.platform as Platform
 
 ApplicationWindow {
     id: window
@@ -15,6 +16,8 @@ ApplicationWindow {
     required property int screenshotDelay
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme
+    // The platform can show a tray icon (main.rs, tray_available).
+    required property bool trayAvailable
 
     width: 1040
     height: 700
@@ -65,7 +68,9 @@ ApplicationWindow {
             emptyText: window.hub.accounts === "none linked"
                 ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
                 : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
+            notificationPrivacy: window.hub.notificationPrivacy
             onChatActivated: (chatId) => window.hub.openChat(chatId)
+            onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
         }
 
         ConversationPane {
@@ -125,6 +130,56 @@ ApplicationWindow {
             toast.message = message
             toastTimer.restart()
         }
+        // A notification was clicked.
+        function onRaiseRequested() { window.bringToFront() }
+    }
+
+    function bringToFront() {
+        window.show()
+        window.raise()
+        window.requestActivate()
+    }
+
+    // The tray icon. Only where the platform has a tray without Qt Widgets (never offscreen,
+    // where Qt Labs Platform would log a critical error instead).
+    Loader {
+        id: trayLoader
+        active: window.trayAvailable && Qt.platform.pluginName !== "offscreen"
+        sourceComponent: Platform.SystemTrayIcon {
+            visible: true
+            icon.source: Qt.resolvedUrl(window.hub.trayIcon)
+            tooltip: window.hub.unreadTotal > 0
+                ? qsTr("Lunfa: %n unread", "", window.hub.unreadTotal)
+                : "Lunfa"
+
+            onActivated: (reason) => {
+                if (reason !== Platform.SystemTrayIcon.Trigger)
+                    return
+                if (window.visible && window.active)
+                    window.hide()
+                else
+                    window.bringToFront()
+            }
+            // The fallback notification (desktop.rs, TrayNotifier) was clicked.
+            onMessageClicked: window.hub.trayMessageClicked()
+
+            menu: Platform.Menu {
+                Platform.MenuItem {
+                    text: qsTr("Open Lunfa")
+                    onTriggered: window.bringToFront()
+                }
+                Platform.MenuItem {
+                    text: qsTr("Quit")
+                    onTriggered: Qt.quit()
+                }
+            }
+        }
+    }
+
+    Connections {
+        target: window.hub
+        enabled: trayLoader.item !== null
+        function onTrayMessage(title, body) { trayLoader.item.showMessage(title, body) }
     }
 
     // "14:05" turns into "Yesterday" at midnight.

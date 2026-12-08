@@ -132,10 +132,11 @@ impl Notifications {
     }
 
     /// The core reported the queue drained (startup state `ready`): from now on, messages
-    /// notify.
+    /// notify. Until #62 the core says `ready` before presage drains, so the backlog at
+    /// startup notifies too.
     //
-    // TODO(#29): a reconnect drains a backlog too. Startup only goes forward, so core will
-    // add a separate connection-state event; until then that backlog notifies.
+    // TODO(#63): a reconnect drains a backlog as well. Startup only goes forward, so the
+    // core adds a connection-state event for that; until then a reconnect backlog notifies.
     pub(crate) fn queue_drained(&mut self) {
         self.live = true;
     }

@@ -13,6 +13,7 @@ mod models;
 mod notify;
 mod settings;
 mod timeline;
+mod tray;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -258,6 +259,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         _ => "",
     };
     app.set_initial_property("colorScheme", &QString::from(scheme));
+    app.set_initial_property("trayAvailable", &tray_available());
     load_main_qml(&mut app)?;
 
     let code = app.run();
@@ -283,6 +285,17 @@ fn desktop_notifier(hub: &Rc<RefCell<UiHub>>) -> Box<dyn notify::Notifier> {
         Err(err) => tracing::info!("using the tray for notifications: {err:#}"),
     }
     Box::new(TrayNotifier::new(hub.borrow().get_thread_handle()))
+}
+
+/// Whether the platform can show a tray icon without Qt Widgets: Windows and macOS always
+/// can; Linux needs a StatusNotifierItem host. QML also skips it offscreen.
+fn tray_available() -> bool {
+    #[cfg(target_os = "linux")]
+    let available = desktop::dbus::tray_host_available();
+    #[cfg(not(target_os = "linux"))]
+    let available = true;
+    tracing::info!(available, "tray");
+    available
 }
 
 /// Moves core events to the Qt thread: waits for one, takes whatever else is already

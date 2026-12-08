@@ -120,6 +120,7 @@ pub(crate) struct UiHub {
     loading_older: bool,
     at_latest: bool,
     unread_total: i32,
+    tray_icon: String,
     notification_privacy: String,
 }
 
@@ -180,6 +181,7 @@ impl UiHub {
             loading_older: false,
             at_latest: true,
             unread_total: 0,
+            tray_icon: crate::tray::icon_file(0),
             notification_privacy: privacy.as_str().to_owned(),
         }
     }
@@ -276,6 +278,8 @@ impl UiHub {
         Member = unread_total,
         Notify = unread_total_changed
     );
+    // The tray icon for the unread count, relative to Main.qml (see tray.rs).
+    qproperty!("trayIcon", Member = tray_icon, Notify = tray_icon_changed);
     // "name_and_message", "name_only" or "nothing".
     qproperty!(
         "notificationPrivacy",
@@ -307,6 +311,8 @@ impl UiHub {
     fn at_latest_changed(&mut self);
     #[qsignal]
     fn unread_total_changed(&mut self);
+    #[qsignal]
+    fn tray_icon_changed(&mut self);
     #[qsignal]
     fn notification_privacy_changed(&mut self);
 
@@ -734,12 +740,13 @@ impl UiHub {
     }
 
     /// The desktop closed a notification (dismissed, or timed out where the server
-    /// removes them): its count starts again.
+    /// removes them): its count starts again. Only the D-Bus notifier reports closes.
+    #[cfg(target_os = "linux")]
     pub(crate) fn notification_closed(&mut self, group: &Group) {
         self.notifications.dismissed(group);
     }
 
-    /// Shows a notification as the tray icon's message ([`TrayNotifier`]).
+    /// Shows a notification as the tray icon's message ([`crate::desktop::TrayNotifier`]).
     pub(crate) fn show_tray_message(&mut self, toast: Toast) {
         self.tray_group = Some(toast.group);
         self.tray_message(toast.title, toast.body);
@@ -880,8 +887,14 @@ impl UiHub {
     fn sync_chat_count(&mut self) {
         let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
         update!(self.chat_count = count, chat_count_changed);
-        let unread = i32::try_from(self.chats.unread_total()).unwrap_or(i32::MAX);
-        update!(self.unread_total = unread, unread_total_changed);
+        let total = self.chats.unread_total();
+        let unread = i32::try_from(total).unwrap_or(i32::MAX);
+        if self.unread_total != unread {
+            self.unread_total = unread;
+            self.unread_total_changed();
+            self.tray_icon = crate::tray::icon_file(total);
+            self.tray_icon_changed();
+        }
     }
 
     fn request_id(&mut self) -> RequestId {
@@ -1904,6 +1917,8 @@ mod tests {
         rig.hub.open_chat("chat-martin".to_owned());
         rig.settle();
         assert_eq!(rig.hub.unread_total, sum - 2, "Martín's 2 were read");
+        let total = u32::try_from(sum - 2).unwrap();
+        assert_eq!(rig.hub.tray_icon, crate::tray::icon_file(total));
         rig.finish();
     }
 }

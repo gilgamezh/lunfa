@@ -5,7 +5,7 @@
 //!   a fallback for Windows and macOS until Lunfa has an app identity for native toasts
 //!   (D3, #24; packaging, #49), and for Linux desktops with no notification service.
 //!   It shows one message at a time and can't close one.
-//! - [`dbus::DbusNotifier`] (Linux): `org.freedesktop.Notifications` over the session bus,
+//! - `dbus::DbusNotifier` (Linux): `org.freedesktop.Notifications` over the session bus,
 //!   as Telegram Desktop does outside Flatpak. Each chat's notification is replaced in place
 //!   and closed when read; clicking one opens its chat. The notification portal (for
 //!   Flatpak) comes with packaging (#49).
@@ -279,6 +279,42 @@ pub(crate) mod dbus {
                 _ => {}
             }
         }
+    }
+
+    /// Whether a tray (StatusNotifierItem host) can show Lunfa's icon. Without Qt Widgets,
+    /// `Qt.labs.platform`'s tray works on Linux only through a StatusNotifierWatcher on the
+    /// session bus, which is what Qt checks too; with none it logs a critical error. Sway with
+    /// waybar, KDE and GNOME with the AppIndicator extension have one.
+    pub(crate) fn tray_host_available() -> bool {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        runtime.block_on(async {
+            let check = async {
+                let conn = Connection::session().await?;
+                let reply = conn
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.kde.StatusNotifierWatcher",),
+                    )
+                    .await?;
+                reply.body().deserialize::<bool>()
+            };
+            match tokio::time::timeout(CONNECT_TIMEOUT, check).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "no tray: the session bus didn't answer");
+                    false
+                }
+                Err(_) => false,
+            }
+        })
     }
 
     /// Which server id shows which group. Other apps' ids never get in: only ids the server

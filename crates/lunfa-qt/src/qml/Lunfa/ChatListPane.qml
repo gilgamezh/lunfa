@@ -13,8 +13,11 @@ Rectangle {
     property string server: ""
     property bool demo: false
     property string emptyText: ""
+    // What notifications say: "name_and_message", "name_only" or "nothing".
+    property string notificationPrivacy: "name_and_message"
 
     signal chatActivated(string chatId)
+    signal notificationPrivacyPicked(string level)
 
     color: Theme.sidebar
 
@@ -50,6 +53,47 @@ Rectangle {
                 visible: pane.demo
                 color: Theme.badgeMuted
                 text: qsTr("DEMO")
+            }
+        }
+
+        // The app menu: a stock button and menu, in the platform's style (docs/design.md).
+        ToolButton {
+            id: menuButton
+            anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
+            text: "⋮"
+            font.pixelSize: 18
+            Accessible.name: qsTr("Menu")
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Menu")
+            onClicked: appMenu.open()
+
+            Menu {
+                id: appMenu
+                x: menuButton.width - width
+                y: menuButton.height
+
+                Menu {
+                    title: qsTr("Notifications")
+
+                    ActionGroup { id: privacyGroup; exclusive: true }
+
+                    Repeater {
+                        model: [
+                            { level: "name_and_message", label: qsTr("Name and message") },
+                            { level: "name_only", label: qsTr("Name only") },
+                            { level: "nothing", label: qsTr("No name or message") }
+                        ]
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: modelData.label
+                            checkable: true
+                            checked: pane.notificationPrivacy === modelData.level
+                            ActionGroup.group: privacyGroup
+                            onTriggered: pane.notificationPrivacyPicked(modelData.level)
+                        }
+                    }
+                }
             }
         }
     }

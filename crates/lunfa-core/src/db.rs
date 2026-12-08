@@ -1,0 +1,452 @@
+//! Lunfa's app database: one SQLCipher file per account ([`APP_DB_FILE`] in the account's
+//! directory), holding chats, messages, reactions, attachments and the full-text index
+//! (`SPEC.md`, "Storage and secrets"; #28). The schema is in `migrations/`.
+//!
+//! - **Always encrypted.** [`AppDb::open`] refuses to run on an SQLite build without
+//!   SQLCipher ([`DbError::NotEncrypted`]), and a wrong key or a plaintext file is
+//!   [`DbError::WrongKey`], never a fresh empty database over the old one.
+//! - **The key** is a random 256 bits ([`DbKey`]) given to SQLCipher as a raw key, so
+//!   SQLCipher skips its own passphrase KDF. Where it comes from (the OS keyring, or a
+//!   passphrase through Argon2id) is the next slice of #28.
+//! - **Never logged.** sqlx logs the statements it runs, and the key is set with one, so
+//!   statement logging is off for this database.
+//!
+//! Known gap: sqlx keeps the key, as text, in the pool's connect options so it can open new
+//! connections, and that copy is not wiped. SQLCipher needs the key for as long as the
+//! database is open anyway.
+
+use std::fmt;
+use std::path::Path;
+
+use sqlx::ConnectOptions as _;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
+use zeroize::Zeroizing;
+
+/// The app database's file name inside an account directory.
+pub const APP_DB_FILE: &str = "lunfa.sqlite";
+
+/// SQLite's result code for "file is not a database": what SQLCipher answers when the key
+/// does not decrypt the file.
+const SQLITE_NOTADB: &str = "26";
+
+/// The length of [`DbKey::pragma_value`]: `"x'`, 64 hex digits, `'"`.
+const PRAGMA_KEY_LEN: usize = 3 + 64 + 2;
+
+/// The 256-bit key that encrypts one account's app database. Wiped on drop; never printed.
+pub struct DbKey(Zeroizing<[u8; 32]>);
+
+impl DbKey {
+    /// A key from its bytes. Takes them by value so the caller's copy can be wiped.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// The value for `PRAGMA key`: SQLCipher's raw-key form, `"x'<64 hex digits>'"`.
+    fn pragma_value(&self) -> Zeroizing<String> {
+        // Sized exactly: growing would leave an unwiped copy of the key behind.
+        let mut value = Zeroizing::new(String::with_capacity(PRAGMA_KEY_LEN));
+        value.push_str("\"x'");
+        for byte in self.0.iter() {
+            for nibble in [byte >> 4, byte & 0x0f] {
+                let digit = if nibble < 10 {
+                    b'0' + nibble
+                } else {
+                    b'A' + (nibble - 10)
+                };
+                value.push(char::from(digit));
+            }
+        }
+        value.push_str("'\"");
+        value
+    }
+}
+
+impl fmt::Debug for DbKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DbKey(..)")
+    }
+}
+
+/// Failure to open or use the app database. Messages never contain keys or content.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DbError {
+    /// This build's SQLite has no SQLCipher, so the data would be stored in plaintext.
+    #[error("this build's SQLite cannot encrypt (no SQLCipher); refusing to store data")]
+    NotEncrypted,
+    /// The key does not decrypt the file, or the file is not an encrypted Lunfa database.
+    #[error("the key does not open this database, or it is not a Lunfa database")]
+    WrongKey,
+    /// The schema could not be brought up to date.
+    #[error("could not update the database schema")]
+    Migrate(#[source] sqlx::migrate::MigrateError),
+    /// Opening or querying the database failed.
+    #[error("database error")]
+    Sql(#[source] sqlx::Error),
+}
+
+impl From<sqlx::Error> for DbError {
+    fn from(err: sqlx::Error) -> Self {
+        let not_a_database = err
+            .as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| code == SQLITE_NOTADB);
+        if not_a_database {
+            Self::WrongKey
+        } else {
+            Self::Sql(err)
+        }
+    }
+}
+
+/// One account's open app database. Cheap to clone: clones share the connection.
+#[derive(Debug, Clone)]
+pub struct AppDb {
+    pool: SqlitePool,
+}
+
+impl AppDb {
+    /// Opens the database at `path` with `key`, creating it if the file does not exist,
+    /// and brings its schema up to date.
+    ///
+    /// # Errors
+    ///
+    /// - [`DbError::NotEncrypted`] if SQLite was built without SQLCipher.
+    /// - [`DbError::WrongKey`] if the file exists but `key` does not decrypt it, including
+    ///   a plaintext SQLite file.
+    /// - [`DbError::Migrate`] or [`DbError::Sql`] if the file cannot be opened or updated.
+    pub async fn open(path: &Path, key: &DbKey) -> Result<Self, DbError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .pragma("key", String::clone(&key.pragma_value()))
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .disable_statement_logging();
+        // One connection: the core thread is the only writer, and reads are small.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let db = Self { pool };
+        db.check_encrypted().await?;
+        sqlx::migrate!()
+            .run(&db.pool)
+            .await
+            .map_err(|err| match err {
+                sqlx::migrate::MigrateError::Execute(sql) => DbError::from(sql),
+                other => DbError::Migrate(other),
+            })?;
+        Ok(db)
+    }
+
+    /// Fails unless SQLCipher is present and the key decrypts the file.
+    async fn check_encrypted(&self) -> Result<(), DbError> {
+        // Plain SQLite ignores `PRAGMA key` silently; only SQLCipher answers this.
+        let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
+            .fetch_optional(&self.pool)
+            .await?;
+        if version.is_none_or(|v| v.is_empty()) {
+            return Err(DbError::NotEncrypted);
+        }
+        // The first read of the file: fails with SQLITE_NOTADB under a wrong key.
+        sqlx::query("SELECT count(*) FROM sqlite_master")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The newest schema version applied.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn schema_version(&self) -> Result<i64, DbError> {
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(version.unwrap_or(0))
+    }
+
+    /// Closes the database, waiting for its connection to finish.
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
+    #[cfg(test)]
+    fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A marker no SQLite page holds by chance: if it shows up in the file, it's plaintext.
+    const MARKER: &str = "lunfa-plaintext-marker-7f3a";
+
+    fn key(byte: u8) -> DbKey {
+        DbKey::from_bytes([byte; 32])
+    }
+
+    async fn open_new(dir: &tempfile::TempDir) -> AppDb {
+        AppDb::open(&dir.path().join(APP_DB_FILE), &key(1))
+            .await
+            .unwrap()
+    }
+
+    async fn exec(db: &AppDb, sql: &str) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(db.pool())
+            .await
+            .map(|_| ())
+    }
+
+    /// A chat with one message from someone else, and one of ours.
+    async fn sample(db: &AppDb) {
+        exec(
+            db,
+            "INSERT INTO chats (id, kind, title, last_activity_ms) \
+                 VALUES ('aci:a', 'direct', 'Ana', 20); \
+             INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms, body) \
+                 VALUES ('10:aci:a', 'aci:a', 'aci:a', 0, 10, 11, 'la canción de ayer'); \
+             INSERT INTO messages \
+                 (id, chat, author, from_me, sent_at_ms, received_at_ms, body, status) \
+                 VALUES ('20:aci:me', 'aci:a', 'aci:me', 1, 20, 20, 'dale', 'sent');",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn the_key_is_never_printed() {
+        assert_eq!(format!("{:?}", key(0xab)), "DbKey(..)");
+    }
+
+    #[test]
+    fn the_key_pragma_is_sqlciphers_raw_key_form() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x2d;
+        bytes[31] = 0xf9;
+        let value = DbKey::from_bytes(bytes).pragma_value();
+        assert_eq!(value.len(), PRAGMA_KEY_LEN);
+        assert_eq!(value.capacity(), PRAGMA_KEY_LEN);
+        assert!(value.starts_with("\"x'2D00"), "{}", value.as_str());
+        assert!(value.ends_with("00F9'\""), "{}", value.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_new_database_is_created_with_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_208_120_000);
+        sample(&db).await;
+    }
+
+    #[tokio::test]
+    async fn reopening_with_the_same_key_keeps_the_data_and_migrates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        db.close().await;
+
+        let db = open_new(&dir).await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(applied, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_refused_and_the_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(APP_DB_FILE);
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        db.close().await;
+        let before = std::fs::read(&path).unwrap();
+
+        let err = AppDb::open(&path, &key(2)).await.unwrap_err();
+        assert!(matches!(err, DbError::WrongKey), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_sqlite_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(APP_DB_FILE);
+        // An ordinary, unencrypted database, as read-marks.sqlite is today.
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let plain = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query("CREATE TABLE t (x INTEGER)")
+            .execute(&plain)
+            .await
+            .unwrap();
+        plain.close().await;
+
+        let err = AppDb::open(&path, &key(1)).await.unwrap_err();
+        assert!(matches!(err, DbError::WrongKey), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn nothing_reaches_the_disk_in_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(APP_DB_FILE);
+        let db = open_new(&dir).await;
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO chats (id, kind, title) VALUES ('aci:a', 'direct', '{MARKER}'); \
+                 INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms, body) \
+                     VALUES ('1:aci:a', 'aci:a', 'aci:a', 0, 1, 1, '{MARKER}');"
+            ),
+        )
+        .await
+        .unwrap();
+
+        // The write-ahead log holds the newest pages before a checkpoint: check it too.
+        let wal = dir.path().join(format!("{APP_DB_FILE}-wal"));
+        for file in [&path, &wal] {
+            let bytes = std::fs::read(file).unwrap();
+            assert!(!bytes.is_empty(), "{}", file.display());
+            assert!(
+                !bytes.starts_with(b"SQLite format 3\0"),
+                "{}",
+                file.display()
+            );
+            assert!(
+                !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+                "{} holds plaintext",
+                file.display()
+            );
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn search_finds_words_without_accents_and_follows_edits_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        let search = |term: &'static str| {
+            let pool = db.pool().clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT m.id FROM messages_fts f JOIN messages m ON m.seq = f.rowid \
+                     WHERE messages_fts MATCH ? ORDER BY m.seq",
+                )
+                .bind(term)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(search("cancion").await, ["10:aci:a"]);
+        assert_eq!(search("CANCIÓN").await, ["10:aci:a"]);
+
+        exec(
+            &db,
+            "UPDATE messages SET body = 'otra cosa' WHERE id = '10:aci:a'",
+        )
+        .await
+        .unwrap();
+        assert!(search("cancion").await.is_empty());
+        assert_eq!(search("cosa").await, ["10:aci:a"]);
+
+        exec(&db, "DELETE FROM messages WHERE id = '10:aci:a'")
+            .await
+            .unwrap();
+        assert!(search("cosa").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_schema_rejects_what_the_contract_does_not_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        for bad in [
+            // An unknown chat kind.
+            "INSERT INTO chats (id, kind, title) VALUES ('x', 'channel', 'X')",
+            // A message in a chat that doesn't exist.
+            "INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms) \
+                 VALUES ('1:aci:b', 'aci:nobody', 'aci:b', 0, 1, 1)",
+            // The same (author, sent time) twice: imports must merge, not duplicate.
+            "INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms) \
+                 VALUES ('other-id', 'aci:a', 'aci:a', 0, 10, 99)",
+            // A delivery status on someone else's message.
+            "INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms, status) \
+                 VALUES ('2:aci:a', 'aci:a', 'aci:a', 0, 2, 2, 'read')",
+            // A type SQLite would otherwise coerce (STRICT tables).
+            "INSERT INTO messages (id, chat, author, from_me, sent_at_ms, received_at_ms) \
+                 VALUES ('3:aci:a', 'aci:a', 'aci:a', 0, 'yesterday', 3)",
+            // An unknown attachment state.
+            "INSERT INTO attachments (message, position, content_type, size_bytes, state) \
+                 VALUES (1, 0, 'image/jpeg', 10, 'lost')",
+        ] {
+            assert!(exec(&db, bad).await.is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_chat_removes_its_messages_reactions_and_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        exec(
+            &db,
+            "INSERT INTO reactions (message, author, emoji, sent_at_ms) \
+                 SELECT seq, 'aci:me', '❤️', 30 FROM messages WHERE id = '10:aci:a'; \
+             INSERT INTO attachments (message, position, content_type, size_bytes) \
+                 SELECT seq, 0, 'image/jpeg', 1000 FROM messages WHERE id = '10:aci:a'; \
+             DELETE FROM chats WHERE id = 'aci:a';",
+        )
+        .await
+        .unwrap();
+        for table in ["messages", "reactions", "attachments"] {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_counts_come_from_the_read_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        let unread = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM messages m JOIN chats c ON c.id = m.chat \
+                 WHERE m.chat = 'aci:a' AND m.from_me = 0 AND m.sent_at_ms > c.read_up_to_ms",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+        };
+        assert_eq!(unread().await, 1);
+        exec(
+            &db,
+            "UPDATE chats SET read_up_to_ms = 10 WHERE id = 'aci:a'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unread().await, 0);
+    }
+}

@@ -2579,15 +2579,19 @@ name = "lunfa-core"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "libsqlite3-sys",
  "proptest",
  "serde",
  "serde_json",
+ "sqlx",
  "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

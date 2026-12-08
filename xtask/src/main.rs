@@ -68,7 +68,7 @@ const QT_CRATES: &[&str] = &[
 ];
 /// The only crate allowed to depend on the binding.
 const BINDING_CRATE: &str = "lunfa-qt";
-/// Crates that mean "Signal" (presage and what it brings: libsignal, SQLCipher).
+/// Crates that mean "Signal" (presage and what it brings: libsignal, zkgroup).
 const SIGNAL_CRATES: &[&str] = &[
     "presage",
     "presage-store-sqlite",
@@ -77,8 +77,10 @@ const SIGNAL_CRATES: &[&str] = &[
     "libsignal-core",
     "libsignal-net",
     "zkgroup",
-    "libsqlite3-sys",
 ];
+// libsqlite3-sys is not on that list: it's SQLite (SQLCipher through whisperfish's fork,
+// patched in the root Cargo.toml), and lunfa-core owns the app database (CLAUDE.md,
+// "Architecture"; #28). presage's own store, presage-store-sqlite, stays banned.
 /// The only crate allowed to depend on presage.
 const BACKEND_CRATE: &str = "lunfa-presage";
 

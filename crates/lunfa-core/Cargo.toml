@@ -10,13 +10,28 @@ repository.workspace = true
 
 [dependencies]
 directories.workspace = true
+# SQLCipher for the app database (src/db.rs), the same build presage-store-sqlite uses:
+# the workspace patches it to whisperfish's fork. Named here so lunfa-core alone (the MSRV
+# job, `cargo test -p lunfa-core`) still gets SQLCipher, not plain SQLite.
+libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher"] }
 serde.workspace = true
 serde_json.workspace = true
+# The app database (src/db.rs). The same sqlx presage-store-sqlite uses; migrate and macros
+# for the embedded migrations.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+# Wipes the app database key (src/db.rs).
+zeroize = "1.9.2"
+
+# SQLCipher needs a crypto library: Linux links the system's libcrypto and macOS uses
+# CommonCrypto, but Windows has neither, so build OpenSSL from source there (as in
+# lunfa-presage).
+[target.'cfg(windows)'.dependencies]
+libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
 proptest.workspace = true
@@ -24,6 +39,8 @@ serde_json.workspace = true
 strum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "test-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

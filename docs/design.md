@@ -106,3 +106,4 @@ Avatars and sender names use one of 8 tints, picked in Rust from the chat id or 
 |---|---|---|
 | 06/12/2026 | The chat list, bubbles, avatars and badges are drawn by Lunfa | No platform has native versions (principle 3) |
 | 06/12/2026 | The palette sets the native controls' colours from `Theme.qml` | So the text field and scroll bars match the chat surfaces in light and dark |
+| 08/12/2026 | The tray icon and its unread badge are Lunfa's own SVGs (`qml/Lunfa/icons/`, drawn by `tray.rs`), with a placeholder mark | A tray icon is always the app's own; the badge counts 1 to 9, then "9+", as Signal Desktop's does |

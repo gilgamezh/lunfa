@@ -37,6 +37,10 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.44"
+# Desktop notifications on Linux (org.freedesktop.Notifications), in lunfa-qt. On tokio,
+# which the workspace already has, instead of zbus's own runtime.
+zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "ansi", "std"] }
 
 # Lint policy: research/rust-best-practices.md §2. Every member opts in with `[lints] workspace = true`.

@@ -156,6 +156,14 @@ impl ChatList {
         self.entries.len()
     }
 
+    /// Unread messages across every chat, for the tray. Each chat's count is capped by the
+    /// core, so this is a floor once one is.
+    pub(crate) fn unread_total(&self) -> u32 {
+        self.entries
+            .iter()
+            .fold(0, |sum, (c, _)| sum.saturating_add(c.unread_count))
+    }
+
     /// The rows, as the model should hold them.
     #[cfg(test)]
     pub(crate) fn rows(&self) -> Vec<ChatRow> {

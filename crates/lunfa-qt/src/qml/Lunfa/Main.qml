@@ -32,16 +32,24 @@ ApplicationWindow {
     // The few stock controls (text field, scroll bars, spinner) take their colours from
     // the theme too, so they match in light and dark.
     palette.window: Theme.backdrop
-    palette.windowText: Theme.text
     palette.base: Theme.field
-    palette.text: Theme.text
     palette.button: Theme.header
-    palette.buttonText: Theme.text
     palette.highlight: Theme.accent
     palette.highlightedText: Theme.accentText
     palette.placeholderText: Theme.secondary
     palette.mid: Theme.divider
     palette.dark: Theme.secondary
+    // Text colours are set per group: a plain `palette.text` sets disabled controls too,
+    // and setting it again (when the scheme changes) would undo a disabled colour.
+    palette.active.windowText: Theme.text
+    palette.inactive.windowText: Theme.text
+    palette.disabled.windowText: Theme.secondary
+    palette.active.text: Theme.text
+    palette.inactive.text: Theme.text
+    palette.disabled.text: Theme.secondary
+    palette.active.buttonText: Theme.text
+    palette.inactive.buttonText: Theme.text
+    palette.disabled.buttonText: Theme.secondary
 
     // The open chat's newest messages are on screen in the active window. The hub
     // decides what to mark read from this (hub.rs, setViewing).

@@ -76,9 +76,13 @@ ApplicationWindow {
             emptyText: window.hub.accounts === "none linked"
                 ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
                 : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
+            notificationsEnabled: window.hub.notificationsEnabled
             notificationPrivacy: window.hub.notificationPrivacy
+            drawAttention: window.hub.drawAttention
             onChatActivated: (chatId) => window.hub.openChat(chatId)
+            onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
+            onDrawAttentionPicked: (enabled) => window.hub.setDrawAttention(enabled)
         }
 
         ConversationPane {
@@ -140,6 +144,12 @@ ApplicationWindow {
         }
         // A notification was clicked.
         function onRaiseRequested() { window.bringToFront() }
+        // A notification asks for attention: the taskbar flashes, the Dock bounces, or
+        // the window manager marks the window urgent. Not while the window is in use.
+        function onAttentionRequested(msec) {
+            if (!window.active)
+                window.alert(msec)
+        }
     }
 
     function bringToFront() {

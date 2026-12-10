@@ -11,6 +11,9 @@
 //!   when the chat's unread count reaches 0, wherever it was read (here or on the phone).
 //! - **Three privacy levels** ([`Privacy`]). With [`Privacy::Nothing`] every chat shares one
 //!   notification, so not even the number of chats writing to you shows.
+//! - **The person's switches** ([`Prefs`]), as in Signal Desktop: notifications can be
+//!   turned off, and can also draw attention to the window. Drawing attention is part of
+//!   notifying, so it stops when notifications are off.
 //!
 //! Which messages count (not our own, not the chat being looked at) is the hub's call: it
 //! knows what is on screen.
@@ -51,6 +54,39 @@ impl Privacy {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.as_str() == name)
     }
+}
+
+/// The person's notification settings. The defaults are Signal Desktop's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Prefs {
+    /// Show desktop notifications at all.
+    pub(crate) enabled: bool,
+    /// What they say.
+    pub(crate) privacy: Privacy,
+    /// Also ask the desktop to draw attention to the window: the taskbar entry flashes,
+    /// the Dock icon bounces, or the window manager marks the window urgent.
+    pub(crate) draw_attention: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            privacy: Privacy::default(),
+            // Off in Signal Desktop, on in Telegram Desktop. Off: on a tiling window
+            // manager an urgent window is loud.
+            draw_attention: false,
+        }
+    }
+}
+
+/// What an incoming message does to the desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Alert {
+    /// The notification to show.
+    pub(crate) show: NotifyOp,
+    /// Also draw attention to the window.
+    pub(crate) attention: bool,
 }
 
 /// Which notification a message goes into.
@@ -107,22 +143,22 @@ struct Shown {
 /// The notification state of one account.
 #[derive(Debug, Default)]
 pub(crate) struct Notifications {
-    privacy: Privacy,
+    prefs: Prefs,
     /// The core reported the queue drained at least once.
     live: bool,
     shown: HashMap<Group, Shown>,
 }
 
 impl Notifications {
-    pub(crate) fn new(privacy: Privacy) -> Self {
+    pub(crate) fn new(prefs: Prefs) -> Self {
         Self {
-            privacy,
+            prefs,
             ..Self::default()
         }
     }
 
-    pub(crate) fn privacy(&self) -> Privacy {
-        self.privacy
+    pub(crate) fn prefs(&self) -> Prefs {
+        self.prefs
     }
 
     /// Whether incoming messages notify yet.
@@ -142,16 +178,19 @@ impl Notifications {
     }
 
     /// A message to notify about arrived in `chat`. `None` before the queue is drained.
-    pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<NotifyOp> {
-        if !self.live {
+    pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<Alert> {
+        if !self.live || !self.prefs.enabled {
             return None;
         }
         let group = self.group_of(&message.chat);
         let shown = self.shown.entry(group.clone()).or_default();
         shown.count = shown.count.saturating_add(1);
         shown.chats.insert(message.chat.clone());
-        let toast = toast(self.privacy, group, shown, chat, message);
-        Some(NotifyOp::Show(toast))
+        let toast = toast(self.prefs.privacy, group, shown, chat, message);
+        Some(Alert {
+            show: NotifyOp::Show(toast),
+            attention: self.prefs.draw_attention,
+        })
     }
 
     /// `chat` now has `unread` unread messages. At 0 its notification closes: it was read,
@@ -180,13 +219,25 @@ impl Notifications {
     /// Changes the privacy level. Notifications already shown were written for the old
     /// level, so they close.
     pub(crate) fn set_privacy(&mut self, privacy: Privacy) -> Vec<NotifyOp> {
-        if privacy == self.privacy {
+        if privacy == self.prefs.privacy {
             return Vec::new();
         }
-        self.privacy = privacy;
-        let mut groups: Vec<Group> = self.shown.drain().map(|(g, _)| g).collect();
-        groups.sort();
-        groups.into_iter().map(NotifyOp::Close).collect()
+        self.prefs.privacy = privacy;
+        self.clear()
+    }
+
+    /// Turns notifications on or off. Off closes the ones shown.
+    pub(crate) fn set_enabled(&mut self, enabled: bool) -> Vec<NotifyOp> {
+        if enabled == self.prefs.enabled {
+            return Vec::new();
+        }
+        self.prefs.enabled = enabled;
+        if enabled { Vec::new() } else { self.clear() }
+    }
+
+    /// Whether incoming messages also draw attention to the window.
+    pub(crate) fn set_draw_attention(&mut self, draw_attention: bool) {
+        self.prefs.draw_attention = draw_attention;
     }
 
     /// Closes everything, as when the account goes away.
@@ -197,7 +248,7 @@ impl Notifications {
     }
 
     fn group_of(&self, chat: &ChatId) -> Group {
-        match self.privacy {
+        match self.prefs.privacy {
             Privacy::Nothing => Group::All,
             Privacy::NameAndMessage | Privacy::NameOnly => Group::Chat(chat.clone()),
         }
@@ -289,13 +340,16 @@ mod tests {
     };
 
     fn live(privacy: Privacy) -> Notifications {
-        let mut n = Notifications::new(privacy);
+        let mut n = Notifications::new(Prefs {
+            privacy,
+            ..Prefs::default()
+        });
         n.queue_drained();
         n
     }
 
-    fn shown(op: Option<NotifyOp>) -> Toast {
-        match op {
+    fn shown(alert: Option<Alert>) -> Toast {
+        match alert.map(|a| a.show) {
             Some(NotifyOp::Show(toast)) => toast,
             other => panic!("expected a notification, got {other:?}"),
         }
@@ -303,7 +357,7 @@ mod tests {
 
     #[test]
     fn nothing_notifies_until_the_queue_is_drained() {
-        let mut n = Notifications::new(Privacy::NameAndMessage);
+        let mut n = Notifications::new(Prefs::default());
         assert!(!n.live());
         assert_eq!(
             n.incoming(MARTIN, &message("chat-martin", None, "hola")),
@@ -441,5 +495,42 @@ mod tests {
         }
         assert_eq!(Privacy::from_name("loud"), None);
         assert_eq!(Privacy::default(), Privacy::NameAndMessage);
+    }
+
+    #[test]
+    fn turning_notifications_off_closes_them_and_stops_new_ones() {
+        let mut n = live(Privacy::NameAndMessage);
+        shown(n.incoming(MARTIN, &message("chat-martin", None, "uno")));
+        assert_eq!(
+            n.set_enabled(false),
+            vec![NotifyOp::Close(Group::Chat(id("chat-martin")))]
+        );
+        assert_eq!(n.set_enabled(false), Vec::new(), "already off");
+        assert_eq!(
+            n.incoming(MARTIN, &message("chat-martin", None, "dos")),
+            None
+        );
+        assert_eq!(n.set_enabled(true), Vec::new());
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        assert_eq!(toast.title, "Martín", "the count started again");
+    }
+
+    #[test]
+    fn attention_is_drawn_only_when_asked_and_notifications_are_on() {
+        let mut n = live(Privacy::NameAndMessage);
+        let alert = n.incoming(MARTIN, &message("chat-martin", None, "uno"));
+        assert_eq!(alert.map(|a| a.attention), Some(false), "off by default");
+        n.set_draw_attention(true);
+        let alert = n.incoming(MARTIN, &message("chat-martin", None, "dos"));
+        assert_eq!(alert.map(|a| a.attention), Some(true));
+        n.set_enabled(false);
+        assert_eq!(
+            n.incoming(MARTIN, &message("chat-martin", None, "tres")),
+            None
+        );
+        assert!(
+            n.prefs().draw_attention,
+            "the switch is kept for when they're back on"
+        );
     }
 }

@@ -210,9 +210,9 @@ fn run(args: &Args) -> Result<ExitCode> {
             None
         }
     };
-    let privacy = settings_path
+    let prefs = settings_path
         .as_deref()
-        .map(settings::load_privacy)
+        .map(settings::load)
         .unwrap_or_default();
 
     let hub = Rc::new(RefCell::new(UiHub::new(
@@ -220,7 +220,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         Box::new(sink),
         Box::new(LocalClock),
         args.open_chat.clone(),
-        privacy,
+        prefs,
     )));
     UiHub::attach_qobject(&hub);
     let handle = hub.borrow().get_thread_handle();
@@ -230,7 +230,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         // The thread ends on its own once the hub, and with it the saver, is dropped.
         let (saver, _detached) = settings::Saver::start(path)?;
         hub.borrow_mut()
-            .on_privacy_changed(Box::new(move |privacy| saver.save(privacy)));
+            .on_prefs_changed(Box::new(move |prefs| saver.save(prefs)));
     }
 
     let pump = std::thread::Builder::new()

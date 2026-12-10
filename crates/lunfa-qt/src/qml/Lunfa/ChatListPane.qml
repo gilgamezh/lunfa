@@ -13,11 +13,15 @@ Rectangle {
     property string server: ""
     property bool demo: false
     property string emptyText: ""
+    property bool notificationsEnabled: true
     // What notifications say: "name_and_message", "name_only" or "nothing".
     property string notificationPrivacy: "name_and_message"
+    property bool drawAttention: false
 
     signal chatActivated(string chatId)
+    signal notificationsEnabledPicked(bool enabled)
     signal notificationPrivacyPicked(string level)
+    signal drawAttentionPicked(bool enabled)
 
     color: Theme.sidebar
 
@@ -73,11 +77,26 @@ Rectangle {
                 x: menuButton.width - width
                 y: menuButton.height
 
+                // Signal Desktop's notification settings, in Telegram Desktop's words.
+                // Each item shows the hub's value: a click asks the hub, which owns it.
                 Menu {
                     title: qsTr("Notifications")
 
-                    ActionGroup { id: privacyGroup; exclusive: true }
+                    MenuItem {
+                        text: qsTr("Desktop notifications")
+                        checkable: true
+                        checked: pane.notificationsEnabled
+                        onTriggered: {
+                            pane.notificationsEnabledPicked(checked)
+                            checked = Qt.binding(() => pane.notificationsEnabled)
+                        }
+                    }
 
+                    MenuSeparator {}
+
+                    // One of three, like radio buttons. A click on the checked one would
+                    // uncheck it, so every click puts the binding back: the hub's level
+                    // stays checked, whatever was clicked.
                     Repeater {
                         model: [
                             { level: "name_and_message", label: qsTr("Name and message") },
@@ -87,10 +106,26 @@ Rectangle {
                         delegate: MenuItem {
                             required property var modelData
                             text: modelData.label
+                            enabled: pane.notificationsEnabled
                             checkable: true
                             checked: pane.notificationPrivacy === modelData.level
-                            ActionGroup.group: privacyGroup
-                            onTriggered: pane.notificationPrivacyPicked(modelData.level)
+                            onTriggered: {
+                                pane.notificationPrivacyPicked(modelData.level)
+                                checked = Qt.binding(() => pane.notificationPrivacy === modelData.level)
+                            }
+                        }
+                    }
+
+                    MenuSeparator {}
+
+                    MenuItem {
+                        text: qsTr("Draw attention to the window")
+                        enabled: pane.notificationsEnabled
+                        checkable: true
+                        checked: pane.drawAttention
+                        onTriggered: {
+                            pane.drawAttentionPicked(checked)
+                            checked = Qt.binding(() => pane.drawAttention)
                         }
                     }
                 }

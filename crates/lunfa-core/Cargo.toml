@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 directories.workspace = true
+# New app database keys (src/db.rs). The same getrandom oo7 uses.
+getrandom = "0.3.4"
 # SQLCipher for the app database (src/db.rs), the same build presage-store-sqlite uses:
 # the workspace patches it to whisperfish's fork. Named here so lunfa-core alone (the MSRV
 # job, `cargo test -p lunfa-core`) still gets SQLCipher, not plain SQLite.
@@ -32,6 +34,19 @@ zeroize = "1.9.2"
 # lunfa-presage).
 [target.'cfg(windows)'.dependencies]
 libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+# The OS keyring (src/secrets.rs): Credential Manager.
+keyring-core = "1.1.0"
+windows-native-keyring-store = "1.1.0"
+
+# The OS keyring (src/secrets.rs): the Keychain.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+keyring-core = "1.1.0"
+
+# The OS keyring (src/secrets.rs): the Secret portal inside Flatpak, Secret Service on the
+# host (research/rust-qt-signal-stack.md, section 5). Pure Rust (zbus), no libdbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { version = "0.7.3", default-features = false, features = ["tokio", "native_crypto"] }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -44,6 +44,33 @@ impl DbKey {
         Self(Zeroizing::new(bytes))
     }
 
+    /// A new random key from the OS's random source, made in place (no unwiped copy).
+    ///
+    /// # Errors
+    ///
+    /// If the OS has no random source to give.
+    pub fn random() -> Result<Self, getrandom::Error> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(key.as_mut_slice())?;
+        Ok(Self(key))
+    }
+
+    /// A key copied from `bytes`, which must be exactly 32 long.
+    #[must_use]
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        if bytes.len() != key.len() {
+            return None;
+        }
+        key.copy_from_slice(bytes);
+        Some(Self(key))
+    }
+
+    /// The key's bytes, to store it.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
     /// The value for `PRAGMA key`: SQLCipher's raw-key form, `"x'<64 hex digits>'"`.
     fn pragma_value(&self) -> Zeroizing<String> {
         // Sized exactly: growing would leave an unwiped copy of the key behind.

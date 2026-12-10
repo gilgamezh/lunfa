@@ -193,8 +193,10 @@ jobs:
           path: target/screenshots/
           if-no-files-found: warn
 
-  # The one required check. It runs whatever happened above and fails if any job failed or
-  # was cancelled; jobs the diff didn't need count as passed.
+  # The one required check. It runs whatever happened above and passes only if every job
+  # succeeded or was skipped (jobs the diff didn't need). Anything else fails it, including
+  # results not listed here: a macOS job that never got a runner reported `abandoned`, and
+  # a gate that only rejected `failure` and `cancelled` let #59 and #65 merge untested.
   passed:
     name: CI passed
     if: always()
@@ -205,4 +207,9 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "job results: $RESULTS"
-          case " $RESULTS " in *" failure "* | *" cancelled "*) exit 1 ;; esac
+          for result in $RESULTS; do
+            case $result in
+              success | skipped) ;;
+              *) echo "a job ended as '$result'"; exit 1 ;;
+            esac
+          done

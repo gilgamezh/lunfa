@@ -120,7 +120,8 @@ Rectangle {
 
                     MenuItem {
                         text: qsTr("Draw attention to the window")
-                        enabled: pane.notificationsEnabled
+                        // Independent of notifications: with them off, the taskbar
+                        // still flashes for a new message.
                         checkable: true
                         checked: pane.drawAttention
                         onTriggered: {

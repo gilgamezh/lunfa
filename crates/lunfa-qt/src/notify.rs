@@ -11,9 +11,10 @@
 //!   when the chat's unread count reaches 0, wherever it was read (here or on the phone).
 //! - **Three privacy levels** ([`Privacy`]). With [`Privacy::Nothing`] every chat shares one
 //!   notification, so not even the number of chats writing to you shows.
-//! - **The person's switches** ([`Prefs`]), as in Signal Desktop: notifications can be
-//!   turned off, and can also draw attention to the window. Drawing attention is part of
-//!   notifying, so it stops when notifications are off.
+//! - **The person's switches** ([`Prefs`]): notifications can be turned off, and an
+//!   incoming message can draw attention to the window. The two are independent (unlike
+//!   Signal Desktop, where attention needs notifications): with notifications off and
+//!   attention on, the taskbar flashes but nothing pops up.
 //!
 //! Which messages count (not our own, not the chat being looked at) is the hub's call: it
 //! knows what is on screen.
@@ -83,8 +84,8 @@ impl Default for Prefs {
 /// What an incoming message does to the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Alert {
-    /// The notification to show.
-    pub(crate) show: NotifyOp,
+    /// The notification to show, if notifications are on.
+    pub(crate) show: Option<NotifyOp>,
     /// Also draw attention to the window.
     pub(crate) attention: bool,
 }
@@ -177,18 +178,21 @@ impl Notifications {
         self.live = true;
     }
 
-    /// A message to notify about arrived in `chat`. `None` before the queue is drained.
+    /// A message to notify about arrived in `chat`. `None` before the queue is drained, or
+    /// when both switches are off.
     pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<Alert> {
-        if !self.live || !self.prefs.enabled {
+        if !self.live || !(self.prefs.enabled || self.prefs.draw_attention) {
             return None;
         }
-        let group = self.group_of(&message.chat);
-        let shown = self.shown.entry(group.clone()).or_default();
-        shown.count = shown.count.saturating_add(1);
-        shown.chats.insert(message.chat.clone());
-        let toast = toast(self.prefs.privacy, group, shown, chat, message);
+        let show = self.prefs.enabled.then(|| {
+            let group = self.group_of(&message.chat);
+            let shown = self.shown.entry(group.clone()).or_default();
+            shown.count = shown.count.saturating_add(1);
+            shown.chats.insert(message.chat.clone());
+            NotifyOp::Show(toast(self.prefs.privacy, group, shown, chat, message))
+        });
         Some(Alert {
-            show: NotifyOp::Show(toast),
+            show,
             attention: self.prefs.draw_attention,
         })
     }
@@ -349,7 +353,7 @@ mod tests {
     }
 
     fn shown(alert: Option<Alert>) -> Toast {
-        match alert.map(|a| a.show) {
+        match alert.and_then(|a| a.show) {
             Some(NotifyOp::Show(toast)) => toast,
             other => panic!("expected a notification, got {other:?}"),
         }
@@ -516,21 +520,52 @@ mod tests {
     }
 
     #[test]
-    fn attention_is_drawn_only_when_asked_and_notifications_are_on() {
+    fn attention_is_drawn_only_when_asked() {
         let mut n = live(Privacy::NameAndMessage);
         let alert = n.incoming(MARTIN, &message("chat-martin", None, "uno"));
         assert_eq!(alert.map(|a| a.attention), Some(false), "off by default");
         n.set_draw_attention(true);
         let alert = n.incoming(MARTIN, &message("chat-martin", None, "dos"));
         assert_eq!(alert.map(|a| a.attention), Some(true));
+    }
+
+    #[test]
+    fn attention_works_with_notifications_off() {
+        let mut n = live(Privacy::NameAndMessage);
         n.set_enabled(false);
+        n.set_draw_attention(true);
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "tres")),
-            None
+            n.incoming(MARTIN, &message("chat-martin", None, "uno")),
+            Some(Alert {
+                show: None,
+                attention: true
+            }),
+            "the window flashes, nothing pops up"
         );
-        assert!(
-            n.prefs().draw_attention,
-            "the switch is kept for when they're back on"
+        n.set_draw_attention(false);
+        assert_eq!(
+            n.incoming(MARTIN, &message("chat-martin", None, "dos")),
+            None,
+            "both off: nothing at all"
+        );
+        n.set_enabled(true);
+        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        assert_eq!(
+            toast.body, "tres",
+            "messages while off didn't count toward the notification"
+        );
+    }
+
+    #[test]
+    fn nothing_draws_attention_before_the_queue_is_drained() {
+        let mut n = Notifications::new(Prefs {
+            enabled: false,
+            draw_attention: true,
+            ..Prefs::default()
+        });
+        assert_eq!(
+            n.incoming(MARTIN, &message("chat-martin", None, "hola")),
+            None
         );
     }
 }

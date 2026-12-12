@@ -776,7 +776,9 @@ impl UiHub {
             },
         };
         if let Some(alert) = self.notifications.incoming(info, message) {
-            self.notifier.apply(vec![alert.show]);
+            if let Some(show) = alert.show {
+                self.notifier.apply(vec![show]);
+            }
             if alert.attention {
                 self.attention_requested(ATTENTION_MSEC);
             }
@@ -1993,6 +1995,12 @@ mod tests {
         assert_eq!(rig.take_notes(), [], "nothing new shows");
 
         rig.hub.set_draw_attention(true);
+        rig.arrive(from("n-2b", "chat-martin", "Martín", "dos y medio"));
+        assert_eq!(
+            rig.take_notes(),
+            [],
+            "attention alone shows no notification"
+        );
         rig.hub.set_notifications_enabled(true);
         rig.arrive(from("n-3", "chat-martin", "Martín", "tres"));
         assert_eq!(rig.take_shown(), [("Martín".into(), "tres".into())]);

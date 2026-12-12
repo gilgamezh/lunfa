@@ -113,7 +113,8 @@ fn first_event_is_the_pushed_startup_state() {
 #[test]
 fn every_registry_command_gets_exactly_its_reply() {
     // The examples use the demo account; the static demo pushes nothing on its own
-    // except the chat row after send_text, which is checked below.
+    // except the chat row after send_text and the attachment's new state after
+    // load_attachment, which are checked below.
     let (core, mut events) = Core::spawn(FakeBackend::demo_static).unwrap();
     let sender = core.sender();
     let _startup = events.blocking_recv().unwrap();
@@ -141,8 +142,11 @@ fn every_registry_command_gets_exactly_its_reply() {
     core.finish().unwrap();
     while let Some(extra) = events.blocking_recv() {
         assert!(
-            matches!(extra, Event::ChatUpdated { .. }),
-            "only pushed chat rows may follow the answers: {extra:?}"
+            matches!(
+                extra,
+                Event::ChatUpdated { .. } | Event::MessageUpdated { .. }
+            ),
+            "only pushed rows and messages may follow the answers: {extra:?}"
         );
     }
 }

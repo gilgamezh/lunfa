@@ -11,3 +11,4 @@ list_chats           -> chats          List an account's chats, most recent acti
 load_messages        -> messages       Load a window of a chat's messages, oldest first (pass `before` to scroll up).
 send_text            -> message_sent   Send a text message; progress follows as message_updated.
 mark_read            -> marked_read    Mark a chat read up to a message; the new unread count follows as chat_updated.
+load_attachment      -> attachment_data Load an attachment's thumbnail or whole file, in memory (base64).

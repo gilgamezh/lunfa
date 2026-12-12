@@ -18,6 +18,7 @@ pub mod logging;
 pub mod secrets;
 pub mod server;
 pub mod session;
+pub mod startup;
 pub mod storage;
 
 pub use api::{

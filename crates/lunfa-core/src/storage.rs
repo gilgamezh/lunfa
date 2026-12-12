@@ -5,6 +5,8 @@
 //!   staging/                 one directory per Server
 //!     lunfa-server           marker: the server this directory belongs to
 //!     acc-1/                 one directory per account
+//!       lunfa.lock           AccountLock: one process at a time makes its key and database
+//!       lunfa.sqlite         the app database (crate::db)
 //!   production/
 //!     ...
 //! ```
@@ -16,8 +18,10 @@
 //! **Not encrypted yet.** Account stores are plain SQLite until the keyring lands (M1);
 //! see `lunfa-presage`, which refuses to link a production account until then.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::ids::AccountId;
 use crate::server::Server;
@@ -26,6 +30,12 @@ use crate::server::Server;
 pub const DATA_DIR_ENV: &str = "LUNFA_DATA_DIR";
 /// The marker file in each server directory.
 pub const SERVER_MARKER: &str = "lunfa-server";
+/// The lock file in each account directory ([`AccountLock`]).
+pub const ACCOUNT_LOCK: &str = "lunfa.lock";
+/// How long [`AccountLock::acquire`] waits for another process to let go.
+pub const ACCOUNT_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How often [`AccountLock::acquire`] tries again while it waits.
+const ACCOUNT_LOCK_POLL: Duration = Duration::from_millis(100);
 
 /// Failure to find or prepare a data directory.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +57,9 @@ pub enum StorageError {
     /// The directory exists but has no marker and is not empty, so its origin is unknown.
     #[error("{0} is not empty and has no {SERVER_MARKER} marker; refusing to use it")]
     Unmarked(PathBuf),
+    /// Another process holds the account's lock ([`AccountLock`]).
+    #[error("another Lunfa process is using {0}; close it and try again")]
+    Busy(PathBuf),
     /// Reading or writing failed.
     #[error("could not use {path}")]
     Io {
@@ -134,6 +147,63 @@ pub fn open_server_dir(root: &Path, server: Server) -> Result<PathBuf, StorageEr
     }
 }
 
+/// An exclusive hold on one account's directory, shared by every Lunfa process (the
+/// app and `lunfa-cli`): an OS file lock on [`ACCOUNT_LOCK`]. Released on drop, and by
+/// the OS if the process dies.
+///
+/// Held while something must not happen twice at once, such as making the account's
+/// first database key (`crate::startup::open_app_db`): two processes would each store a
+/// key, and the second would orphan the database the first created.
+#[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
+pub struct AccountLock {
+    _file: File,
+}
+
+impl AccountLock {
+    /// Takes the lock on `account_dir`, creating the directory if needed, or `None` if
+    /// another process holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] if the directory or lock file cannot be made or locked.
+    pub fn try_acquire(account_dir: &Path) -> Result<Option<Self>, StorageError> {
+        std::fs::create_dir_all(account_dir).map_err(io(account_dir))?;
+        let path = account_dir.join(ACCOUNT_LOCK);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(io(&path)(err)),
+        }
+    }
+
+    /// Takes the lock on `account_dir`, waiting up to `wait` for another process to let
+    /// go. The file calls are tiny and never block on the lock itself.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Busy`] if another process still holds it after `wait`;
+    /// [`StorageError::Io`] as in [`AccountLock::try_acquire`].
+    pub async fn acquire(account_dir: &Path, wait: Duration) -> Result<Self, StorageError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(lock) = Self::try_acquire(account_dir)? {
+                return Ok(lock);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(StorageError::Busy(account_dir.to_owned()));
+            }
+            tokio::time::sleep(ACCOUNT_LOCK_POLL).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +256,33 @@ mod tests {
         std::fs::create_dir_all(dir.join("acc-1")).unwrap();
         let err = open_server_dir(root.path(), Server::Staging).unwrap_err();
         assert!(matches!(err, StorageError::Unmarked(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_account_lock_is_exclusive_until_dropped() {
+        let root = root();
+        let dir = root.path().join("acc-1");
+        let held = AccountLock::try_acquire(&dir)
+            .unwrap()
+            .expect("free at first");
+        assert!(AccountLock::try_acquire(&dir).unwrap().is_none(), "held");
+        drop(held);
+        assert!(
+            AccountLock::try_acquire(&dir).unwrap().is_some(),
+            "released"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_held_lock_gives_up_as_busy() {
+        let root = root();
+        let dir = root.path().join("acc-1");
+        let _held = AccountLock::try_acquire(&dir).unwrap().unwrap();
+        let err = AccountLock::acquire(&dir, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Busy(_)), "{err:?}");
+        assert!(err.to_string().contains("another Lunfa process"), "{err}");
     }
 
     #[test]

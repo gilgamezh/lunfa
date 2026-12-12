@@ -14,9 +14,12 @@ use crate::api::{
     LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS,
 };
 use crate::backend::{Backend, BackendError, BackendErrorKind, Update};
+use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::RequestId;
+use crate::secrets::{KeyError, MemorySecretStore, SecretStore};
+use crate::startup::{OpenError, StartupPlan, open_app_db};
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -27,6 +30,11 @@ pub const EVENT_QUEUE: usize = 256;
 /// 2 MiB on the first message received. vernam hit the same and uses the same size
 /// (`crates/backend/src/lib.rs`, `BACKEND_STACK`, rev 671cd81).
 pub const CORE_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// How long stopping the core waits for blocking work still running on its runtime. A
+/// keyring call on macOS or Windows runs on tokio's blocking pool and cannot be
+/// cancelled; past this limit it is left behind, so a stuck keyring can't hang quitting
+/// (review of #72, point 4).
+pub const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Runs one command against a backend and returns its one answer.
 ///
@@ -355,6 +363,29 @@ impl Core {
         B: Backend + 'static,
         F: FnOnce() -> B + Send + 'static,
     {
+        Self::spawn_with_startup(allow, None::<StartupPlan<MemorySecretStore>>, make_backend)
+    }
+
+    /// Like [`Core::spawn_with`], and at startup opens every account's app database with
+    /// its key from `plan`'s keyring ([`crate::startup`]). The core pushes
+    /// [`StartupState::Keyring`] and [`StartupState::OpenDatabase`] as it goes, then
+    /// [`StartupState::Ready`] (straight to ready when no account is linked). An account whose database does not open gets an
+    /// [`Event::Error`] with no request id, and the core carries on without it (until
+    /// startup failures get their own state, #29).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the runtime or the thread cannot be created.
+    pub fn spawn_with_startup<B, F, S>(
+        allow: SendAllowList,
+        plan: Option<StartupPlan<S>>,
+        make_backend: F,
+    ) -> Result<(Self, mpsc::Receiver<Event>), CoreError>
+    where
+        B: Backend + 'static,
+        F: FnOnce() -> B + Send + 'static,
+        S: SecretStore + 'static,
+    {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
         let cancel = CancellationToken::new();
@@ -371,8 +402,18 @@ impl Core {
                 let local = tokio::task::LocalSet::new();
                 local.block_on(
                     &runtime,
-                    run(make_backend, allow, command_rx, event_tx, thread_cancel),
+                    run(
+                        make_backend,
+                        plan,
+                        allow,
+                        command_rx,
+                        event_tx,
+                        thread_cancel,
+                    ),
                 );
+                drop(local);
+                // Dropping a runtime waits for its blocking tasks, forever if one is stuck.
+                runtime.shutdown_timeout(RUNTIME_SHUTDOWN_LIMIT);
             })
             .map_err(CoreError::Thread)?;
 
@@ -412,8 +453,9 @@ impl Core {
     }
 }
 
-async fn run<B, F>(
+async fn run<B, F, S>(
     make_backend: F,
+    plan: Option<StartupPlan<S>>,
     allow: SendAllowList,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
@@ -421,6 +463,7 @@ async fn run<B, F>(
 ) where
     B: Backend,
     F: FnOnce() -> B,
+    S: SecretStore,
 {
     let backend = make_backend();
     tracing::info!(
@@ -428,12 +471,121 @@ async fn run<B, F>(
         allowed_chats = allow.len(),
         "core started"
     );
+    let databases = match &plan {
+        Some(plan) => open_databases(&backend, plan, &events, &cancel).await,
+        None => Vec::new(),
+    };
+    if !cancel.is_cancelled() {
+        run_commands(&backend, &allow, &mut commands, &events, &cancel).await;
+    }
+    // Open databases must be closed before the process exits (see `AppDb`).
+    for db in databases {
+        db.close().await;
+    }
+    tracing::info!("core stopped");
+}
 
+/// Opens each account's app database, pushing the startup steps as they begin and an
+/// error for each account that fails. Returns the databases that opened, also when
+/// shutdown cuts it short, so they can be closed.
+async fn open_databases<B: Backend, S: SecretStore>(
+    backend: &B,
+    plan: &StartupPlan<S>,
+    events: &mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+) -> Vec<AppDb> {
+    // Steps are queued without waiting, like progress: the first event goes into an
+    // empty queue, and nothing else is sent before them.
+    let push = |event: Event| {
+        if events.try_send(event).is_err() {
+            tracing::warn!("dropped a startup event: the event queue is full or closed");
+        }
+    };
+    let keyring = Event::StartupState {
+        request_id: None,
+        state: StartupState::Keyring,
+    };
+    let accounts = match backend.accounts().await {
+        // Nothing to open: straight to ready.
+        Ok(accounts) if accounts.is_empty() => return Vec::new(),
+        Ok(accounts) => accounts,
+        Err(err) => {
+            // The first event is always a startup state.
+            push(keyring);
+            push(startup_error(
+                ErrorCode::Backend,
+                format!("could not list the accounts: {err}"),
+            ));
+            return Vec::new();
+        }
+    };
+    push(keyring);
+    let mut last = Some(StartupState::Keyring);
+    let mut databases = Vec::new();
+    for account in accounts {
+        let mut on_step = |state: StartupState| {
+            if last != Some(state) {
+                last = Some(state);
+                push(Event::StartupState {
+                    request_id: None,
+                    state,
+                });
+            }
+        };
+        let opening = open_app_db(
+            &plan.store,
+            plan.server,
+            &plan.server_dir,
+            &account.id,
+            &mut on_step,
+        );
+        let opened = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            opened = opening => opened,
+        };
+        match opened {
+            Ok(db) => databases.push(db),
+            Err(err) => {
+                tracing::warn!(account = %account.id, error = %err, "the app database did not open");
+                let code = match err {
+                    OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
+                    _ => ErrorCode::Backend,
+                };
+                push(startup_error(
+                    code,
+                    format!(
+                        "account {}: the app database did not open: {err}",
+                        account.id
+                    ),
+                ));
+            }
+        }
+    }
+    databases
+}
+
+fn startup_error(code: ErrorCode, message: String) -> Event {
+    Event::Error {
+        request_id: None,
+        code,
+        message,
+    }
+}
+
+/// Reports ready, then answers commands and pushes updates until shutdown.
+async fn run_commands<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    commands: &mut mpsc::Receiver<Command>,
+    events: &mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+) {
     let ready = Event::StartupState {
         request_id: None,
         state: StartupState::Ready,
     };
-    if !send(&events, &cancel, ready).await {
+    if !send(events, cancel, ready).await {
         return;
     }
 
@@ -448,7 +600,7 @@ async fn run<B, F>(
                 None => break,
             },
             update = backend.next_update() => {
-                if !send(&events, &cancel, pushed(update)).await {
+                if !send(events, cancel, pushed(update)).await {
                     break;
                 }
                 continue;
@@ -466,13 +618,12 @@ async fn run<B, F>(
         let event = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            event = dispatch(&backend, &allow, command, &mut progress) => event,
+            event = dispatch(backend, allow, command, &mut progress) => event,
         };
-        if !send(&events, &cancel, event).await {
+        if !send(events, cancel, event).await {
             break;
         }
     }
-    tracing::info!("core stopped");
 }
 
 /// Sends an event unless the receiver is gone or shutdown was requested. Returns whether

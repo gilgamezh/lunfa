@@ -25,7 +25,7 @@ use qtbridge::qobject;
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::models::ModelSink;
-use crate::notify::{ChatInfo, Group, Notifications, Notifier, NotifyOp, Privacy, Toast};
+use crate::notify::{ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast};
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
 /// What a request we sent was for, so its answer lands in the right place.
@@ -59,6 +59,11 @@ fn send_failure_text(code: ErrorCode, message: String) -> String {
         _ => message,
     }
 }
+
+/// How long a notification draws attention to the window, as Telegram Desktop does it
+/// (`window/notifications_manager.cpp`): until the window is activated, except on macOS,
+/// where that would bounce the Dock icon until then; there it bounces once.
+const ATTENTION_MSEC: i32 = if cfg!(target_os = "macos") { 1000 } else { 0 };
 
 /// Sets a member and emits its notify signal, only if the value changed.
 macro_rules! update {
@@ -100,8 +105,9 @@ pub(crate) struct UiHub {
     notifier: Box<dyn Notifier>,
     /// The group of the last notification shown as a tray message, for when it's clicked.
     tray_group: Option<Group>,
-    /// Called with the new level when the person changes it, to save it.
-    save_privacy: Box<dyn FnMut(Privacy)>,
+    /// Called with the new notification settings when the person changes them, to save
+    /// them.
+    save_prefs: Box<dyn FnMut(Prefs)>,
 
     version: String,
     backend: String,
@@ -121,7 +127,9 @@ pub(crate) struct UiHub {
     at_latest: bool,
     unread_total: i32,
     tray_icon: String,
+    notifications_enabled: bool,
     notification_privacy: String,
+    draw_attention: bool,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -142,7 +150,7 @@ impl UiHub {
         sink: Box<dyn ModelSink>,
         clock: Box<dyn Clock>,
         open_on_start: Option<ChatId>,
-        privacy: Privacy,
+        prefs: Prefs,
     ) -> Self {
         let waiting = String::from("…");
         Self {
@@ -160,10 +168,10 @@ impl UiHub {
             marked: HashMap::new(),
             unseen: false,
             mark_read_unsupported: false,
-            notifications: Notifications::new(privacy),
+            notifications: Notifications::new(prefs),
             notifier: Box::new(NoNotifier),
             tray_group: None,
-            save_privacy: Box::new(|_| {}),
+            save_prefs: Box::new(|_| {}),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
             server: String::new(),
@@ -182,7 +190,9 @@ impl UiHub {
             at_latest: true,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
-            notification_privacy: privacy.as_str().to_owned(),
+            notifications_enabled: prefs.enabled,
+            notification_privacy: prefs.privacy.as_str().to_owned(),
+            draw_attention: prefs.draw_attention,
         }
     }
 
@@ -192,9 +202,9 @@ impl UiHub {
         self.notifier = notifier;
     }
 
-    /// Calls `save` whenever the person picks another privacy level.
-    pub(crate) fn on_privacy_changed(&mut self, save: Box<dyn FnMut(Privacy)>) {
-        self.save_privacy = save;
+    /// Calls `save` whenever the person changes a notification setting.
+    pub(crate) fn on_prefs_changed(&mut self, save: Box<dyn FnMut(Prefs)>) {
+        self.save_prefs = save;
     }
 }
 
@@ -280,11 +290,21 @@ impl UiHub {
     );
     // The tray icon for the unread count, relative to Main.qml (see tray.rs).
     qproperty!("trayIcon", Member = tray_icon, Notify = tray_icon_changed);
+    qproperty!(
+        "notificationsEnabled",
+        Member = notifications_enabled,
+        Notify = notifications_enabled_changed
+    );
     // "name_and_message", "name_only" or "nothing".
     qproperty!(
         "notificationPrivacy",
         Member = notification_privacy,
         Notify = notification_privacy_changed
+    );
+    qproperty!(
+        "drawAttention",
+        Member = draw_attention,
+        Notify = draw_attention_changed
     );
 
     #[qsignal]
@@ -314,7 +334,16 @@ impl UiHub {
     #[qsignal]
     fn tray_icon_changed(&mut self);
     #[qsignal]
+    fn notifications_enabled_changed(&mut self);
+    #[qsignal]
     fn notification_privacy_changed(&mut self);
+    #[qsignal]
+    fn draw_attention_changed(&mut self);
+
+    /// Draw attention to the window for `msec` milliseconds, 0 meaning until it's
+    /// activated (`QWindow::alert`). Only while it isn't active: that's QML's to know.
+    #[qsignal]
+    fn attention_requested(&mut self, msec: i32);
 
     /// Bring the window to the front: a notification was clicked.
     #[qsignal]
@@ -481,7 +510,7 @@ impl UiHub {
             tracing::warn!("unknown notification privacy level; keeping the current one");
             return;
         };
-        if privacy == self.notifications.privacy() {
+        if privacy == self.notifications.prefs().privacy {
             return;
         }
         let ops = self.notifications.set_privacy(privacy);
@@ -490,7 +519,33 @@ impl UiHub {
             self.notification_privacy = privacy.as_str().to_owned(),
             notification_privacy_changed
         );
-        (self.save_privacy)(privacy);
+        (self.save_prefs)(self.notifications.prefs());
+    }
+
+    /// Turns desktop notifications on or off. Saved for the next start.
+    #[qslot]
+    fn set_notifications_enabled(&mut self, enabled: bool) {
+        if enabled == self.notifications.prefs().enabled {
+            return;
+        }
+        let ops = self.notifications.set_enabled(enabled);
+        self.notifier.apply(ops);
+        update!(
+            self.notifications_enabled = enabled,
+            notifications_enabled_changed
+        );
+        (self.save_prefs)(self.notifications.prefs());
+    }
+
+    /// Whether a notification also draws attention to the window. Saved for the next start.
+    #[qslot]
+    fn set_draw_attention(&mut self, draw_attention: bool) {
+        if draw_attention == self.notifications.prefs().draw_attention {
+            return;
+        }
+        self.notifications.set_draw_attention(draw_attention);
+        update!(self.draw_attention = draw_attention, draw_attention_changed);
+        (self.save_prefs)(self.notifications.prefs());
     }
 
     /// The tray's message (the fallback notification) was clicked.
@@ -720,8 +775,11 @@ impl UiHub {
                 kind: ChatKind::Direct,
             },
         };
-        if let Some(op) = self.notifications.incoming(info, message) {
-            self.notifier.apply(vec![op]);
+        if let Some(alert) = self.notifications.incoming(info, message) {
+            self.notifier.apply(vec![alert.show]);
+            if alert.attention {
+                self.attention_requested(ATTENTION_MSEC);
+            }
         }
     }
 
@@ -1080,7 +1138,7 @@ mod tests {
             Box::new(models.clone()),
             Box::new(CLOCK),
             open_on_start.map(|id| ChatId::try_from(id).unwrap()),
-            Privacy::default(),
+            Prefs::default(),
         );
         let notes = Rc::new(RefCell::new(Vec::new()));
         hub.set_notifier(Box::new(Recorder(Rc::clone(&notes))));
@@ -1875,7 +1933,7 @@ mod tests {
         let saved = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&saved);
         rig.hub
-            .on_privacy_changed(Box::new(move |p| log.borrow_mut().push(p)));
+            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.privacy)));
         assert_eq!(rig.hub.notification_privacy, "name_and_message");
         rig.arrive(from("n-1", "chat-martin", "Martín", "secreto"));
         rig.take_notes();
@@ -1902,6 +1960,59 @@ mod tests {
         assert_eq!(
             *saved.borrow(),
             [Privacy::NameOnly, Privacy::Nothing],
+            "saved once per real change"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn notifications_can_be_turned_off_and_the_switches_are_saved() {
+        let mut rig = Rig::demo();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&saved);
+        rig.hub
+            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p)));
+        assert!(rig.hub.notifications_enabled);
+        assert!(
+            !rig.hub.draw_attention,
+            "off by default, as in Signal Desktop"
+        );
+        rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+        rig.take_notes();
+
+        rig.hub.set_notifications_enabled(false);
+        rig.hub.set_notifications_enabled(false);
+        assert!(!rig.hub.notifications_enabled);
+        let martin = ChatId::try_from("chat-martin").unwrap();
+        assert_eq!(
+            rig.take_notes(),
+            [NotifyOp::Close(Group::Chat(martin))],
+            "what was shown goes"
+        );
+        rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+        assert_eq!(rig.take_notes(), [], "nothing new shows");
+
+        rig.hub.set_draw_attention(true);
+        rig.hub.set_notifications_enabled(true);
+        rig.arrive(from("n-3", "chat-martin", "Martín", "tres"));
+        assert_eq!(rig.take_shown(), [("Martín".into(), "tres".into())]);
+        let on = Prefs {
+            draw_attention: true,
+            ..Prefs::default()
+        };
+        assert_eq!(
+            *saved.borrow(),
+            [
+                Prefs {
+                    enabled: false,
+                    ..Prefs::default()
+                },
+                Prefs {
+                    enabled: false,
+                    ..on
+                },
+                on
+            ],
             "saved once per real change"
         );
         rig.finish();

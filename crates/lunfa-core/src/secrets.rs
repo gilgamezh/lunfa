@@ -1,0 +1,599 @@
+//! Secrets in the OS keyring: today, each account's app database key ([`app_db_key`]).
+//!
+//! `SPEC.md`, "Storage and secrets" and "Startup"; `research/rust-qt-signal-stack.md`,
+//! section 5; #28.
+//!
+//! - **Where:** [`OsSecretStore`]: on Linux `oo7`, which uses the Secret portal inside
+//!   Flatpak and Secret Service on the host; on macOS the Keychain and on Windows the
+//!   Credential Manager, through `keyring-core`. Tests use [`MemorySecretStore`].
+//! - **Never hang.** Every call goes through a timeout: [`QUICK`], or [`PROMPT`] where the
+//!   user may be asked to unlock. Flare hangs forever at startup when KeePassXC exposes no
+//!   group to Secret Service, because its keyring calls have none (`CLAUDE.md`). A timed-out
+//!   call on macOS or Windows may leave a blocked thread behind; the app carries on.
+//! - **Fail closed.** If the database exists but its key is gone, [`app_db_key`] fails with
+//!   [`KeyError::Missing`]; it never makes a new key, which would hide the old data behind
+//!   an error and invite deleting it.
+//! - **Logs and errors never hold a secret**, only the secret's name.
+
+use std::fmt;
+use std::future::Future;
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use crate::db::DbKey;
+use crate::ids::AccountId;
+use crate::server::Server;
+
+/// The keyring "service" Lunfa's secrets are filed under. Deliberately not the app id,
+/// which is still open (`SPEC.md`, D3): renaming it later would orphan every stored key.
+pub const SERVICE: &str = "lunfa";
+/// The limit for a keyring call that should not need the user.
+pub const QUICK: Duration = Duration::from_secs(5);
+/// The limit for a keyring call that may show an unlock prompt.
+pub const PROMPT: Duration = Duration::from_secs(60);
+
+/// The name of one secret in the keyring, such as `staging/acc-1/app-db`. Never holds a
+/// phone number: account ids are Lunfa's own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SecretName(String);
+
+impl SecretName {
+    /// The key of `account`'s app database on `server`.
+    #[must_use]
+    pub fn app_db(server: Server, account: &AccountId) -> Self {
+        Self(format!("{server}/{account}/app-db"))
+    }
+
+    /// The name as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SecretName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A keyring that failed. The text comes from the platform and names no secret value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// There is no keyring to use: no Secret Service, no portal, no access.
+    #[error("no keyring is available: {0}")]
+    Unavailable(String),
+    /// The keyring answered with an error.
+    #[error("the keyring failed: {0}")]
+    Failed(String),
+}
+
+/// Where secrets are kept. Calls may block on the user; use them through [`app_db_key`]
+/// and friends, which add the timeouts.
+pub trait SecretStore: Send + Sync + fmt::Debug {
+    /// True if reading or writing a secret may itself show a prompt (Keychain, Credential
+    /// Manager), so it gets [`PROMPT`] rather than [`QUICK`].
+    fn prompts_on_access(&self) -> bool;
+
+    /// Opens and unlocks the keyring. May show an unlock prompt.
+    fn unlock(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The secret called `name`, or `None` if there is none.
+    fn get(
+        &self,
+        name: &SecretName,
+    ) -> impl Future<Output = Result<Option<Zeroizing<Vec<u8>>>, StoreError>> + Send;
+
+    /// Stores `secret` as `name`, replacing any secret of that name.
+    fn set(
+        &self,
+        name: &SecretName,
+        secret: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// Failure to get a database key. Never contains the key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum KeyError {
+    /// The keyring did not answer in time.
+    #[error("the keyring did not answer within {} s", .0.as_secs())]
+    Timeout(Duration),
+    /// The keyring failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The database exists but its key is not in the keyring. Lunfa does not make a new
+    /// key over existing data.
+    #[error("the database exists but the keyring has no key for it ({0})")]
+    Missing(SecretName),
+    /// The keyring holds something under this name that is not a 32-byte key.
+    #[error("the keyring's entry {0} is not a database key")]
+    NotAKey(SecretName),
+    /// The keyring accepted a new key but did not give it back.
+    #[error("the keyring did not keep the new key {0}")]
+    NotKept(SecretName),
+    /// The OS gave no random bytes for a new key.
+    #[error("the system gave no random bytes for a new key")]
+    NoRandomness,
+}
+
+/// Runs a keyring call with a time limit.
+async fn timed<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, KeyError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(KeyError::Timeout(limit)),
+    }
+}
+
+/// The app database key called `name`, made and stored if it does not exist yet.
+///
+/// `db_exists` says whether the database file is already on disk: if it is, a missing
+/// key is an error, never a new key.
+///
+/// # Errors
+///
+/// [`KeyError`]: the keyring timed out or failed, the key is missing for an existing
+/// database, the entry is not a key, or the keyring did not keep a new key.
+pub async fn app_db_key(
+    store: &impl SecretStore,
+    name: &SecretName,
+    db_exists: bool,
+) -> Result<DbKey, KeyError> {
+    let access = if store.prompts_on_access() {
+        PROMPT
+    } else {
+        QUICK
+    };
+    timed(PROMPT, store.unlock()).await?;
+    if let Some(bytes) = timed(access, store.get(name)).await? {
+        return DbKey::from_slice(&bytes).ok_or_else(|| KeyError::NotAKey(name.clone()));
+    }
+    if db_exists {
+        return Err(KeyError::Missing(name.clone()));
+    }
+    let key = DbKey::random().map_err(|_| KeyError::NoRandomness)?;
+    timed(access, store.set(name, key.as_bytes())).await?;
+    // Some stores accept a write and drop it (a locked or read-only collection). Read it
+    // back, so a database is never created with a key that is not kept.
+    match timed(access, store.get(name)).await? {
+        Some(kept) if kept.as_slice() == key.as_bytes() => Ok(key),
+        _ => Err(KeyError::NotKept(name.clone())),
+    }
+}
+
+/// The OS keyring for this platform.
+#[derive(Debug, Default)]
+pub struct OsSecretStore {
+    inner: os::Store,
+}
+
+impl OsSecretStore {
+    /// A store that connects to the keyring on first use.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretStore for OsSecretStore {
+    fn prompts_on_access(&self) -> bool {
+        os::PROMPTS_ON_ACCESS
+    }
+
+    fn unlock(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.unlock()
+    }
+
+    fn get(
+        &self,
+        name: &SecretName,
+    ) -> impl Future<Output = Result<Option<Zeroizing<Vec<u8>>>, StoreError>> + Send {
+        self.inner.get(name)
+    }
+
+    fn set(
+        &self,
+        name: &SecretName,
+        secret: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.set(name, secret)
+    }
+}
+
+/// Linux: oo7 (Secret portal in Flatpak, Secret Service on the host).
+#[cfg(target_os = "linux")]
+mod os {
+    use std::collections::HashMap;
+
+    use tokio::sync::OnceCell;
+    use zeroize::Zeroizing;
+
+    use super::{SERVICE, SecretName, StoreError};
+
+    /// Secret Service unlocks a whole collection up front; reads after that don't prompt.
+    pub(super) const PROMPTS_ON_ACCESS: bool = false;
+
+    #[derive(Debug, Default)]
+    pub(super) struct Store {
+        keyring: OnceCell<oo7::Keyring>,
+    }
+
+    fn failed(err: oo7::Error) -> StoreError {
+        StoreError::Failed(err.to_string())
+    }
+
+    fn attributes(name: &SecretName) -> HashMap<&'static str, String> {
+        HashMap::from([
+            ("application", SERVICE.to_owned()),
+            ("lunfa-secret", name.as_str().to_owned()),
+        ])
+    }
+
+    impl Store {
+        async fn keyring(&self) -> Result<&oo7::Keyring, StoreError> {
+            self.keyring
+                .get_or_try_init(oo7::Keyring::new)
+                .await
+                .map_err(|err| StoreError::Unavailable(err.to_string()))
+        }
+
+        pub(super) async fn unlock(&self) -> Result<(), StoreError> {
+            self.keyring().await?.unlock().await.map_err(failed)
+        }
+
+        pub(super) async fn get(
+            &self,
+            name: &SecretName,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            let items = self
+                .keyring()
+                .await?
+                .search_items(&attributes(name))
+                .await
+                .map_err(failed)?;
+            let Some(item) = items.first() else {
+                return Ok(None);
+            };
+            let secret = item.secret().await.map_err(failed)?;
+            Ok(Some(Zeroizing::new(secret.as_bytes().to_vec())))
+        }
+
+        pub(super) async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
+            self.keyring()
+                .await?
+                .create_item(
+                    &format!("Lunfa: {name}"),
+                    &attributes(name),
+                    oo7::Secret::blob(secret),
+                    true,
+                )
+                .await
+                .map_err(failed)
+        }
+    }
+}
+
+/// macOS and Windows: keyring-core with the platform's native store. Its calls block, so
+/// they run on tokio's blocking pool.
+#[cfg(any(target_os = "macos", windows))]
+mod os {
+    use std::sync::Arc;
+
+    use keyring_core::{CredentialStore, Entry, Error};
+    use zeroize::Zeroizing;
+
+    use super::{SERVICE, SecretName, StoreError};
+
+    /// The Keychain and Credential Manager may ask the user on any access.
+    pub(super) const PROMPTS_ON_ACCESS: bool = true;
+
+    #[derive(Debug, Default)]
+    pub(super) struct Store;
+
+    fn native() -> Result<Arc<CredentialStore>, StoreError> {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new();
+        #[cfg(windows)]
+        let store = windows_native_keyring_store::Store::new();
+        store
+            .map(|store| store as Arc<CredentialStore>)
+            .map_err(|err| StoreError::Unavailable(describe(&err)))
+    }
+
+    /// Error text without the data some variants carry (which can be secret bytes).
+    fn describe(err: &Error) -> String {
+        match err {
+            Error::PlatformFailure(source) | Error::NoStorageAccess(source) => source.to_string(),
+            Error::NoEntry => "no such entry".to_owned(),
+            Error::BadEncoding(_) | Error::BadDataFormat(..) => "unreadable entry".to_owned(),
+            _ => "unexpected keyring error".to_owned(),
+        }
+    }
+
+    fn entry(name: &SecretName) -> Result<Entry, StoreError> {
+        Entry::new_in_store(&native()?, SERVICE, name.as_str())
+            .map_err(|err| StoreError::Failed(describe(&err)))
+    }
+
+    async fn blocking<T: Send + 'static>(
+        call: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        tokio::task::spawn_blocking(call)
+            .await
+            .map_err(|_| StoreError::Failed("the keyring call stopped".to_owned()))?
+    }
+
+    impl Store {
+        /// These stores unlock on access, so there is nothing to do up front except check
+        /// that the store exists.
+        pub(super) async fn unlock(&self) -> Result<(), StoreError> {
+            blocking(|| native().map(|_| ())).await
+        }
+
+        pub(super) async fn get(
+            &self,
+            name: &SecretName,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            let name = name.clone();
+            blocking(move || match entry(&name)?.get_secret() {
+                Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+                Err(Error::NoEntry) => Ok(None),
+                Err(Error::NoStorageAccess(source)) => {
+                    Err(StoreError::Unavailable(source.to_string()))
+                }
+                Err(err) => Err(StoreError::Failed(describe(&err))),
+            })
+            .await
+        }
+
+        pub(super) async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
+            let name = name.clone();
+            let secret = Zeroizing::new(secret.to_vec());
+            blocking(move || {
+                entry(&name)?
+                    .set_secret(&secret)
+                    .map_err(|err| StoreError::Failed(describe(&err)))
+            })
+            .await
+        }
+    }
+}
+
+/// Other platforms have no supported keyring yet.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod os {
+    use zeroize::Zeroizing;
+
+    use super::{SecretName, StoreError};
+
+    pub(super) const PROMPTS_ON_ACCESS: bool = false;
+
+    #[derive(Debug, Default)]
+    pub(super) struct Store;
+
+    fn none() -> StoreError {
+        StoreError::Unavailable("no supported keyring on this platform".to_owned())
+    }
+
+    impl Store {
+        pub(super) async fn unlock(&self) -> Result<(), StoreError> {
+            Err(none())
+        }
+
+        pub(super) async fn get(
+            &self,
+            _name: &SecretName,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            Err(none())
+        }
+
+        pub(super) async fn set(
+            &self,
+            _name: &SecretName,
+            _secret: &[u8],
+        ) -> Result<(), StoreError> {
+            Err(none())
+        }
+    }
+}
+
+/// A keyring in memory, for tests and the demo backend. Forgets everything on drop.
+#[derive(Debug, Default)]
+pub struct MemorySecretStore {
+    secrets: std::sync::Mutex<std::collections::HashMap<SecretName, Zeroizing<Vec<u8>>>>,
+}
+
+impl MemorySecretStore {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn secrets(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<SecretName, Zeroizing<Vec<u8>>>> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn prompts_on_access(&self) -> bool {
+        false
+    }
+
+    async fn unlock(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn get(&self, name: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        Ok(self.secrets().get(name).cloned())
+    }
+
+    async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
+        self.secrets()
+            .insert(name.clone(), Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name() -> SecretName {
+        SecretName::app_db(Server::Staging, &AccountId::try_from("acc-1").unwrap())
+    }
+
+    #[test]
+    fn names_say_server_account_and_purpose() {
+        assert_eq!(name().as_str(), "staging/acc-1/app-db");
+    }
+
+    #[tokio::test]
+    async fn a_new_account_gets_a_new_key_that_is_kept() {
+        let store = MemorySecretStore::new();
+        let first = app_db_key(&store, &name(), false).await.unwrap();
+        let again = app_db_key(&store, &name(), true).await.unwrap();
+        assert_eq!(first.as_bytes(), again.as_bytes());
+        assert_ne!(first.as_bytes(), [0u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn accounts_get_different_keys() {
+        let store = MemorySecretStore::new();
+        let other = SecretName::app_db(Server::Staging, &AccountId::try_from("acc-2").unwrap());
+        let a = app_db_key(&store, &name(), false).await.unwrap();
+        let b = app_db_key(&store, &other, false).await.unwrap();
+        assert_ne!(a.as_bytes(), b.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn an_existing_database_without_a_key_is_refused_and_nothing_is_stored() {
+        let store = MemorySecretStore::new();
+        let err = app_db_key(&store, &name(), true).await.unwrap_err();
+        assert_eq!(err, KeyError::Missing(name()));
+        assert!(store.get(&name()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_is_not_a_key_is_refused_and_kept() {
+        let store = MemorySecretStore::new();
+        store.set(&name(), b"too short").await.unwrap();
+        let err = app_db_key(&store, &name(), false).await.unwrap_err();
+        assert_eq!(err, KeyError::NotAKey(name()));
+        assert_eq!(
+            store.get(&name()).await.unwrap().unwrap().as_slice(),
+            b"too short"
+        );
+    }
+
+    /// Answers nothing, ever: the KeePassXC case that hangs Flare.
+    #[derive(Debug)]
+    struct Silent;
+
+    impl SecretStore for Silent {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+        async fn unlock(&self) -> Result<(), StoreError> {
+            std::future::pending().await
+        }
+        async fn get(&self, _: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            std::future::pending().await
+        }
+        async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_keyring_that_never_answers_times_out_instead_of_hanging() {
+        let err = app_db_key(&Silent, &name(), false).await.unwrap_err();
+        assert_eq!(err, KeyError::Timeout(PROMPT));
+    }
+
+    /// Unlocks, then never answers a read.
+    #[derive(Debug)]
+    struct SilentAfterUnlock(bool);
+
+    impl SecretStore for SilentAfterUnlock {
+        fn prompts_on_access(&self) -> bool {
+            self.0
+        }
+        async fn unlock(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn get(&self, _: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            std::future::pending().await
+        }
+        async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_get_the_short_limit_unless_the_store_prompts_on_access() {
+        let quick = app_db_key(&SilentAfterUnlock(false), &name(), false).await;
+        assert_eq!(quick.unwrap_err(), KeyError::Timeout(QUICK));
+        let prompt = app_db_key(&SilentAfterUnlock(true), &name(), false).await;
+        assert_eq!(prompt.unwrap_err(), KeyError::Timeout(PROMPT));
+    }
+
+    /// Accepts writes and drops them, like a read-only collection.
+    #[derive(Debug)]
+    struct Forgetful;
+
+    impl SecretStore for Forgetful {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+        async fn unlock(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn get(&self, _: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            Ok(None)
+        }
+        async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_key_the_keyring_drops_is_an_error_not_a_key() {
+        let err = app_db_key(&Forgetful, &name(), false).await.unwrap_err();
+        assert_eq!(err, KeyError::NotKept(name()));
+    }
+
+    #[tokio::test]
+    async fn keyring_failures_come_through_and_errors_hold_no_key() {
+        #[derive(Debug)]
+        struct Broken;
+        impl SecretStore for Broken {
+            fn prompts_on_access(&self) -> bool {
+                false
+            }
+            async fn unlock(&self) -> Result<(), StoreError> {
+                Err(StoreError::Unavailable("no Secret Service".to_owned()))
+            }
+            async fn get(&self, _: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+                Ok(None)
+            }
+            async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        let err = app_db_key(&Broken, &name(), false).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no keyring is available: no Secret Service"
+        );
+    }
+}

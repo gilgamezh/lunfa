@@ -10,7 +10,8 @@
 //! Sofía's chat holds the demo attachments (#61): pictures of different shapes, a text
 //! file and a voice note. They start not downloaded; the first load takes
 //! [`DEMO_FETCH_DELAY`], so the placeholder shows, and the panorama's first fetch fails
-//! (try again), so the failed state can be seen too.
+//! (try again), so the failed state can be seen too. The square picture comes with no
+//! pixel size, as a sender may send it, so the UI can size the box from the thumbnail.
 
 mod media;
 
@@ -49,6 +50,8 @@ pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
 /// The demo attachment whose first fetch fails.
 const DEMO_FAILS_ONCE: &str = "sofia-panorama";
+/// The demo picture sent without its pixel size.
+const DEMO_NO_SIZE: &str = "sofia-plaza";
 /// The longest side of the demo's thumbnails.
 const DEMO_THUMBNAIL_PX: u32 = 160;
 /// The time the static demo's history ends at: 06/12/2026 12:00 UTC.
@@ -858,7 +861,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .attach(&[DEMO_ATTACHMENT])
     .say(None, "¡Qué lindo!", ago(60 * 50 - 2))
     .say(Some("Sofía"), "", ago(60 * 49))
-    .attach(&["sofia-tower", "sofia-plaza"])
+    .attach(&["sofia-tower", DEMO_NO_SIZE])
     .say(Some("Sofía"), "La receta que te dije", ago(60 * 48 + 30))
     .attach(&["sofia-receta"])
     .say(Some("Sofía"), "", ago(60 * 48 + 20))
@@ -961,8 +964,8 @@ impl Media {
             id: AttachmentId::new_unchecked(id),
             content_type: content_type.to_owned(),
             size_bytes,
-            width: picture.map(|p| p.width),
-            height: picture.map(|p| p.height),
+            width: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
+            height: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
             blurhash: picture.map(|p| p.blurhash()),
             file_name: match self {
                 Self::File { name, .. } => Some(name.to_owned()),
@@ -1206,9 +1209,10 @@ mod tests {
         let shapes: std::collections::HashSet<_> = all
             .iter()
             .filter(|a| a.is_image())
-            .map(|a| a.width.unwrap().cmp(&a.height.unwrap()))
+            .map(|a| a.width.zip(a.height).map(|(w, h)| w.cmp(&h)))
             .collect();
-        assert_eq!(shapes.len(), 3, "landscape, portrait and square");
+        assert_eq!(shapes.len(), 3, "landscape, portrait, and one with no size");
+        assert!(shapes.contains(&None));
         assert!(all.iter().any(|a| a.voice_note && a.file_name.is_none()));
         assert!(all.iter().any(|a| !a.is_image() && a.file_name.is_some()));
         assert!(

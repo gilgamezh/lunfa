@@ -159,7 +159,9 @@ pub struct Message {
     pub sent_at_ms: u64,
     /// For our own messages: how far it got. `None` for messages from others.
     pub status: Option<MessageStatus>,
-    /// Its attachments, in the sender's order. Left out of the JSON when empty.
+    /// Its attachments, in the sender's order. Left out of the JSON when empty. Never
+    /// holds view-once media (never cached; its own design later) or stickers (their own
+    /// type later).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSummary>,
 }

@@ -68,6 +68,7 @@ impl Backend for Recorder {
             text: text.to_owned(),
             sent_at_ms: 1,
             status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
         })
     }
 

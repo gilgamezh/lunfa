@@ -6,6 +6,13 @@
 //!   builds every screen against it (`--backend demo`).
 //! - [`FakeBackend::demo_static`]: the same chats at fixed times, with nothing arriving.
 //!   For tests that need the same output every run.
+//!
+//! Sofía's chat holds the demo attachments (#61): pictures of different shapes, a text
+//! file and a voice note. They start not downloaded; the first load takes
+//! [`DEMO_FETCH_DELAY`], so the placeholder shows, and the panorama's first fetch fails
+//! (try again), so the failed state can be seen too.
+
+mod media;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -14,8 +21,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use crate::api::AccountSummary;
-use crate::backend::{Backend, BackendError, MessagePage, Update};
-use crate::chat::{ChatId, ChatKind, ChatSummary, Message, MessageId, MessageStatus};
+use crate::backend::{AttachmentBytes, Backend, BackendError, MessagePage, Update};
+use crate::chat::{
+    AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
+    ChatSummary, Message, MessageId, MessageStatus,
+};
 use crate::ids::AccountId;
 use crate::server::Server;
 
@@ -27,6 +37,20 @@ pub const DEMO_ACCOUNT: &str = "demo-1";
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
 /// A demo message the command examples use: the first of Ana's.
 pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
+/// The demo chat with attachments.
+pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
+/// A demo message with a picture: the first of Sofía's.
+pub const DEMO_ATTACHMENT_MESSAGE: &str = "chat-sofia-0000";
+/// The picture in [`DEMO_ATTACHMENT_MESSAGE`].
+pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
+/// How long the demo takes to "download" an attachment the first time.
+pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
+/// How long the demo takes to load an attachment already "downloaded".
+const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
+/// The demo attachment whose first fetch fails.
+const DEMO_FAILS_ONCE: &str = "sofia-panorama";
+/// The longest side of the demo's thumbnails.
+const DEMO_THUMBNAIL_PX: u32 = 160;
 /// The time the static demo's history ends at: 06/12/2026 12:00 UTC.
 pub const DEMO_STATIC_NOW_MS: u64 = 1_796_558_400_000;
 
@@ -222,6 +246,65 @@ impl FakeBackend {
         self.schedule(DEMO_INCOMING_EVERY, pending);
     }
 
+    /// The attachment as it is now, if the chat, message and attachment exist.
+    fn attachment(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentSummary, BackendError> {
+        let chats = self.chats.borrow();
+        let c = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let m = c
+            .messages
+            .iter()
+            .find(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        m.attachments
+            .iter()
+            .find(|a| &a.id == attachment)
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::not_found(format!("no attachment {attachment} in {message}"))
+            })
+    }
+
+    /// Sets an attachment's state and queues the message's update.
+    fn set_attachment_state(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        state: AttachmentState,
+    ) {
+        let mut chats = self.chats.borrow_mut();
+        let Some(m) = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .and_then(|c| c.messages.iter_mut().find(|m| &m.id == message))
+        else {
+            return;
+        };
+        let Some(a) = m.attachments.iter_mut().find(|a| &a.id == attachment) else {
+            return;
+        };
+        a.state = state;
+        let updated = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Update::MessageUpdated {
+                account: account.clone(),
+                message: updated,
+            }),
+        );
+    }
+
     /// Makes a scheduled happening real and returns the updates it causes.
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
@@ -235,6 +318,7 @@ impl FakeBackend {
                     text,
                     sent_at_ms: self.now_ms(),
                     status: None,
+                    attachments: Vec::new(),
                 };
                 let mut chats = self.chats.borrow_mut();
                 let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
@@ -296,7 +380,23 @@ fn wall_clock_ms() -> u64 {
 /// Updates a chat-list row for a new last message.
 fn touch(summary: &mut ChatSummary, message: &Message) {
     summary.last_activity_ms = message.sent_at_ms;
-    summary.last_message_preview = Some(preview(&message.text));
+    summary.last_message_preview = Some(match message.attachments.first() {
+        Some(attachment) if message.text.trim().is_empty() => {
+            attachment_preview(attachment).to_owned()
+        }
+        _ => preview(&message.text),
+    });
+}
+
+/// The chat-list preview of a message with no text.
+fn attachment_preview(attachment: &AttachmentSummary) -> &'static str {
+    if attachment.voice_note {
+        "Voice message"
+    } else if attachment.is_image() {
+        "Photo"
+    } else {
+        "File"
+    }
 }
 
 fn preview(text: &str) -> String {
@@ -407,6 +507,7 @@ impl Backend for FakeBackend {
             text: text.to_owned(),
             sent_at_ms: self.now_ms(),
             status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
         };
         let mut chats = self.chats.borrow_mut();
         let c = chats
@@ -495,6 +596,47 @@ impl Backend for FakeBackend {
             }),
         );
         Ok(())
+    }
+
+    /// Makes the bytes up (in `fake/media.rs`). The core runs one command at a time, so the
+    /// fetch's `downloading` state is never pushed here: the UI keeps its placeholder
+    /// until the answer, then gets `ready` (or `failed`) as `message_updated`.
+    async fn load_attachment(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        variant: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.check_account(account)?;
+        let summary = self.attachment(account, chat, message, attachment)?;
+        let media = demo_media(attachment.as_str())
+            .ok_or_else(|| BackendError::not_found(format!("no demo bytes for {attachment}")))?;
+        if variant == AttachmentVariant::Thumbnail && !summary.is_image() {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not an image, so it has no thumbnail"
+            )));
+        }
+        if summary.state == AttachmentState::Ready {
+            tokio::time::sleep(DEMO_LOAD_DELAY).await;
+        } else {
+            tokio::time::sleep(DEMO_FETCH_DELAY).await;
+            let fails = attachment.as_str() == DEMO_FAILS_ONCE
+                && summary.state == AttachmentState::NotDownloaded;
+            let state = if fails {
+                AttachmentState::Failed
+            } else {
+                AttachmentState::Ready
+            };
+            self.set_attachment_state(account, chat, message, attachment, state);
+            if fails {
+                return Err(BackendError::new(format!(
+                    "the download of {attachment} failed (the demo fails it once: try again)"
+                )));
+            }
+        }
+        Ok(media.bytes(variant))
     }
 
     async fn next_update(&self) -> Update {
@@ -608,9 +750,23 @@ impl ChatBuilder {
             text: text.to_owned(),
             sent_at_ms: at_ms,
             status: from.is_none().then_some(MessageStatus::Read),
+            attachments: Vec::new(),
         };
         touch(&mut self.chat.summary, &message);
         self.chat.messages.push(message);
+        self
+    }
+
+    /// Adds demo attachments to the last message said.
+    fn attach(mut self, ids: &[&str]) -> Self {
+        let Some(message) = self.chat.messages.last_mut() else {
+            return self;
+        };
+        message.attachments = ids
+            .iter()
+            .filter_map(|id| demo_media(id).map(|media| media.summary(id)))
+            .collect();
+        touch(&mut self.chat.summary, message);
         self
     }
 
@@ -688,14 +844,150 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .unread(4)
     .build();
 
+    // The attachments (#61), two days back, so the chat list keeps its order.
     let sofia = ChatBuilder::new(
         account,
-        summary("chat-sofia", ChatKind::Direct, "Sofía"),
+        summary(DEMO_ATTACHMENT_CHAT, ChatKind::Direct, "Sofía"),
         &["Sofía"],
     )
+    .say(
+        Some("Sofía"),
+        "Mirá el atardecer en la costanera",
+        ago(60 * 50),
+    )
+    .attach(&[DEMO_ATTACHMENT])
+    .say(None, "¡Qué lindo!", ago(60 * 50 - 2))
+    .say(Some("Sofía"), "", ago(60 * 49))
+    .attach(&["sofia-tower", "sofia-plaza"])
+    .say(Some("Sofía"), "La receta que te dije", ago(60 * 48 + 30))
+    .attach(&["sofia-receta"])
+    .say(Some("Sofía"), "", ago(60 * 48 + 20))
+    .attach(&["sofia-voice"])
+    .say(None, "La vista desde el cerro", ago(60 * 48))
+    .attach(&[DEMO_FAILS_ONCE])
     .build();
 
     vec![notes, ana, martin, asado, sofia]
+}
+
+/// What a demo attachment is made of.
+#[derive(Debug, Clone, Copy)]
+enum Media {
+    Picture(media::Picture),
+    Voice {
+        ms: u32,
+    },
+    File {
+        name: &'static str,
+        text: &'static str,
+    },
+}
+
+const RECETA: &str = "Empanadas salteñas (12)\n\n\
+    - 500 g de carne cortada a cuchillo\n\
+    - 2 cebollas, 1 morrón, 2 papas chicas\n\
+    - comino, pimentón, ají molido\n\
+    - 12 tapas, 2 huevos duros, aceitunas\n\n\
+    Horno fuerte, 15 minutos. ¡No te olvides del repulgue!\n";
+
+/// The demo attachments: three pictures of different shapes, a very wide one, a file
+/// and a voice note.
+fn demo_media(id: &str) -> Option<Media> {
+    let picture = |width, height, palette| {
+        Some(Media::Picture(media::Picture {
+            width,
+            height,
+            palette,
+        }))
+    };
+    match id {
+        DEMO_ATTACHMENT => picture(
+            480,
+            320,
+            [[40, 52, 120], [250, 150, 90], [30, 60, 70], [255, 220, 120]],
+        ),
+        "sofia-tower" => picture(
+            240,
+            400,
+            [
+                [90, 160, 230],
+                [200, 230, 250],
+                [90, 90, 80],
+                [255, 250, 210],
+            ],
+        ),
+        "sofia-plaza" => picture(
+            320,
+            320,
+            [
+                [120, 190, 240],
+                [220, 240, 255],
+                [70, 140, 60],
+                [255, 240, 150],
+            ],
+        ),
+        DEMO_FAILS_ONCE => picture(
+            640,
+            160,
+            [
+                [60, 110, 180],
+                [180, 210, 230],
+                [110, 100, 80],
+                [255, 245, 200],
+            ],
+        ),
+        "sofia-receta" => Some(Media::File {
+            name: "receta-empanadas.txt",
+            text: RECETA,
+        }),
+        "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
+        _ => None,
+    }
+}
+
+impl Media {
+    /// How the timeline sees it, before any download.
+    fn summary(self, id: &str) -> AttachmentSummary {
+        let (content_type, size_bytes) = match self {
+            Self::Picture(p) => ("image/png", p.png_len()),
+            Self::Voice { ms } => ("audio/wav", media::wav_len(ms)),
+            Self::File { text, .. } => ("text/plain", u64::try_from(text.len()).unwrap_or(0)),
+        };
+        let picture = match self {
+            Self::Picture(p) => Some(p),
+            _ => None,
+        };
+        AttachmentSummary {
+            id: AttachmentId::new_unchecked(id),
+            content_type: content_type.to_owned(),
+            size_bytes,
+            width: picture.map(|p| p.width),
+            height: picture.map(|p| p.height),
+            blurhash: picture.map(|p| p.blurhash()),
+            file_name: match self {
+                Self::File { name, .. } => Some(name.to_owned()),
+                _ => None,
+            },
+            voice_note: matches!(self, Self::Voice { .. }),
+            state: AttachmentState::NotDownloaded,
+        }
+    }
+
+    /// The bytes. A thumbnail is only asked of a picture (the caller checks).
+    fn bytes(self, variant: AttachmentVariant) -> AttachmentBytes {
+        let (content_type, data) = match (self, variant) {
+            (Self::Picture(p), AttachmentVariant::Thumbnail) => {
+                ("image/png", p.png(DEMO_THUMBNAIL_PX))
+            }
+            (Self::Picture(p), AttachmentVariant::Full) => ("image/png", p.png(u32::MAX)),
+            (Self::Voice { ms }, _) => ("audio/wav", media::wav(ms)),
+            (Self::File { text, .. }, _) => ("text/plain", text.as_bytes().to_vec()),
+        };
+        AttachmentBytes {
+            content_type: content_type.to_owned(),
+            data,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +1186,153 @@ mod tests {
             ],
             "ticks, the reply, then the next live message"
         );
+    }
+
+    fn attachment_args() -> (ChatId, MessageId, AttachmentId) {
+        (
+            chat(DEMO_ATTACHMENT_CHAT),
+            MessageId::try_from(DEMO_ATTACHMENT_MESSAGE).unwrap(),
+            AttachmentId::try_from(DEMO_ATTACHMENT).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_demo_has_pictures_of_several_shapes_a_file_and_a_voice_note() {
+        let fake = FakeBackend::demo_static();
+        let page = rt()
+            .block_on(fake.messages(&account(), &chat(DEMO_ATTACHMENT_CHAT), None, 50))
+            .unwrap();
+        let all: Vec<_> = page.messages.iter().flat_map(|m| &m.attachments).collect();
+        let shapes: std::collections::HashSet<_> = all
+            .iter()
+            .filter(|a| a.is_image())
+            .map(|a| a.width.unwrap().cmp(&a.height.unwrap()))
+            .collect();
+        assert_eq!(shapes.len(), 3, "landscape, portrait and square");
+        assert!(all.iter().any(|a| a.voice_note && a.file_name.is_none()));
+        assert!(all.iter().any(|a| !a.is_image() && a.file_name.is_some()));
+        assert!(
+            all.iter()
+                .filter(|a| a.is_image())
+                .all(|a| a.file_name.is_none())
+        );
+        assert!(
+            all.iter()
+                .all(|a| a.state == AttachmentState::NotDownloaded)
+        );
+        for a in all {
+            assert!(AttachmentId::try_from(a.id.as_str()).is_ok());
+            let bytes = demo_media(a.id.as_str())
+                .unwrap()
+                .bytes(AttachmentVariant::Full);
+            assert_eq!(
+                u64::try_from(bytes.data.len()).unwrap(),
+                a.size_bytes,
+                "{}",
+                a.id
+            );
+            assert_eq!(bytes.content_type, a.content_type);
+        }
+    }
+
+    #[test]
+    fn a_first_load_waits_for_the_fetch_then_pushes_ready() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let (sofia, message, picture) = attachment_args();
+        let started = rt.block_on(async { Instant::now() });
+        let thumb = rt
+            .block_on(fake.load_attachment(
+                &account(),
+                &sofia,
+                &message,
+                &picture,
+                AttachmentVariant::Thumbnail,
+            ))
+            .unwrap();
+        assert!(rt.block_on(async { Instant::now() }) - started >= DEMO_FETCH_DELAY);
+        assert_eq!(thumb.content_type, "image/png");
+        assert_eq!(
+            thumb.data.get(16..24),
+            Some(&[0, 0, 0, 160, 0, 0, 0, 106][..])
+        );
+        let Update::MessageUpdated { message: m, .. } = rt.block_on(fake.next_update()) else {
+            panic!("expected the message's new state");
+        };
+        assert_eq!(m.attachments[0].state, AttachmentState::Ready);
+
+        let full = rt
+            .block_on(fake.load_attachment(
+                &account(),
+                &sofia,
+                &message,
+                &picture,
+                AttachmentVariant::Full,
+            ))
+            .unwrap();
+        assert_eq!(
+            u64::try_from(full.data.len()).unwrap(),
+            m.attachments[0].size_bytes
+        );
+    }
+
+    #[test]
+    fn the_panorama_fails_once_then_loads() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat(DEMO_ATTACHMENT_CHAT);
+        let message = MessageId::try_from("chat-sofia-0005").unwrap();
+        let panorama = AttachmentId::try_from(DEMO_FAILS_ONCE).unwrap();
+        let load = || {
+            rt.block_on(fake.load_attachment(
+                &account(),
+                &sofia,
+                &message,
+                &panorama,
+                AttachmentVariant::Full,
+            ))
+        };
+        let state = || match rt.block_on(fake.next_update()) {
+            Update::MessageUpdated { message, .. } => message.attachments[0].state,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(load().unwrap_err().kind, crate::BackendErrorKind::Failed);
+        assert_eq!(state(), AttachmentState::Failed);
+        assert!(load().is_ok());
+        assert_eq!(state(), AttachmentState::Ready);
+    }
+
+    #[test]
+    fn attachments_that_do_not_fit_are_refused() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat(DEMO_ATTACHMENT_CHAT);
+        let voice = (
+            MessageId::try_from("chat-sofia-0004").unwrap(),
+            AttachmentId::try_from("sofia-voice").unwrap(),
+        );
+        let err = rt
+            .block_on(fake.load_attachment(
+                &account(),
+                &sofia,
+                &voice.0,
+                &voice.1,
+                AttachmentVariant::Thumbnail,
+            ))
+            .unwrap_err();
+        assert_eq!(err.kind, crate::BackendErrorKind::Unsupported);
+        let (_, message, _) = attachment_args();
+        let nothing = AttachmentId::try_from("sofia-voice").unwrap();
+        let err = rt
+            .block_on(fake.load_attachment(
+                &account(),
+                &sofia,
+                &message,
+                &nothing,
+                AttachmentVariant::Full,
+            ))
+            .unwrap_err();
+        assert_eq!(err.kind, crate::BackendErrorKind::NotFound, "wrong message");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! `lunfa-presage` knows presage, so the core builds and tests without libsignal.
 
 use crate::api::AccountSummary;
-use crate::chat::{ChatId, ChatSummary, Message, MessageId};
+use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::ids::AccountId;
 use crate::server::Server;
 
@@ -19,6 +19,9 @@ pub enum BackendErrorKind {
     NotFound,
     /// This backend cannot do that yet.
     Unsupported,
+    /// The attachment is larger than
+    /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES).
+    TooLarge,
 }
 
 /// A failure inside the Signal backend.
@@ -57,6 +60,36 @@ impl BackendError {
             kind: BackendErrorKind::Unsupported,
             message: message.into(),
         }
+    }
+}
+
+impl BackendError {
+    /// An attachment too large to load in memory.
+    #[must_use]
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::TooLarge,
+            message: message.into(),
+        }
+    }
+}
+
+/// An attachment's bytes, decrypted, in memory only. Never written to disk.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentBytes {
+    /// The MIME type of `data`.
+    pub content_type: String,
+    /// The bytes.
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for AttachmentBytes {
+    /// The size and type, never the bytes: they are someone's photo.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentBytes")
+            .field("content_type", &self.content_type)
+            .field("len", &self.data.len())
+            .finish()
     }
 }
 
@@ -180,6 +213,34 @@ pub trait Backend {
         chat: &ChatId,
         up_to: &MessageId,
     ) -> Result<(), BackendError>;
+
+    /// An attachment's bytes, in memory: a thumbnail (images only, at most
+    /// [`THUMBNAIL_MAX_PX`](crate::chat::THUMBNAIL_MAX_PX) on its longest side) or the
+    /// whole file. Fetches them first if they are not on this device, pushing the
+    /// attachment's state changes as [`Update::MessageUpdated`]. Must never write the
+    /// decrypted bytes to disk. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat, message or attachment;
+    /// [`BackendErrorKind::Unsupported`] for a thumbnail of a non-image;
+    /// [`BackendErrorKind::TooLarge`] above
+    /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES), preferably
+    /// before fetching; others when the fetch fails.
+    async fn load_attachment(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        variant: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message, attachment, variant);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot load attachments yet",
+            self.name()
+        )))
+    }
 
     /// Waits for the next thing that happened on its own (a message arrived, a status
     /// changed). The core pushes each one to the UI as an event.

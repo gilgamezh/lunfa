@@ -14,6 +14,10 @@ ApplicationWindow {
     // Set by `lunfa --screenshot <path>`: save one frame there and quit.
     required property string screenshotPath
     required property int screenshotDelay
+    // `lunfa --screenshot-failed-send <text>`: send it first (the send must fail), then
+    // check that the error shows and covers no message, at the smallest and a large window
+    // size (make smoke, #60).
+    required property string screenshotFailedSend
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
@@ -102,46 +106,12 @@ ApplicationWindow {
             onLoadOlderRequested: window.hub.loadOlder()
             onLoadLatestRequested: window.hub.loadLatest()
         }
-
-        // Errors show for a few seconds at the bottom, then go.
-        Rectangle {
-            id: toast
-            property string message: ""
-            anchors { horizontalCenter: conversation.horizontalCenter; bottom: parent.bottom; bottomMargin: 80 }
-            width: Math.min(toastText.implicitWidth + 32, conversation.width - 48)
-            height: toastText.implicitHeight + 16
-            radius: 8
-            color: Theme.danger
-            opacity: message.length > 0 ? 0.95 : 0
-            visible: opacity > 0
-            Behavior on opacity { NumberAnimation { duration: 150 } }
-
-            Text {
-                id: toastText
-                anchors.centerIn: parent
-                width: parent.width - 32
-                text: toast.message
-                color: "white"
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-                textFormat: Text.PlainText
-                font.pixelSize: Theme.fontBody
-            }
-
-            Timer {
-                id: toastTimer
-                interval: 5000
-                onTriggered: toast.message = ""
-            }
-        }
     }
 
     Connections {
         target: window.hub
-        function onErrorOccurred(requestId, message) {
-            toast.message = message
-            toastTimer.restart()
-        }
+        // The conversation pane shows it above the composer, never over a message (#60).
+        function onErrorOccurred(requestId, message) { conversation.showError(message) }
         // A notification was clicked.
         function onRaiseRequested() { window.bringToFront() }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or
@@ -212,16 +182,62 @@ ApplicationWindow {
         interval: window.screenshotDelay
         running: window.screenshotPath.length > 0
         onTriggered: {
-            const started = page.grabToImage(function (result) {
-                const saved = result.saveToFile(window.screenshotPath)
-                if (!saved)
-                    console.error("could not save the screenshot to " + window.screenshotPath)
-                Qt.exit(saved ? 0 : 1)
-            })
-            if (!started) {
-                console.error("could not start the screenshot")
-                Qt.exit(1)
+            if (window.screenshotFailedSend.length > 0) {
+                window.hub.sendText(window.screenshotFailedSend)
+                screenshotChecks.start()
+            } else {
+                window.takeScreenshot()
             }
+        }
+    }
+
+    // Screenshot runs with a failed send: once the error is in, look at the window at the
+    // smallest and a large size, then at the usual size for the picture.
+    Timer {
+        id: screenshotChecks
+        property int step: 0
+        readonly property var sizes: [
+            [window.minimumWidth, window.minimumHeight],
+            [1920, 1200],
+            [1040, 700],
+        ]
+        interval: 400
+        repeat: true
+        onTriggered: {
+            if (step > 0) {
+                const size = sizes[step - 1][0] + "x" + sizes[step - 1][1]
+                let problem = ""
+                if (!conversation.errorShown)
+                    problem = "the failed send shows no error at " + size
+                else if (conversation.errorBarOverlapsMessages())
+                    problem = "the error bar covers a message at " + size
+                if (problem.length > 0) {
+                    console.error(problem)
+                    Qt.exit(1)
+                    return
+                }
+            }
+            if (step === sizes.length) {
+                stop()
+                window.takeScreenshot()
+                return
+            }
+            window.width = sizes[step][0]
+            window.height = sizes[step][1]
+            step += 1
+        }
+    }
+
+    function takeScreenshot() {
+        const started = page.grabToImage(function (result) {
+            const saved = result.saveToFile(window.screenshotPath)
+            if (!saved)
+                console.error("could not save the screenshot to " + window.screenshotPath)
+            Qt.exit(saved ? 0 : 1)
+        })
+        if (!started) {
+            console.error("could not start the screenshot")
+            Qt.exit(1)
         }
     }
 }

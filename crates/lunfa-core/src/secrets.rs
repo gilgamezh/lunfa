@@ -7,7 +7,9 @@
 //!   Flatpak and Secret Service on the host; on macOS the Keychain and on Windows the
 //!   Credential Manager, through `keyring-core`. Tests use [`MemorySecretStore`].
 //! - **Never hang.** Every call goes through a timeout: [`QUICK`], or [`PROMPT`] where the
-//!   user may be asked to unlock. Flare hangs forever at startup when KeePassXC exposes no
+//!   user may be asked to unlock or to confirm. Every supported platform can ask on each
+//!   read or write (KeePassXC's "Confirm when passwords are retrieved by clients", the
+//!   Keychain, Credential Manager), so today every real read and write gets [`PROMPT`]. Flare hangs forever at startup when KeePassXC exposes no
 //!   group to Secret Service, because its keyring calls have none (`CLAUDE.md`). A timed-out
 //!   call on macOS or Windows may leave a blocked thread behind; the app carries on.
 //! - **Fail closed.** If the database exists but its key is gone, [`app_db_key`] fails with
@@ -73,8 +75,9 @@ pub enum StoreError {
 /// Where secrets are kept. Calls may block on the user; use them through [`app_db_key`]
 /// and friends, which add the timeouts.
 pub trait SecretStore: Send + Sync + fmt::Debug {
-    /// True if reading or writing a secret may itself show a prompt (Keychain, Credential
-    /// Manager), so it gets [`PROMPT`] rather than [`QUICK`].
+    /// True if reading or writing a secret may itself show a prompt (KeePassXC's access
+    /// confirmation, Keychain, Credential Manager), so it gets [`PROMPT`] rather than
+    /// [`QUICK`].
     fn prompts_on_access(&self) -> bool;
 
     /// Opens and unlocks the keyring. May show an unlock prompt.
@@ -215,8 +218,10 @@ mod os {
 
     use super::{SERVICE, SecretName, StoreError};
 
-    /// Secret Service unlocks a whole collection up front; reads after that don't prompt.
-    pub(super) const PROMPTS_ON_ACCESS: bool = false;
+    /// Secret Service unlocks a whole collection up front, but KeePassXC can still show a
+    /// confirmation dialog on every read or write ("Confirm when passwords are retrieved
+    /// by clients"). A 5 s limit would time out while that dialog is up (#72 review).
+    pub(super) const PROMPTS_ON_ACCESS: bool = true;
 
     #[derive(Debug, Default)]
     pub(super) struct Store {
@@ -537,6 +542,13 @@ mod tests {
         async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
             std::future::pending().await
         }
+    }
+
+    #[test]
+    fn the_os_keyring_gets_the_prompt_limit_on_every_supported_platform() {
+        // Linux included: KeePassXC can ask to confirm each access (#72 review, point 1).
+        let supported = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        assert_eq!(OsSecretStore::new().prompts_on_access(), supported);
     }
 
     #[tokio::test(start_paused = true)]

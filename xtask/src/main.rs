@@ -4,7 +4,8 @@
 //! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
-//!   the chat list and message delegates are drawn too. `--exe PATH` runs a given binary
+//!   the chat list and message delegates are drawn too, then again with a send that fails
+//!   (`*-failed-send.png`), checking that the error covers no message (#60). `--exe PATH` runs a given binary
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
 
 use std::collections::{HashMap, HashSet};
@@ -41,7 +42,8 @@ enum Task {
         #[arg(long, default_value = "target/screenshots/lunfa.png")]
         screenshot: PathBuf,
         /// Run on demo data (`--backend demo`) with a chat open, instead of presage on an
-        /// empty staging directory.
+        /// empty staging directory. A second run sends a message that fails and saves
+        /// `<name>-failed-send.png` next to the screenshot.
         #[arg(long)]
         demo: bool,
         /// Run this binary (for example inside a bundled app) instead of building one.
@@ -312,10 +314,49 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     } else {
         root.join(screenshot)
     };
+    if !demo {
+        return run_app(&root, &exe, &shot, &[], native);
+    }
+    // The delay lets the chat list and the messages arrive before the shot.
+    let demo_args = [
+        "--backend",
+        "demo",
+        "--open-chat",
+        DEMO_SMOKE_CHAT,
+        "--screenshot-delay-ms",
+        "1500",
+    ];
+    run_app(&root, &exe, &shot, &demo_args, native)?;
+    // Then a send that fails: the app checks that the error shows and covers no message,
+    // at the smallest and a large window size (#60), and saves a second screenshot.
+    let failed = failed_send_shot(&shot);
+    let mut args = demo_args.to_vec();
+    args.extend([
+        "--demo-fail-sends",
+        "--screenshot-failed-send",
+        FAILED_SEND_TEXT,
+    ]);
+    run_app(&root, &exe, &failed, &args, native)
+}
+
+/// What the failed-send smoke run types.
+const FAILED_SEND_TEXT: &str = "This one will not go out";
+
+/// `lunfa-demo.png` → `lunfa-demo-failed-send.png`, next to it.
+fn failed_send_shot(shot: &Path) -> PathBuf {
+    let stem = shot
+        .file_stem()
+        .map_or_else(|| "lunfa".into(), |s| s.to_string_lossy().into_owned());
+    shot.with_file_name(format!("{stem}-failed-send.png"))
+}
+
+/// Runs the app once with `--screenshot shot` and `extra` arguments, and fails on any QML
+/// problem, a bad exit or a missing screenshot.
+fn run_app(root: &Path, exe: &Path, shot: &Path, extra: &[&str], native: bool) -> Result<()> {
     if let Some(dir) = shot.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let _ = std::fs::remove_file(&shot);
+    let _ = std::fs::remove_file(shot);
     // A fresh data directory each run: never the developer's real one.
     let data = root.join("target").join("smoke-data");
     let _ = std::fs::remove_dir_all(&data);
@@ -325,7 +366,7 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         exe.display(),
         shot.display()
     ));
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     if !native && cfg!(windows) && std::env::var_os("QT_QPA_FONTDIR").is_none() {
         // The offscreen platform has its own font database, which looks in Qt's lib/fonts
         // (empty: Qt ships no fonts) instead of the system fonts. A real window uses
@@ -335,7 +376,7 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     }
     let mut child = cmd
         .arg("--screenshot")
-        .arg(&shot)
+        .arg(shot)
         .envs(if native {
             Vec::new()
         } else {
@@ -347,19 +388,7 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         .env("LUNFA_DATA_DIR", &data)
         .arg("--servers")
         .arg("staging")
-        .args(if demo {
-            // The delay lets the chat list and the messages arrive before the shot.
-            &[
-                "--backend",
-                "demo",
-                "--open-chat",
-                DEMO_SMOKE_CHAT,
-                "--screenshot-delay-ms",
-                "1500",
-            ][..]
-        } else {
-            &[][..]
-        })
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -393,7 +422,7 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     if !status.success() {
         problems.push(format!("lunfa exited with {status}"));
     }
-    match std::fs::read(&shot) {
+    match std::fs::read(shot) {
         Ok(bytes) if bytes.starts_with(b"\x89PNG") && bytes.len() > 1000 => {
             say(&format!(
                 "smoke: screenshot {} ({} bytes)",
@@ -439,6 +468,14 @@ fn env_cargo() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_failed_send_shot_sits_next_to_the_first() {
+        assert_eq!(
+            failed_send_shot(Path::new("target/screenshots/lunfa-demo-macos-15.png")),
+            Path::new("target/screenshots/lunfa-demo-macos-15-failed-send.png")
+        );
+    }
 
     #[test]
     fn qml_problems_are_found() {

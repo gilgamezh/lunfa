@@ -27,6 +27,40 @@ Rectangle {
     signal loadOlderRequested()
     signal loadLatestRequested()
 
+    // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
+    // takes layout space, so it never covers a message: the timeline gets shorter and,
+    // when it was at the bottom, stays there.
+    function showError(message) {
+        errorBar.message = message
+        errorTimer.restart()
+    }
+
+    readonly property bool errorShown: errorBar.shown
+
+    // The error bar and the newest messages share no pixels. Main.qml checks this in
+    // screenshot runs (make smoke), at the smallest and a large window size.
+    function errorBarOverlapsMessages() {
+        if (!errorBar.visible || errorBar.height <= 0)
+            return false
+        const bar = errorBar.mapToItem(pane, 0, 0, errorBar.width, errorBar.height)
+        const view = timeline.mapToItem(pane, 0, 0, timeline.width, timeline.height)
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            const r = item.mapToItem(pane, 0, 0, item.width, item.height)
+            // Only the part the timeline shows (it clips).
+            const top = Math.max(r.y, view.y)
+            const bottom = Math.min(r.y + r.height, view.y + view.height)
+            if (bottom <= top)
+                continue
+            if (top < bar.y + bar.height && bottom > bar.y
+                    && r.x < bar.x + bar.width && r.x + r.width > bar.x)
+                return true
+        }
+        return false
+    }
+
     readonly property bool open: chatId.length > 0
     // The newest messages are on screen: the view is at the bottom.
     readonly property bool atBottom: open && atLatest && timeline.atYEnd
@@ -86,7 +120,7 @@ Rectangle {
         visible: pane.open
         anchors {
             left: parent.left; right: parent.right
-            top: header.bottom; bottom: composer.top
+            top: header.bottom; bottom: errorBar.top
         }
         clip: true
         model: pane.model
@@ -118,7 +152,7 @@ Rectangle {
                 positionViewAtBeginning()
         }
         onContentHeightChanged: Qt.callLater(keepAtBottom)
-        // The composer growing a line makes the view shorter.
+        // The composer growing a line, or the error bar showing, makes the view shorter.
         onHeightChanged: Qt.callLater(keepAtBottom)
         onCountChanged: Qt.callLater(maybeLoadOlder)
         onAtYEndChanged: {
@@ -151,7 +185,7 @@ Rectangle {
     // Back to the newest message.
     Rectangle {
         id: toBottom
-        anchors { right: parent.right; rightMargin: 18; bottom: composer.top; bottomMargin: 14 }
+        anchors { right: parent.right; rightMargin: 18; bottom: errorBar.top; bottomMargin: 14 }
         width: 40
         height: 40
         radius: 20
@@ -177,6 +211,84 @@ Rectangle {
                     pane.loadLatestRequested()
                 timeline.positionViewAtBeginning()
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- errors
+    // A strip between the messages and the composer. Errors are rare, so it takes space
+    // only while it shows; a click dismisses it.
+    Rectangle {
+        id: errorBar
+        property string message: ""
+        readonly property bool shown: message.length > 0
+        anchors { left: parent.left; right: parent.right; bottom: composer.top }
+        height: shown ? errorRow.implicitHeight + 16 : 0
+        clip: true
+        visible: height > 0
+        color: Theme.dangerSoft
+        Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; top: parent.top }
+            height: 1
+            color: Theme.divider
+        }
+
+        Row {
+            id: errorRow
+            anchors {
+                left: parent.left; leftMargin: timeline.sideMargin
+                right: parent.right; rightMargin: timeline.sideMargin
+                top: parent.top; topMargin: 8
+            }
+            spacing: 8
+
+            Rectangle {
+                id: errorIcon
+                width: 18
+                height: 18
+                radius: 9
+                color: Theme.danger
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "!"
+                    color: Theme.dark ? Theme.backdrop : "white"
+                    font.pixelSize: Theme.fontSmall
+                    font.weight: Font.Bold
+                }
+            }
+
+            Text {
+                id: errorText
+                width: errorRow.width - errorIcon.width - closeText.width - 2 * errorRow.spacing
+                text: errorBar.message
+                color: Theme.text
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                font.pixelSize: Theme.fontBody
+            }
+
+            Text {
+                id: closeText
+                text: "✕"
+                color: Theme.secondary
+                font.pixelSize: Theme.fontBody
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: errorBar.message = ""
+        }
+
+        Timer {
+            id: errorTimer
+            interval: 5000
+            onTriggered: errorBar.message = ""
         }
     }
 

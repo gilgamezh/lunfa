@@ -6,6 +6,7 @@
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
 mod chats;
+mod demo;
 mod desktop;
 mod format;
 mod hub;
@@ -28,6 +29,7 @@ use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
 use tokio::sync::mpsc;
 
+use crate::demo::FailingSends;
 use crate::desktop::TrayNotifier;
 use crate::format::LocalClock;
 use crate::hub::UiHub;
@@ -56,6 +58,11 @@ struct Args {
         requires = "screenshot"
     )]
     screenshot_delay_ms: u32,
+    /// With --screenshot and --demo-fail-sends: send this text in the open chat first,
+    /// then fail if the error does not show or covers a message, at the smallest and a
+    /// large window size (`make smoke`, #60).
+    #[arg(long, value_name = "TEXT", requires_all = ["screenshot", "demo_fail_sends"], hide = true)]
+    screenshot_failed_send: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -74,6 +81,9 @@ struct Args {
     /// arguments).
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
+    /// With the demo backend: every send fails, to see the error path.
+    #[arg(long)]
+    demo_fail_sends: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -179,7 +189,13 @@ fn allow_list_from(value: Option<&str>) -> SendAllowList {
 fn run(args: &Args) -> Result<ExitCode> {
     let (core, events) = match backend_choice(args.backend) {
         // The demo talks to no server: nobody to protect, so no allow-list.
+        BackendChoice::Demo if args.demo_fail_sends => {
+            Core::spawn(|| FailingSends(FakeBackend::demo()))
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage if args.demo_fail_sends => {
+            anyhow::bail!("--demo-fail-sends needs the demo backend (--backend demo)")
+        }
         BackendChoice::Presage => {
             let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
             let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
@@ -252,6 +268,8 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotPath", &QString::from(screenshot.as_str()));
     let delay = i32::try_from(args.screenshot_delay_ms).unwrap_or(i32::MAX);
     app.set_initial_property("screenshotDelay", &delay);
+    let send = args.screenshot_failed_send.as_deref().unwrap_or_default();
+    app.set_initial_property("screenshotFailedSend", &QString::from(send));
     // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
     let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
         Ok("light") => "light",

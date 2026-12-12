@@ -74,6 +74,7 @@ The font family is the system's. Message text is always plain text.
 | `secondary` | `#6b7581` | `#8d96a0` |
 | `accent` | `#2b7bd6` | `#4a9ae8` |
 | `danger` | `#d23f37` | `#f2706a` |
+| `dangerSoft` | `#fbe4e2` | `#3a2326` |
 | `bubbleTheirs` | `#ffffff` | `#23272e` |
 | `bubbleMine` | `#d8e9fd` | `#2a4f75` |
 | `staging` | `#d9730d` | `#d9730d` |
@@ -88,6 +89,7 @@ Avatars and sender names use one of 8 tints, picked in Rust from the chat id or 
 | Chat-list row | `ChatDelegate.qml` | Avatar, name, time, one-line preview, unread badge |
 | Message bubble | `MessageDelegate.qml` | Day label, sender name in groups, text, time, ticks (◷ ✓ ✓✓, accent when read) |
 | Composer | `Composer.qml` | Native text field; Enter sends, Shift+Enter adds a line |
+| Error bar | `ConversationPane.qml` | A strip above the composer for 5 s (a click closes it). It takes layout space, so it never covers a message (#60) |
 | Badges | `Badge.qml` | STAGING (orange) and DEMO (grey) always visible in the list header |
 | Avatar | `Avatar.qml` | Initials on the tint; Note to Self gets a bookmark |
 
@@ -98,7 +100,8 @@ Avatars and sender names use one of 8 tints, picked in Rust from the chat id or 
 - `QT_QUICK_CONTROLS_STYLE=FluentWinUI3` (or `Material`, `Basic`) previews another
   platform's controls on Linux. The real macOS and Windows styles run in CI, which
   fails on any QML warning.
-- `make smoke` saves screenshots in `target/screenshots/`.
+- `make smoke` saves screenshots in `target/screenshots/`. The demo run also sends a
+  message that fails (`--demo-fail-sends`) and fails if the error covers a message.
 
 ## Non-native decisions
 

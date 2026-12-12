@@ -30,6 +30,8 @@ QtObject {
     // Accents and states
     readonly property color accent: dark ? "#4a9ae8" : "#2b7bd6"
     readonly property color danger: dark ? "#f2706a" : "#d23f37"
+    // The error bar above the composer (ConversationPane.qml).
+    readonly property color dangerSoft: dark ? "#3a2326" : "#fbe4e2"
     readonly property color badgeMuted: dark ? "#4a525c" : "#a6b0bb"
     readonly property color staging: "#d9730d"
 

@@ -22,6 +22,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::db::DbKey;
+use crate::diagnose::Check;
 use crate::ids::AccountId;
 use crate::server::Server;
 
@@ -79,6 +80,13 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
 
     /// Opens and unlocks the keyring. May show an unlock prompt.
     fn unlock(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Checks to run before trusting the keyring, for `--diagnose`: on Linux, that
+    /// something provides Secret Service and exposes a default collection. Quick, never
+    /// prompts. None by default.
+    fn preflight(&self) -> impl Future<Output = Vec<Check>> + Send {
+        std::future::ready(Vec::new())
+    }
 
     /// The secret called `name`, or `None` if there is none.
     fn get(
@@ -166,6 +174,36 @@ pub async fn app_db_key(
     }
 }
 
+/// Opens and unlocks the keyring, within [`PROMPT`].
+///
+/// # Errors
+///
+/// [`KeyError::Timeout`] or [`KeyError::Store`].
+pub async fn unlock(store: &impl SecretStore) -> Result<(), KeyError> {
+    timed(PROMPT, store.unlock()).await
+}
+
+/// Whether the keyring holds a usable database key called `name`. Makes nothing. For
+/// `--diagnose`; reading may show the keyring's confirmation prompt.
+///
+/// # Errors
+///
+/// [`KeyError::Timeout`] or [`KeyError::Store`] if the keyring fails, and
+/// [`KeyError::NotAKey`] if the entry is not a 32-byte key.
+pub async fn has_app_db_key(store: &impl SecretStore, name: &SecretName) -> Result<bool, KeyError> {
+    let access = if store.prompts_on_access() {
+        PROMPT
+    } else {
+        QUICK
+    };
+    unlock(store).await?;
+    match timed(access, store.get(name)).await? {
+        Some(bytes) if DbKey::from_slice(&bytes).is_some() => Ok(true),
+        Some(_) => Err(KeyError::NotAKey(name.clone())),
+        None => Ok(false),
+    }
+}
+
 /// The OS keyring for this platform.
 #[derive(Debug, Default)]
 pub struct OsSecretStore {
@@ -187,6 +225,10 @@ impl SecretStore for OsSecretStore {
 
     fn unlock(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.unlock()
+    }
+
+    fn preflight(&self) -> impl Future<Output = Vec<Check>> + Send {
+        os::preflight()
     }
 
     fn get(
@@ -213,7 +255,7 @@ mod os {
     use tokio::sync::OnceCell;
     use zeroize::Zeroizing;
 
-    use super::{SERVICE, SecretName, StoreError};
+    use super::{Check, QUICK, SERVICE, SecretName, StoreError};
 
     /// Secret Service unlocks a whole collection up front; reads after that don't prompt.
     pub(super) const PROMPTS_ON_ACCESS: bool = false;
@@ -221,6 +263,65 @@ mod os {
     #[derive(Debug, Default)]
     pub(super) struct Store {
         keyring: OnceCell<oo7::Keyring>,
+    }
+
+    /// Inside Flatpak the Secret portal keeps the keys, so there is no Secret Service to
+    /// check. On the host: something must own `org.freedesktop.secrets` and expose a
+    /// default collection. KeePassXC with no group exposed has none, and that is the case
+    /// that makes Flare hang at "Preparing to receive messages".
+    pub(super) async fn preflight() -> Vec<Check> {
+        const NAME: &str = "secret service";
+        if oo7::ashpd::is_sandboxed() {
+            return vec![Check::ok(
+                NAME,
+                "inside Flatpak: keys go through the Secret portal",
+            )];
+        }
+        let service = match tokio::time::timeout(QUICK, oo7::dbus::Service::new()).await {
+            Ok(Ok(service)) => service,
+            Ok(Err(err)) => {
+                return vec![Check::fail(
+                    NAME,
+                    format!(
+                        "nothing provides org.freedesktop.secrets on the session bus ({err}). \
+                         Start a keyring: GNOME Keyring, KWallet, or KeePassXC with Secret \
+                         Service integration turned on"
+                    ),
+                )];
+            }
+            Err(_) => {
+                return vec![Check::fail(
+                    NAME,
+                    format!(
+                        "org.freedesktop.secrets did not answer within {} s",
+                        QUICK.as_secs()
+                    ),
+                )];
+            }
+        };
+        let mut checks = vec![Check::ok(NAME, "org.freedesktop.secrets answers")];
+        let alias = tokio::time::timeout(
+            QUICK,
+            service.with_alias(oo7::dbus::Service::DEFAULT_COLLECTION),
+        )
+        .await;
+        checks.push(match alias {
+            Ok(Ok(Some(_))) => Check::ok("default collection", "exposed"),
+            Ok(Ok(None)) => Check::fail(
+                "default collection",
+                "the keyring exposes no default collection, so Lunfa would wait on it. In \
+                 KeePassXC: Tools > Settings > Secret Service Integration, turn it on; then \
+                 Database > Database Settings > Secret Service Integration, expose a group",
+            ),
+            Ok(Err(err)) => {
+                Check::fail("default collection", format!("could not ask for it: {err}"))
+            }
+            Err(_) => Check::fail(
+                "default collection",
+                format!("no answer within {} s", QUICK.as_secs()),
+            ),
+        });
+        checks
     }
 
     fn failed(err: oo7::Error) -> StoreError {
@@ -291,6 +392,11 @@ mod os {
 
     /// The Keychain and Credential Manager may ask the user on any access.
     pub(super) const PROMPTS_ON_ACCESS: bool = true;
+
+    /// Nothing to check before using the Keychain or Credential Manager.
+    pub(super) async fn preflight() -> Vec<super::Check> {
+        Vec::new()
+    }
 
     #[derive(Debug, Default)]
     pub(super) struct Store;
@@ -372,6 +478,11 @@ mod os {
     use super::{SecretName, StoreError};
 
     pub(super) const PROMPTS_ON_ACCESS: bool = false;
+
+    /// No keyring to check.
+    pub(super) async fn preflight() -> Vec<super::Check> {
+        Vec::new()
+    }
 
     #[derive(Debug, Default)]
     pub(super) struct Store;

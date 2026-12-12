@@ -299,3 +299,121 @@ fn the_core_thread_has_room_for_deep_futures() {
     ));
     core.shutdown().unwrap();
 }
+
+#[test]
+fn a_stuck_blocking_call_does_not_hang_shutdown() {
+    // A keyring call on macOS or Windows runs on the blocking pool and can't be
+    // cancelled; dropping the runtime would wait for it forever.
+    let (core, mut events) = Core::spawn(|| {
+        drop(tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_secs(3_600));
+        }));
+        FakeBackend::new()
+    })
+    .unwrap();
+    let _startup = events.blocking_recv().unwrap();
+    let started = Instant::now();
+    core.shutdown().unwrap();
+    assert!(
+        started.elapsed() < lunfa_core::engine::RUNTIME_SHUTDOWN_LIMIT + Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+}
+
+mod startup {
+    use super::*;
+    use lunfa_core::SendAllowList;
+    use lunfa_core::Server;
+    use lunfa_core::db::APP_DB_FILE;
+    use lunfa_core::secrets::MemorySecretStore;
+    use lunfa_core::startup::StartupPlan;
+
+    fn accounts() -> Vec<AccountSummary> {
+        vec![AccountSummary {
+            id: AccountId::try_from("acc-1").unwrap(),
+        }]
+    }
+
+    /// Starts a core with the keyring `store` over `dir`; returns the events up to ready.
+    fn start(dir: &std::path::Path, store: MemorySecretStore) -> (Core, Vec<Event>) {
+        let plan = StartupPlan {
+            server: Server::Staging,
+            server_dir: dir.to_owned(),
+            store,
+        };
+        let (core, mut events) =
+            Core::spawn_with_startup(SendAllowList::default(), Some(plan), || {
+                FakeBackend::with_accounts(accounts())
+            })
+            .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let event = events.blocking_recv().unwrap();
+            let ready = matches!(
+                event,
+                Event::StartupState {
+                    state: StartupState::Ready,
+                    ..
+                }
+            );
+            seen.push(event);
+            if ready {
+                return (core, seen);
+            }
+        }
+    }
+
+    fn states(events: &[Event]) -> Vec<StartupState> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::StartupState { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn startup_opens_each_account_s_database_with_its_keyring_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events) = start(dir.path(), MemorySecretStore::new());
+        assert_eq!(
+            states(&events),
+            [
+                StartupState::Keyring,
+                StartupState::OpenDatabase,
+                StartupState::Ready
+            ]
+        );
+        assert!(events.iter().all(|e| !matches!(e, Event::Error { .. })));
+        assert!(dir.path().join("acc-1").join(APP_DB_FILE).exists());
+        core.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_database_whose_key_is_gone_is_reported_and_startup_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = start(dir.path(), MemorySecretStore::new());
+        core.shutdown().unwrap();
+        // Same files, empty keyring: the key is gone.
+        let (core, events) = start(dir.path(), MemorySecretStore::new());
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Error {
+                    request_id: None,
+                    code,
+                    message,
+                } => Some((*code, message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{events:?}");
+        assert_eq!(errors[0].0, ErrorCode::Backend);
+        assert!(errors[0].1.contains("acc-1"), "{}", errors[0].1);
+        assert!(errors[0].1.contains("has no key"), "{}", errors[0].1);
+        assert_eq!(states(&events).last(), Some(&StartupState::Ready));
+        core.shutdown().unwrap();
+    }
+}

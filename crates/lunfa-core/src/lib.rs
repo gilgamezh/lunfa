@@ -9,6 +9,7 @@ pub mod api;
 pub mod backend;
 pub mod chat;
 pub mod db;
+pub mod diagnose;
 pub mod engine;
 pub mod error;
 pub mod fake;
@@ -18,6 +19,7 @@ pub mod logging;
 pub mod secrets;
 pub mod server;
 pub mod session;
+pub mod startup;
 pub mod storage;
 
 pub use api::{

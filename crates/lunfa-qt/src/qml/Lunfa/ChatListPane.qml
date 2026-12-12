@@ -81,6 +81,17 @@ Rectangle {
                 // Each item shows the hub's value: a click asks the hub, which owns it.
                 Menu {
                     title: qsTr("Notifications")
+                    // As wide as the widest item: the style's fixed width cuts labels
+                    // off with wider fonts ("Draw attention to the wind…").
+                    width: {
+                        let widest = 0
+                        for (let i = 0; i < count; ++i) {
+                            const item = itemAt(i)
+                            if (item)
+                                widest = Math.max(widest, item.implicitWidth)
+                        }
+                        return Math.max(implicitWidth, widest + leftPadding + rightPadding)
+                    }
 
                     MenuItem {
                         text: qsTr("Desktop notifications")

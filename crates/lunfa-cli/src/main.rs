@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
     AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
-    RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, registry,
+    RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState, registry,
 };
 use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, PresageBackend};
 use tokio::sync::mpsc;
@@ -23,11 +23,17 @@ use tokio::sync::mpsc;
     version,
     about = "Headless Lunfa: run any command without the UI"
 )]
+#[command(arg_required_else_help = true)]
 struct Cli {
     #[command(flatten)]
     opts: Opts,
+    /// Run the startup checks without starting Lunfa: the data directory, the keyring
+    /// (on Linux, Secret Service and its default collection) and each account's database
+    /// key. Changes nothing. Exits non-zero if any check fails.
+    #[arg(long)]
+    diagnose: bool,
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
 /// Options every command shares.
@@ -123,7 +129,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    match cli.command {
+    let command = match (cli.diagnose, cli.command) {
+        (true, None) => return diagnose(&cli.opts, &mut out),
+        (true, Some(_)) => bail!("--diagnose cannot be used with a command"),
+        (false, None) => bail!("no command given: see --help"),
+        (false, Some(command)) => command,
+    };
+    match command {
         Cmd::Info => info(&cli.opts, &mut out),
         Cmd::Link {
             device_name,
@@ -161,6 +173,45 @@ fn init_logging() {
                 .with_ansi(io::IsTerminal::is_terminal(&io::stderr())),
         )
         .init();
+}
+
+/// `--diagnose`: prints one line per check, and fails if any check failed.
+fn diagnose(opts: &Opts, out: &mut impl Write) -> Result<()> {
+    use lunfa_core::diagnose::{Check, keyring_checks};
+
+    writeln!(out, "servers: {}", opts.servers)?;
+    let server_dir = lunfa_core::storage::data_root(opts.data_dir.as_deref())
+        .and_then(|root| lunfa_core::storage::open_server_dir(&root, opts.servers));
+    let mut checks = Vec::new();
+    match &server_dir {
+        Ok(dir) => checks.push(Check {
+            name: "data directory".to_owned(),
+            outcome: lunfa_core::diagnose::Outcome::Ok(dir.display().to_string()),
+        }),
+        Err(err) => checks.push(Check {
+            name: "data directory".to_owned(),
+            outcome: lunfa_core::diagnose::Outcome::Fail(err.to_string()),
+        }),
+    }
+    if let Ok(dir) = &server_dir {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("could not start a runtime for the checks")?;
+        let store = lunfa_core::secrets::OsSecretStore::new();
+        checks.extend(runtime.block_on(keyring_checks(&store, opts.servers, dir)));
+        // A keyring call stuck on the blocking pool must not keep us from exiting.
+        runtime.shutdown_timeout(lunfa_core::engine::RUNTIME_SHUTDOWN_LIMIT);
+    }
+    for check in &checks {
+        writeln!(out, "{check}")?;
+    }
+    let failed = checks.iter().filter(|c| c.failed()).count();
+    if failed > 0 {
+        bail!("{failed} check(s) failed");
+    }
+    writeln!(out, "all checks passed")?;
+    Ok(())
 }
 
 /// The send allow-list: LUNFA_SEND_ALLOW_LIST plus every --allow-send.
@@ -542,7 +593,13 @@ impl Client {
                 let root = lunfa_core::storage::data_root(opts.data_dir.as_deref())?;
                 let dir = lunfa_core::storage::open_server_dir(&root, opts.servers)?;
                 let server = opts.servers;
-                Core::spawn_with(allow, move || {
+                // Opens each account's app database with its key from the OS keyring.
+                let plan = lunfa_core::startup::StartupPlan {
+                    server,
+                    server_dir: dir.clone(),
+                    store: lunfa_core::secrets::OsSecretStore::new(),
+                };
+                Core::spawn_with_startup(allow, Some(plan), move || {
                     let backend = PresageBackend::new(server, dir);
                     match history {
                         Some(report) => backend.with_history_transfer(report),
@@ -560,10 +617,21 @@ impl Client {
         })
     }
 
-    /// Passes the first event (always the startup state) to `on_event`.
+    /// Passes the startup events to `on_event`, up to and including `ready`. An account
+    /// whose app database did not open arrives as an error with no request id; the core
+    /// logs it too, and goes on.
     fn drain_startup(&mut self, mut on_event: impl FnMut(&Event) -> Result<()>) -> Result<()> {
-        let event = self.next_event()?;
-        on_event(&event)
+        loop {
+            let event = self.next_event()?;
+            on_event(&event)?;
+            if let Event::StartupState {
+                state: StartupState::Ready,
+                ..
+            } = event
+            {
+                return Ok(());
+            }
+        }
     }
 
     /// Sends one command and returns its answer. Events that are not the answer go to

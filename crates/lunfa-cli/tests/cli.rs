@@ -88,6 +88,33 @@ fn a_data_dir_for_the_other_server_is_refused() {
 }
 
 #[test]
+fn diagnose_reports_a_bad_data_dir_and_exits_non_zero() {
+    // A data directory for the other server: the keyring checks don't run, so this never
+    // touches the developer's keyring.
+    let r = Run::new();
+    r.ok(&["info", "--servers", "staging"], "");
+    std::fs::rename(
+        r.data.path().join("staging"),
+        r.data.path().join("production"),
+    )
+    .unwrap();
+    let out = r.output(&["--diagnose", "--servers", "production"], "");
+    assert!(!out.status.success(), "expected a failure");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("FAIL  data directory"), "{stdout}");
+    assert!(stdout.contains("never mixes"), "{stdout}");
+    assert!(!stdout.contains("keyring"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("1 check(s) failed"), "{stderr}");
+}
+
+#[test]
+fn diagnose_is_not_a_command_s_option() {
+    let err = Run::new().fails(&["--diagnose", "info"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+#[test]
 fn unknown_servers_are_refused() {
     let err = Run::new().fails(&["info", "--servers", "prod"]);
     assert!(err.contains("unknown server"), "{err}");

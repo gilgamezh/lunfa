@@ -573,15 +573,14 @@ async fn open_databases<B: Backend, S: SecretStore>(
             plan.server,
             &plan.server_dir,
             &account.id,
+            cancel,
             &mut on_step,
         );
-        let opened = tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            opened = opening => opened,
-        };
-        match opened {
+        // `open_app_db` watches `cancel` itself, so that a database half-way open is
+        // finished and closed rather than dropped.
+        match opening.await {
             Ok(db) => databases.push(db),
+            Err(OpenError::Cancelled) => break,
             Err(err) => {
                 tracing::warn!(account = %account.id, error = %err, "the app database did not open");
                 let code = match err {

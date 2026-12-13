@@ -202,7 +202,21 @@ impl AccountLock {
             tokio::time::sleep(ACCOUNT_LOCK_POLL).await;
         }
     }
+
+    /// Keeps the lock until this process exits. For when something the lock guards may
+    /// still happen after we stop waiting for it: a keyring write that timed out or was
+    /// cancelled can still land, and another process must not make a second key
+    /// meanwhile (`crate::startup::open_app_db`).
+    pub fn keep_until_exit(self) {
+        KEPT_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self);
+    }
 }
+
+/// Locks given up on by [`AccountLock::keep_until_exit`], released by the OS at exit.
+static KEPT_LOCKS: std::sync::Mutex<Vec<AccountLock>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod tests {

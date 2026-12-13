@@ -264,7 +264,8 @@ keyring → open database → show UI from the database → connect → drain qu
 - Native tray icon with an unread count, native notifications with privacy levels, and
   Wayland first.
 - Notification settings follow Signal Desktop, in Telegram Desktop's words: on or off,
-  what they say, and "draw attention to the window" (off by default, as in Signal).
+  what they say, and "draw attention to the window" (off by default, as in Signal). Unlike
+  Signal, drawing attention works with notifications off: the window flashes, nothing pops up.
 
 ## Packaging
 

@@ -8,8 +8,8 @@ Lunfa is a native, cross-platform Signal desktop client, written by Nico (gilgam
 
 The name is short for *lunfardo*, the Buenos Aires slang that began as a private code.
 The name must never mean "signal" in any language (the LibreSignal precedent in
-`research/signal-desktop.md`). **The old code name is gone from the repo (13/12/2026):
-never write it anywhere, in code, docs, commits, issues or PRs.**
+`research/signal-desktop.md`). The old code name was dropped from the docs on 13/12/2026; git
+history keeps it, and that's fine. Don't bring it back into the docs.
 
 **Status (07/12/2026):** M0 is nearly done on staging: link, send and receive text,
 chats and history, mark read, and a Link & Sync spike. **The tasks and the plan are
@@ -93,11 +93,9 @@ this file adds the Claude-specific parts.
 - **Non-goals (13/12/2026): calls and mobile.** Lunfa is desktop only, a companion to the
   official phone app. Calls stay on the phone: show "answer on your phone" and the call
   log, no RingRTC. Don't propose either.
-- **Quiet send (D4, 13/12/2026): Lunfa to Lunfa.** A marker in an extra `DataMessage`
-  field that official clients ignore (one fork patch); a receiving Lunfa doesn't ring.
-  No `urgent=false`, never visible text in the body.
-- **Telegram history import (13/12/2026, M3).** Telegram Desktop's JSON export becomes
-  Backups.proto frames for the one importer; local only, never sent or synced.
+- **Telegram history import (13/12/2026, M3).** Its own importer puts Telegram Desktop's
+  JSON export into the app database (searchable), after a staged, interactive matching
+  step; never sent or synced. Lunfa backups may include matched chats (opt-in).
 - **Read receipts for a few people (13/12/2026, M2).** With Signal's setting off, Lunfa
   sends receipts only to a per-account list, for what you read in Lunfa; you see ticks
   only from those people.
@@ -110,6 +108,8 @@ this file adds the Claude-specific parts.
   `io.gilgamezh.Lunfa` if he owns gilgamezh.io, otherwise
   `io.github.gilgamezh.Lunfa`. **Never derive ids from Nico's real name or email
   domain.**
+- **D4:** quiet send: a Lunfa-to-Lunfa marker (Nico's lead), `urgent=false`, or nothing.
+  Nico decides later.
 - **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
   database (M1). See `research/link-and-sync.md`.
 

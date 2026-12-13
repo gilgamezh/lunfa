@@ -110,14 +110,24 @@ importer** for that format and feeds it from these sources:
    Details: `research/link-and-sync.md`.
 2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
    by Lunfa itself. Media sits in a separate, deduplicated folder.
-3. **Telegram history** (decided 13/12/2026). Telegram Desktop's own export ("Export
-   chat history", JSON with media) is converted into Backups.proto frames and fed to the
-   same importer. Lunfa never logs in to Telegram.
-   - A Telegram chat joins a Signal chat when it matches a Signal contact (by the phone
-     number in the export, or chosen by the user). Anything else, groups and channels
-     included, becomes a local, read-only chat.
-   - Imported messages are marked "from Telegram" and stay on this machine: never sent,
-     never synced to the phone.
+3. **Telegram history** (decided 13/12/2026). Its own importer reads Telegram Desktop's
+   export ("Export chat history", JSON with media) straight into the app database, so
+   it shows in chats and in search. Lunfa never logs in to Telegram.
+   - **Staged and interactive.** The export is parsed into a staging area first. A
+     matching step pairs each Telegram chat with a Signal chat: suggested by the phone
+     number in the export, then by name, and the user confirms, changes or skips each
+     one. Unmatched chats, groups and channels can become local, read-only chats. A
+     preview shows the counts before anything is written. `lunfa-cli` does the same
+     with a match file the user edits.
+   - **Conflicts.** A message's identity is (Telegram chat, Telegram message id), so a
+     newer export only adds what's new. In a matched chat, Telegram and Signal messages
+     sit side by side by time; they are never merged into each other. Each import is a
+     batch that can be re-matched or removed as a whole.
+   - Imported messages are marked "from Telegram" and are never sent or synced.
+   - **Backups may carry them** (opt-in): a Lunfa backup in Signal's format can include
+     the matched Telegram chats, so a migration survives a restore on a new phone. The
+     official apps show them as ordinary messages, with no "from Telegram" mark.
+     Groups and chats without a Signal contact stay out: Signal's format needs one.
 4. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
    only during a phone's first-time setup. Re-check when that changes.
 
@@ -147,18 +157,17 @@ How imports work:
     drop.
   - Schedules are stored encrypted, per account.
   - Later: a headless Lunfa on an always-on machine could fire them.
-- **Quiet sends, Lunfa to Lunfa** (D4, decided 13/12/2026). Signal's protocol has no
-  "notify without sound" flag, so Lunfa adds its own marker to the message.
-  - The marker is one extra field in the `DataMessage` protobuf, a number Signal doesn't
-    use. Official clients ignore fields they don't know, so they show the message as
-    usual. It needs one patch on the `gilgamezh/` fork of libsignal-service-rs, and a CI
-    check on every bump that Signal hasn't claimed the number.
-  - A receiving Lunfa shows a marked message without sound or a popup.
-  - The recipient's phone and any official desktop still notify. The UI says so:
-    "silent where they use Lunfa".
-  - Never visible text (no zero-width characters in the body), never a declared
-    capability. Drop the marker when Signal ships a real flag.
-  - No `urgent=false`: it delays the notification instead of muting it.
+- **Quiet sends (D4, open).** Signal's protocol has no "notify without sound" flag, and
+  the recipient's phone runs the official app, so nothing Lunfa does can silence it.
+  The options:
+  - **Lunfa-to-Lunfa marker** (Nico's lead, 13/12/2026): one extra field in the
+    `DataMessage` protobuf, on a number Signal doesn't use. Official clients ignore
+    unknown fields; a receiving Lunfa shows the message without sound. Needs one patch
+    on the `gilgamezh/` fork of libsignal-service-rs and a CI check that Signal hasn't
+    claimed the number. Never visible text in the body.
+  - **`urgent=false`:** a delivery hint that delays the notification instead of muting it.
+    Also a patch: libsignal-service-rs hard-codes `urgent: true`.
+  - **Drop silent sends** until Signal adds a real flag.
 
 ## Read receipts for a few people (decided 13/12/2026)
 
@@ -399,7 +408,7 @@ The aim is to beat Signal Desktop on all four.
     when one of these happens: more than about three patches, or patches in both
     crates at once; upstream refuses or sits on a change a milestone needs; or an
     upstream bump keeps breaking our patches.
-  - Known patches: our own user agent; the quiet-send field (D4); faro's
+  - Known patches: our own user agent; quiet sends, if D4 needs one; faro's
     fixes for contact lists from other presage clients and attachment `uploadLength`
     (its D151, D159) when we need them.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
@@ -409,8 +418,8 @@ The aim is to beat Signal Desktop on all four.
   - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
     `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
     `io.github.gilgamezh.<App>`.
-- **D4, quiet send: decided 13/12/2026 → a Lunfa-to-Lunfa marker** in a `DataMessage`
-  field official clients ignore; no `urgent=false`. See "Scheduled and quiet sends".
+- **D4, quiet send: open (Nico decides later).** A Lunfa-to-Lunfa marker, `urgent=false`,
+  or nothing. See "Scheduled and quiet sends".
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
   Recommended: the app database, with contacts' and groups' keys also written to
   presage's store, as faro does (`research/link-and-sync.md`).

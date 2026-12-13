@@ -22,7 +22,7 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 | App lock | Passcode | No | Passphrase lock |
 | Search | Global, with filters | Message text only, max 500 hits | Messages, people, files, links and voice transcripts, with filters and no cap |
 | Scheduled sends | Yes, kept on the server | No (#4676) | Yes, while Lunfa is running |
-| Silent sends | Yes | No | Silent where the recipient uses Lunfa (Signal's protocol has no silent flag) |
+| Silent sends | Yes | No | Being decided (Signal's protocol has no silent flag) |
 | Voice-to-text | Premium | No | Free: local Whisper, or a provider you configure |
 | Translation | Premium | No | Free: local, or a provider you configure |
 | Keyboard | Customisable, `?` cheat sheet, Ctrl+Tab | Fixed shortcuts, Ctrl+/ cheat sheet | Telegram's model |
@@ -73,8 +73,8 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
   app; calls stay on the phone.
 - **Scheduled sends need Lunfa running.** Telegram keeps scheduled messages on its
   servers; Signal's servers can't.
-- **Silent sends work only toward other Lunfa users,** because the protocol has no flag
-  for them: the recipient's phone still rings.
+- **Silent sends can't be guaranteed,** because the protocol has no flag for them: the
+  recipient's phone runs the official app.
 - **No access to Signal's hosted Secure Backups.** Signal restores them only during a
   phone's first-time setup.
 - **It depends on presage** keeping up with Signal's server changes.

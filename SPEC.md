@@ -11,14 +11,19 @@ A native Signal desktop client with Telegram Desktop's speed and feel.
 - **Several accounts** in one app, all online at once.
 - **History from day one:** import it at link time and from Signal backups, and keep
   your own backups.
-- Linux, macOS and Windows. **Installs in seconds, with no compiling:** Flatpak and
+- **Desktop only:** Linux, macOS and Windows. **Installs in seconds, with no compiling:** Flatpak and
   **AUR, always**.
 - Open source, **AGPL-3.0-only** (forced by libsignal; chosen by Nico 05/12/2026; `-only` to match presage). No CLA or copyright assignment, so the project can never be relicensed as closed source.
 
+## Non-goals (decided 13/12/2026)
+
+- **Calls.** You call from the phone, in the official app. Lunfa shows "incoming call,
+  answer on your phone" and the call log, nothing more. No RingRTC.
+- **Mobile.** No phone or tablet app, now or later; the phone runs the official app.
+
 ## Not in v1
 
-Calls (show "incoming call, answer on your phone" and the call log instead), stories,
-payments, registering as a primary device, group admin, sticker creator.
+Stories, payments, registering as a primary device, group admin, sticker creator.
 
 ## Principles
 
@@ -105,7 +110,15 @@ importer** for that format and feeds it from these sources:
    Details: `research/link-and-sync.md`.
 2. **On-device backups.** A backup folder made by Signal for Android, iOS or Desktop, or
    by Lunfa itself. Media sits in a separate, deduplicated folder.
-3. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
+3. **Telegram history** (decided 13/12/2026). Telegram Desktop's own export ("Export
+   chat history", JSON with media) is converted into Backups.proto frames and fed to the
+   same importer. Lunfa never logs in to Telegram.
+   - A Telegram chat joins a Signal chat when it matches a Signal contact (by the phone
+     number in the export, or chosen by the user). Anything else, groups and channels
+     included, becomes a local, read-only chat.
+   - Imported messages are marked "from Telegram" and stay on this machine: never sent,
+     never synced to the phone.
+4. **Secure Backups** (Signal's hosted backups) can't be imported. Signal restores them
    only during a phone's first-time setup. Re-check when that changes.
 
 How imports work:
@@ -134,10 +147,18 @@ How imports work:
     drop.
   - Schedules are stored encrypted, per account.
   - Later: a headless Lunfa on an always-on machine could fire them.
-- **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
-  lever is the `urgent=false` delivery hint, which delays the recipient's notification
-  instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
-  the UI. No private extensions to the protocol (D4).
+- **Quiet sends, Lunfa to Lunfa** (D4, decided 13/12/2026). Signal's protocol has no
+  "notify without sound" flag, so Lunfa adds its own marker to the message.
+  - The marker is one extra field in the `DataMessage` protobuf, a number Signal doesn't
+    use. Official clients ignore fields they don't know, so they show the message as
+    usual. It needs one patch on the `gilgamezh/` fork of libsignal-service-rs, and a CI
+    check on every bump that Signal hasn't claimed the number.
+  - A receiving Lunfa shows a marked message without sound or a popup.
+  - The recipient's phone and any official desktop still notify. The UI says so:
+    "silent where they use Lunfa".
+  - Never visible text (no zero-width characters in the body), never a declared
+    capability. Drop the marker when Signal ships a real flag.
+  - No `urgent=false`: it delays the notification instead of muting it.
 
 ## Voice-to-text and AI (opt-in)
 
@@ -296,7 +317,7 @@ keyring → open database → show UI from the database → connect → drain qu
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.
-  - Backup import and backup creation.
+  - Backup import and backup creation, and Telegram history import.
 - **M4, ship.**
   - Voice-to-text, translation and the free Premium features.
   - The MCP server with the `reader` and `drafter` roles. `sender` comes after
@@ -304,7 +325,12 @@ keyring → open database → show UI from the database → connect → drain qu
   - Flathub, AUR, a notarised macOS DMG and an MSIX in the Microsoft Store.
   - A relink flow, a build-expiry check, and the daily canary.
 - **Later.**
-  - Calls (RingRTC), group admin and pop-out chat windows.
+  - Group admin and pop-out chat windows.
+  - Clean links: strip tracking parameters (`utm_*`, `fbclid`, YouTube's `si`, X's `s`
+    and `t`, ...) from links you send, before the link preview is fetched, and show
+    what was removed.
+  - Now playing, like MSN Messenger: opt-in, shows the current track in your Signal
+    profile's About, throttled, cleared when the music stops.
   - Pins, archive and mute that reach the phone: needs writes to Signal's storage service.
   - A headless scheduler on an always-on machine.
 
@@ -323,7 +349,7 @@ The aim is to beat Signal Desktop on all four.
 ## Rules toward Signal
 
 - A distinct public name that doesn't mean "Signal" in any language (the LibreSignal
-  precedent). Pick it before anything is public.
+  precedent).
 - No Signal logo, and a clear "unofficial, not affiliated with Signal" note.
 - Our own user agent, `lunfa/<version>`, and never pretend to be Signal Desktop.
   presage hard-codes `presage-rs-<version>`, so this needs our first patch (D2).
@@ -362,7 +388,7 @@ The aim is to beat Signal Desktop on all four.
     when one of these happens: more than about three patches, or patches in both
     crates at once; upstream refuses or sits on a change a milestone needs; or an
     upstream bump keeps breaking our patches.
-  - Known patches: our own user agent; `urgent=false` for quiet sends (D4); faro's
+  - Known patches: our own user agent; the quiet-send field (D4); faro's
     fixes for contact lists from other presage clients and attachment `uploadLength`
     (its D151, D159) when we need them.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
@@ -372,8 +398,8 @@ The aim is to beat Signal Desktop on all four.
   - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
     `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
     `io.github.gilgamezh.<App>`.
-- **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
-  honest label, or drop silent sends until Signal adds a real flag?
+- **D4, quiet send: decided 13/12/2026 → a Lunfa-to-Lunfa marker** in a `DataMessage`
+  field official clients ignore; no `urgent=false`. See "Scheduled and quiet sends".
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
   Recommended: the app database, with contacts' and groups' keys also written to
   presage's store, as faro does (`research/link-and-sync.md`).

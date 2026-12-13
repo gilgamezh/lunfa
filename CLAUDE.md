@@ -90,6 +90,16 @@ this file adds the Claude-specific parts.
   - Details are in `SPEC.md`.
 - **Name: Lunfa.** The EUIPO/USPTO trademark search is still to do (classes 9, 38
   and 42).
+- **Non-goals (13/12/2026): calls and mobile.** Lunfa is desktop only, a companion to the
+  official phone app. Calls stay on the phone: show "answer on your phone" and the call
+  log, no RingRTC. Don't propose either.
+- **Quiet send (D4, 13/12/2026): Lunfa to Lunfa.** A marker in an extra `DataMessage`
+  field that official clients ignore (one fork patch); a receiving Lunfa doesn't ring.
+  No `urgent=false`, never visible text in the body.
+- **Telegram history import (13/12/2026, M3).** Telegram Desktop's JSON export becomes
+  Backups.proto frames for the one importer; local only, never sent or synced.
+- **Later (13/12/2026):** clean tracking parameters from links; "now playing" in the
+  profile's About, MSN style. Both opt-in.
 
 ## Open decisions (in `SPEC.md`)
 
@@ -97,8 +107,6 @@ this file adds the Claude-specific parts.
   `io.gilgamezh.Lunfa` if he owns gilgamezh.io, otherwise
   `io.github.gilgamezh.Lunfa`. **Never derive ids from Nico's real name or email
   domain.**
-- **D4:** "quiet send" with `urgent=false`. This needs a patch: libsignal-service-rs
-  hard-codes `urgent: true` in `src/websocket/sender.rs`.
 - **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
   database (M1). See `research/link-and-sync.md`.
 

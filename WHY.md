@@ -22,13 +22,14 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 | App lock | Passcode | No | Passphrase lock |
 | Search | Global, with filters | Message text only, max 500 hits | Messages, people, files, links and voice transcripts, with filters and no cap |
 | Scheduled sends | Yes, kept on the server | No (#4676) | Yes, while Lunfa is running |
-| Silent sends | Yes | No | "Quiet send" (Signal's protocol has no silent flag) |
+| Silent sends | Yes | No | Silent where the recipient uses Lunfa (Signal's protocol has no silent flag) |
 | Voice-to-text | Premium | No | Free: local Whisper, or a provider you configure |
 | Translation | Premium | No | Free: local, or a provider you configure |
 | Keyboard | Customisable, `?` cheat sheet, Ctrl+Tab | Fixed shortcuts, Ctrl+/ cheat sheet | Telegram's model |
 | Folders | Yes | Yes | Yes, plus message tags |
 | Pop-out chat windows | Yes | No | Later |
-| Calls | Yes | 1:1 and group | Not in v1: "answer on your phone" |
+| Calls | Yes | 1:1 and group | No: "answer on your phone" |
+| Bring your Telegram history | n/a | No | Yes, from Telegram Desktop's export, kept local |
 | Bots / API | Full bot API | None | None |
 | Group size / file size | 200,000 / 2 GB (4 GB Premium) | 1,000 / 100 MB | Signal's limits |
 | Linux | Tarball, Flatpak, Snap | apt and AppImage (x86-64); unofficial Flatpak | Flatpak and AUR; CI builds for every OS |
@@ -67,10 +68,12 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 
 - **It's unofficial.** Signal doesn't vouch for third-party clients. Lunfa follows
   Signal's rules: its own name, its own user agent, full protocol support.
-- **No calls in v1.**
+- **No calls, and no mobile app.** Lunfa is a desktop companion to the official phone
+  app; calls stay on the phone.
 - **Scheduled sends need Lunfa running.** Telegram keeps scheduled messages on its
   servers; Signal's servers can't.
-- **Silent sends can't be guaranteed,** because the protocol has no flag for them.
+- **Silent sends work only toward other Lunfa users,** because the protocol has no flag
+  for them: the recipient's phone still rings.
 - **No access to Signal's hosted Secure Backups.** Signal restores them only during a
   phone's first-time setup.
 - **It depends on presage** keeping up with Signal's server changes.

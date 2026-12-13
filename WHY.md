@@ -29,6 +29,7 @@ The name is short for *lunfardo*, the Buenos Aires slang that began as a private
 | Folders | Yes | Yes | Yes, plus message tags |
 | Pop-out chat windows | Yes | No | Later |
 | Calls | Yes | 1:1 and group | No: "answer on your phone" |
+| Read receipts for chosen people | No | No: all or nobody | Yes, for what you read in Lunfa |
 | Bring your Telegram history | n/a | No | Yes, from Telegram Desktop's export, kept local |
 | Bots / API | Full bot API | None | None |
 | Group size / file size | 200,000 / 2 GB (4 GB Premium) | 1,000 / 100 MB | Signal's limits |

@@ -160,6 +160,16 @@ How imports work:
     capability. Drop the marker when Signal ships a real flag.
   - No `urgent=false`: it delays the notification instead of muting it.
 
+## Read receipts for a few people (decided 13/12/2026)
+
+- Turn read receipts off in Signal, then pick the people who still get them from Lunfa.
+- It covers only what you read **in Lunfa**. The phone follows Signal's own setting, so
+  with it off, a message read on the phone sends no receipt to anyone; with it on, the
+  phone sends receipts to everyone and the list means nothing. The UI says so.
+- Fair both ways, like Signal: you see read ticks only from the people on your list.
+- Per account, stored encrypted in the app database. Works in groups too: a receipt goes
+  only to a sender on the list.
+
 ## Voice-to-text and AI (opt-in)
 
 - **Voice-note transcription** is Telegram Premium's headline feature; Lunfa includes
@@ -313,7 +323,8 @@ keyring → open database → show UI from the database → connect → drain qu
   - Receive every message type, show attachments, send notifications.
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
-  - Read receipts, typing indicators, disappearing messages and view-once.
+  - Read receipts (and the per-person list), typing indicators, disappearing messages
+    and view-once.
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.

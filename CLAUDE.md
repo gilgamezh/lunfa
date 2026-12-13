@@ -98,6 +98,9 @@ this file adds the Claude-specific parts.
   No `urgent=false`, never visible text in the body.
 - **Telegram history import (13/12/2026, M3).** Telegram Desktop's JSON export becomes
   Backups.proto frames for the one importer; local only, never sent or synced.
+- **Read receipts for a few people (13/12/2026, M2).** With Signal's setting off, Lunfa
+  sends receipts only to a per-account list, for what you read in Lunfa; you see ticks
+  only from those people.
 - **Later (13/12/2026):** clean tracking parameters from links; "now playing" in the
   profile's About, MSN style. Both opt-in.
 

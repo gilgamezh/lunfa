@@ -63,7 +63,7 @@ impl fmt::Display for Check {
 
 /// The keyring checks: the platform's pre-flight (on Linux, Secret Service and its
 /// default collection), then unlocking the keyring, then each account's database key.
-/// Accounts are the directories in `server_dir`. Reading a key may show the keyring's
+/// Accounts are the directories in `server_dir`, which may not exist yet. Reading a key may show the keyring's
 /// confirmation prompt, as at startup.
 pub async fn keyring_checks(
     store: &impl SecretStore,
@@ -130,10 +130,16 @@ async fn account_check(
     }
 }
 
-/// The account directories in `server_dir`, by name. Anything else is skipped.
+/// The account directories in `server_dir`, by name. Anything else is skipped. A
+/// directory that doesn't exist yet holds no accounts.
 fn accounts_on_disk(server_dir: &Path) -> std::io::Result<Vec<AccountId>> {
     let mut accounts = Vec::new();
-    for entry in std::fs::read_dir(server_dir)? {
+    let entries = match std::fs::read_dir(server_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(accounts),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -184,5 +190,19 @@ mod tests {
         // Nothing was made.
         let made = SecretName::app_db(Server::Staging, &fresh);
         assert!(store.get(&made).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_directory_not_made_yet_has_no_accounts_and_stays_unmade() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("production");
+        let checks = keyring_checks(&MemorySecretStore::new(), Server::Production, &dir).await;
+        let lines: Vec<String> = checks.iter().map(ToString::to_string).collect();
+        assert!(!checks.iter().any(Check::failed), "{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l == "ok    accounts: none linked yet"),
+            "{lines:#?}"
+        );
+        assert!(!dir.exists());
     }
 }

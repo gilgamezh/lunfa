@@ -177,22 +177,41 @@ fn init_logging() {
 
 /// `--diagnose`: prints one line per check, and fails if any check failed.
 fn diagnose(opts: &Opts, out: &mut impl Write) -> Result<()> {
-    use lunfa_core::diagnose::{Check, keyring_checks};
+    use lunfa_core::diagnose::{Check, Outcome, keyring_checks};
+    use lunfa_core::storage::ServerDirState;
 
     writeln!(out, "servers: {}", opts.servers)?;
+    // Read-only: `--diagnose` never makes or marks the data directory.
     let server_dir = lunfa_core::storage::data_root(opts.data_dir.as_deref())
-        .and_then(|root| lunfa_core::storage::open_server_dir(&root, opts.servers));
+        .and_then(|root| lunfa_core::storage::check_server_dir(&root, opts.servers));
     let mut checks = Vec::new();
-    match &server_dir {
-        Ok(dir) => checks.push(Check {
-            name: "data directory".to_owned(),
-            outcome: lunfa_core::diagnose::Outcome::Ok(dir.display().to_string()),
-        }),
-        Err(err) => checks.push(Check {
-            name: "data directory".to_owned(),
-            outcome: lunfa_core::diagnose::Outcome::Fail(err.to_string()),
-        }),
-    }
+    let name = "data directory".to_owned();
+    let server_dir = match server_dir {
+        Ok(ServerDirState::Ready(dir)) => {
+            checks.push(Check {
+                name,
+                outcome: Outcome::Ok(dir.display().to_string()),
+            });
+            Ok(dir)
+        }
+        Ok(ServerDirState::New(dir)) => {
+            checks.push(Check {
+                name,
+                outcome: Outcome::Ok(format!(
+                    "{} (not made yet: the first start makes it)",
+                    dir.display()
+                )),
+            });
+            Ok(dir)
+        }
+        Err(err) => {
+            checks.push(Check {
+                name,
+                outcome: Outcome::Fail(err.to_string()),
+            });
+            Err(())
+        }
+    };
     if let Ok(dir) = &server_dir {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

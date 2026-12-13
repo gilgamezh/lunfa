@@ -121,27 +121,63 @@ pub fn account_dir(server_dir: &Path, account: &AccountId) -> PathBuf {
 pub fn open_server_dir(root: &Path, server: Server) -> Result<PathBuf, StorageError> {
     let dir = server_dir(root, server);
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+    if !check_marker(&dir, server)? {
+        let marker = dir.join(SERVER_MARKER);
+        std::fs::write(&marker, format!("{server}\n")).map_err(io(&marker))?;
+    }
+    Ok(dir)
+}
+
+/// What [`check_server_dir`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerDirState {
+    /// The directory carries the marker for this server.
+    Ready(PathBuf),
+    /// The directory does not exist yet, or is empty: the first start makes and marks it.
+    New(PathBuf),
+}
+
+/// Checks the directory for `server` under `root` as [`open_server_dir`] would, but
+/// creates and writes nothing. For `--diagnose`.
+///
+/// # Errors
+///
+/// As [`open_server_dir`].
+pub fn check_server_dir(root: &Path, server: Server) -> Result<ServerDirState, StorageError> {
+    let dir = server_dir(root, server);
+    if !dir.try_exists().map_err(io(&dir))? {
+        return Ok(ServerDirState::New(dir));
+    }
+    if check_marker(&dir, server)? {
+        Ok(ServerDirState::Ready(dir))
+    } else {
+        Ok(ServerDirState::New(dir))
+    }
+}
+
+/// Whether existing `dir` carries `server`'s marker: `true` if it does, `false` if it
+/// has no marker and is empty (so it may be marked). Writes nothing.
+fn check_marker(dir: &Path, server: Server) -> Result<bool, StorageError> {
     let marker = dir.join(SERVER_MARKER);
     match std::fs::read_to_string(&marker) {
         Ok(found) => {
             let found = found.trim();
             if found == server.as_str() {
-                Ok(dir)
+                Ok(true)
             } else {
                 Err(StorageError::WrongServer {
-                    path: dir,
+                    path: dir.to_owned(),
                     wanted: server,
                     found: found.to_owned(),
                 })
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut entries = std::fs::read_dir(&dir).map_err(io(&dir))?;
+            let mut entries = std::fs::read_dir(dir).map_err(io(dir))?;
             if entries.next().is_some() {
-                return Err(StorageError::Unmarked(dir));
+                return Err(StorageError::Unmarked(dir.to_owned()));
             }
-            std::fs::write(&marker, format!("{server}\n")).map_err(io(&marker))?;
-            Ok(dir)
+            Ok(false)
         }
         Err(err) => Err(io(&marker)(err)),
     }
@@ -224,6 +260,26 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn checking_a_server_directory_makes_nothing() {
+        let root = root();
+        let dir = server_dir(root.path(), Server::Production);
+        assert_eq!(
+            check_server_dir(root.path(), Server::Production).unwrap(),
+            ServerDirState::New(dir.clone())
+        );
+        assert!(!dir.exists(), "checking must not create the directory");
+
+        let opened = open_server_dir(root.path(), Server::Staging).unwrap();
+        assert_eq!(
+            check_server_dir(root.path(), Server::Staging).unwrap(),
+            ServerDirState::Ready(opened.clone())
+        );
+        std::fs::rename(&opened, &dir).unwrap();
+        let err = check_server_dir(root.path(), Server::Production).unwrap_err();
+        assert!(matches!(err, StorageError::WrongServer { .. }), "{err:?}");
     }
 
     #[test]

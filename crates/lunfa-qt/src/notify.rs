@@ -327,6 +327,7 @@ mod tests {
             text: text.to_owned(),
             sent_at_ms: 1,
             status: None,
+            attachments: Vec::new(),
         }
     }
 

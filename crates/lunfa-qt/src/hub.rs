@@ -484,6 +484,7 @@ impl UiHub {
             text: text.to_owned(),
             sent_at_ms: self.clock.now_ms(),
             status: Some(MessageStatus::Sending),
+            attachments: Vec::new(),
         };
         if !self.timeline.at_latest() {
             // The echo goes at the bottom; show the bottom first.
@@ -590,6 +591,8 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            // Nothing asks for attachments yet: drawing them is #33.
+            Event::AttachmentData { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -1485,6 +1488,7 @@ mod tests {
             text: "¿y?".into(),
             sent_at_ms: crate::format::tests::NOW,
             status: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1710,6 +1714,7 @@ mod tests {
             text: "¿y?".into(),
             sent_at_ms: crate::format::tests::NOW,
             status: None,
+            attachments: Vec::new(),
         };
         rig.hub.apply_events(vec![
             Event::MessageAdded {

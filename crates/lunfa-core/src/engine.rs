@@ -14,6 +14,7 @@ use crate::api::{
     LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS,
 };
 use crate::backend::{Backend, BackendError, BackendErrorKind, Update};
+use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::RequestId;
@@ -165,6 +166,40 @@ pub async fn dispatch<B: Backend>(
             device_name,
             timeout_secs,
         } => link_device(backend, request_id, &device_name, timeout_secs, progress).await,
+        Command::LoadAttachment {
+            request_id,
+            account,
+            chat,
+            message,
+            attachment,
+            variant,
+        } => match backend
+            .load_attachment(&account, &chat, &message, &attachment, variant)
+            .await
+        {
+            Ok(bytes) => {
+                if u64::try_from(bytes.data.len()).unwrap_or(u64::MAX) > ATTACHMENT_DATA_MAX_BYTES {
+                    return Event::Error {
+                        request_id: Some(request_id),
+                        code: ErrorCode::TooLarge,
+                        message: format!(
+                            "attachment {attachment} is over {ATTACHMENT_DATA_MAX_BYTES} bytes"
+                        ),
+                    };
+                }
+                Event::AttachmentData {
+                    request_id,
+                    account,
+                    chat,
+                    message,
+                    attachment,
+                    variant,
+                    content_type: bytes.content_type,
+                    data: crate::base64::encode(&bytes.data),
+                }
+            }
+            Err(err) => backend_error(request_id, err),
+        },
     }
 }
 
@@ -217,6 +252,7 @@ fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::Failed => ErrorCode::Backend,
         BackendErrorKind::NotFound => ErrorCode::NotFound,
         BackendErrorKind::Unsupported => ErrorCode::Unsupported,
+        BackendErrorKind::TooLarge => ErrorCode::TooLarge,
     };
     Event::Error {
         request_id: Some(request_id),

@@ -387,6 +387,7 @@ pub(crate) mod tests {
             text: format!("text of {id}"),
             sent_at_ms: at,
             status: sender.is_none().then_some(MessageStatus::Sent),
+            attachments: Vec::new(),
         }
     }
 

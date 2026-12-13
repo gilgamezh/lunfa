@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
-use crate::chat::{ChatId, ChatSummary, Message, MessageId};
+use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::ids::{AccountId, RequestId};
 use crate::server::Server;
 
@@ -124,6 +124,27 @@ pub enum Command {
         /// The newest message read; every message up to it counts as read.
         up_to: MessageId,
     },
+    /// Load an attachment's bytes, in memory, for the UI to draw or play. The answer is
+    /// [`Event::AttachmentData`]. If the bytes are not on this device yet the backend
+    /// fetches them first, and answers when the fetch is done. The attachment's new state
+    /// (`ready`, or `failed`) is pushed as [`Event::MessageUpdated`], which may arrive just
+    /// after the answer. A failed fetch answers `backend`; asking again retries. Too big
+    /// answers `too_large`, a thumbnail of a non-image `unsupported`. Decrypted bytes never
+    /// touch the disk.
+    LoadAttachment {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message the attachment belongs to.
+        message: MessageId,
+        /// Which of its attachments.
+        attachment: AttachmentId,
+        /// A thumbnail (images only) or the whole file.
+        variant: AttachmentVariant,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -161,7 +182,8 @@ impl Command {
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
-            | Self::MarkRead { request_id, .. } => *request_id,
+            | Self::MarkRead { request_id, .. }
+            | Self::LoadAttachment { request_id, .. } => *request_id,
         }
     }
 
@@ -271,6 +293,28 @@ pub enum Event {
         /// From the command.
         chat: ChatId,
     },
+    /// Answer to [`Command::LoadAttachment`]: the bytes, in memory.
+    AttachmentData {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// From the command.
+        attachment: AttachmentId,
+        /// From the command.
+        variant: AttachmentVariant,
+        /// The MIME type of `data`. For a thumbnail it can differ from the attachment's
+        /// (a PNG thumbnail of a JPEG).
+        content_type: String,
+        /// The bytes, in standard base64 with padding, ready for a `data:` URL. At most
+        /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES) before
+        /// encoding.
+        data: String,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -315,7 +359,8 @@ impl Event {
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
-            | Self::MarkedRead { request_id, .. } => Some(*request_id),
+            | Self::MarkedRead { request_id, .. }
+            | Self::AttachmentData { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
@@ -374,7 +419,9 @@ pub struct AccountSummary {
 pub enum ErrorCode {
     /// The input was not a valid command.
     InvalidCommand,
-    /// The input was longer than [`crate::session::MAX_LINE_BYTES`].
+    /// Too big: an input line longer than [`crate::session::MAX_LINE_BYTES`], or an
+    /// attachment larger than
+    /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES).
     TooLarge,
     /// The core's queue is full; try again.
     Busy,
@@ -448,6 +495,10 @@ impl CommandKind {
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
             ),
+            Self::LoadAttachment => (
+                "Load an attachment's thumbnail or whole file, in memory (base64).",
+                EventKind::AttachmentData,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -492,6 +543,14 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 up_to: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
+            },
+            Self::LoadAttachment => Command::LoadAttachment {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_ATTACHMENT_MESSAGE),
+                attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
+                variant: AttachmentVariant::Thumbnail,
             },
         }
     }

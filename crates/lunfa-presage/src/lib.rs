@@ -468,6 +468,7 @@ impl Backend for PresageBackend {
             text: text.to_owned(),
             sent_at_ms,
             status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
         };
         let row = ChatSummary {
             id: chat.clone(),

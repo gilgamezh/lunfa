@@ -5,8 +5,9 @@
 //! message. Everything but `send_text` is the plain demo backend.
 
 use lunfa_core::{
-    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, FakeBackend, Message,
-    MessageId, MessagePage, Server, Update,
+    AccountId, AccountSummary, AttachmentBytes, AttachmentId, AttachmentVariant, Backend,
+    BackendError, ChatId, ChatSummary, FakeBackend, Message, MessageId, MessagePage, Server,
+    Update,
 };
 
 /// What a failed demo send says.
@@ -70,6 +71,19 @@ impl Backend for FailingSends {
         self.0.mark_read(account, chat, up_to).await
     }
 
+    async fn load_attachment(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        variant: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.0
+            .load_attachment(account, chat, message, attachment, variant)
+            .await
+    }
+
     async fn next_update(&self) -> Update {
         self.0.next_update().await
     }
@@ -77,7 +91,10 @@ impl Backend for FailingSends {
 
 #[cfg(test)]
 mod tests {
-    use lunfa_core::{BackendErrorKind, DEMO_EXAMPLE_CHAT};
+    use lunfa_core::{
+        BackendErrorKind, DEMO_ATTACHMENT, DEMO_ATTACHMENT_CHAT, DEMO_ATTACHMENT_MESSAGE,
+        DEMO_EXAMPLE_CHAT,
+    };
 
     use super::*;
 
@@ -103,5 +120,28 @@ mod tests {
         let err = block_on(backend.send_text(account, &chat, "hola")).expect_err("sends fail");
         assert_eq!(err.kind, BackendErrorKind::Failed);
         assert_eq!(err.message, FAILED_SEND_MESSAGE);
+    }
+
+    /// Attachments load as in the demo. `Backend::load_attachment` has a default body
+    /// (`unsupported`), so a missing delegation would still compile.
+    #[tokio::test]
+    async fn attachments_load_as_in_the_demo() {
+        let backend = FailingSends(FakeBackend::demo());
+        let accounts = backend.accounts().await.expect("demo accounts");
+        let account = &accounts.first().expect("one demo account").id;
+        let chat = ChatId::try_from(DEMO_ATTACHMENT_CHAT).expect("a valid chat id");
+        let message = MessageId::try_from(DEMO_ATTACHMENT_MESSAGE).expect("a valid message id");
+        let attachment = AttachmentId::try_from(DEMO_ATTACHMENT).expect("a valid attachment id");
+        let bytes = backend
+            .load_attachment(
+                account,
+                &chat,
+                &message,
+                &attachment,
+                AttachmentVariant::Thumbnail,
+            )
+            .await
+            .expect("the demo thumbnail loads");
+        assert!(!bytes.data.is_empty(), "the thumbnail has bytes");
     }
 }

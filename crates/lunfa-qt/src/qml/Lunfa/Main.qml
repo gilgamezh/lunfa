@@ -233,11 +233,32 @@ ApplicationWindow {
             const saved = result.saveToFile(window.screenshotPath)
             if (!saved)
                 console.error("could not save the screenshot to " + window.screenshotPath)
-            Qt.exit(saved ? 0 : 1)
+            if (saved && window.screenshotFailedSend.length > 0)
+                window.checkErrorClosesOnChatSwitch()
+            else
+                Qt.exit(saved ? 0 : 1)
         })
         if (!started) {
             console.error("could not start the screenshot")
             Qt.exit(1)
         }
+    }
+
+    // Screenshot runs with a failed send, after the picture: an error belongs to its chat,
+    // so opening another chat closes it.
+    function checkErrorClosesOnChatSwitch() {
+        const other = chatList.otherChatId(window.hub.currentChatId)
+        if (other.length === 0) {
+            console.error("no other chat to switch to")
+            Qt.exit(1)
+            return
+        }
+        window.hub.openChat(other)
+        if (conversation.errorShown) {
+            console.error("the error bar still shows after switching chats")
+            Qt.exit(1)
+            return
+        }
+        Qt.exit(0)
     }
 }

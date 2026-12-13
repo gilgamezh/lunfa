@@ -306,8 +306,11 @@ Rectangle {
         }
     }
 
-    // A new chat: start at the bottom with an empty field, ready to type.
+    // A new chat: start at the bottom with an empty field, ready to type. An error
+    // belongs to the chat it happened in, so switching chats closes it.
     onChatIdChanged: {
+        errorTimer.stop()
+        errorBar.message = ""
         timeline.stick = true
         composer.clear()
         if (pane.open)

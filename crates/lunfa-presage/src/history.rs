@@ -260,6 +260,7 @@ pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) 
         sent_at_ms: text.sent_at_ms,
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
+        attachments: Vec::new(),
     })
 }
 

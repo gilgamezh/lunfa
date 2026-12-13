@@ -90,6 +90,11 @@ opaque_id!(
     /// One message within one chat. Opaque and stable; the UI only compares and echoes it.
     MessageId
 );
+opaque_id!(
+    /// One attachment within one message. Opaque and stable; the UI only echoes it back
+    /// in [`Command::LoadAttachment`](crate::Command::LoadAttachment).
+    AttachmentId
+);
 
 /// What kind of chat it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,13 +152,92 @@ pub struct Message {
     pub from_me: bool,
     /// The sender's name, for messages from others; `None` for ours.
     pub sender_name: Option<String>,
-    /// The text. Plain text only for now.
+    /// The text, or the caption of its attachments. Plain text only for now. Empty for a
+    /// message with only attachments.
     pub text: String,
     /// When it was sent (ms since the epoch, the sender's clock).
     pub sent_at_ms: u64,
     /// For our own messages: how far it got. `None` for messages from others.
     pub status: Option<MessageStatus>,
+    /// Its attachments, in the sender's order. Left out of the JSON when empty. Never
+    /// holds view-once media (never cached; its own design later) or stickers (their own
+    /// type later).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentSummary>,
 }
+
+/// Whether an attachment's bytes are on this device yet.
+///
+/// Signal keeps attachments on its CDN; a backend fetches them when asked
+/// ([`Command::LoadAttachment`](crate::Command::LoadAttachment)) and keeps them encrypted.
+/// Every change is pushed as [`Event::MessageUpdated`](crate::Event::MessageUpdated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentState {
+    /// Only its description is here: draw a placeholder from the size and blurhash.
+    NotDownloaded,
+    /// Being fetched.
+    Downloading,
+    /// On this device (encrypted): loading it is quick.
+    Ready,
+    /// The last fetch failed. Loading it again retries.
+    Failed,
+}
+
+/// One attachment, described before its bytes arrive, so the timeline can lay it out at
+/// once. The bytes come from [`Command::LoadAttachment`](crate::Command::LoadAttachment).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentSummary {
+    /// The attachment, unique within its message.
+    pub id: AttachmentId,
+    /// Its MIME type as the sender gave it, such as `image/jpeg` or `audio/aac`.
+    pub content_type: String,
+    /// The size of the whole file, in bytes.
+    pub size_bytes: u64,
+    /// For images and videos: the size in pixels, if the sender gave it.
+    pub width: Option<u32>,
+    /// For images and videos: the size in pixels, if the sender gave it.
+    pub height: Option<u32>,
+    /// A [blurhash](https://blurha.sh) to draw while the image loads, if the sender gave
+    /// one.
+    pub blurhash: Option<String>,
+    /// The file name, for files only. Never set for images, videos or voice notes: phones
+    /// can put metadata in it, and the UI does not show it there.
+    pub file_name: Option<String>,
+    /// True for a voice note (recorded in the chat), not an audio file someone attached.
+    pub voice_note: bool,
+    /// Whether the bytes are here yet.
+    pub state: AttachmentState,
+}
+
+impl AttachmentSummary {
+    /// True for an `image/*` attachment: the only kind with a
+    /// [`AttachmentVariant::Thumbnail`] for now.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        self.content_type.starts_with("image/")
+    }
+}
+
+/// Which bytes of an attachment [`Command::LoadAttachment`](crate::Command::LoadAttachment)
+/// asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentVariant {
+    /// A small image for the timeline: at most [`THUMBNAIL_MAX_PX`] on its longest side,
+    /// PNG or JPEG. Images only.
+    Thumbnail,
+    /// The whole file as sent, up to [`ATTACHMENT_DATA_MAX_BYTES`].
+    Full,
+}
+
+/// The longest side of a [`AttachmentVariant::Thumbnail`], in pixels.
+pub const THUMBNAIL_MAX_PX: u32 = 512;
+/// The most bytes one answer to [`Command::LoadAttachment`](crate::Command::LoadAttachment)
+/// carries (before base64). Anything larger answers
+/// [`ErrorCode::TooLarge`](crate::ErrorCode::TooLarge): large videos and files get their
+/// own design later.
+pub const ATTACHMENT_DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -191,9 +275,42 @@ mod tests {
             text: "hola".into(),
             sent_at_ms: 1,
             status: Some(MessageStatus::Delivered),
+            attachments: Vec::new(),
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["status"], "delivered");
+        assert!(json.get("attachments").is_none(), "left out when empty");
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
+    }
+
+    #[test]
+    fn attachment_json_shape() {
+        let msg = Message {
+            id: MessageId::try_from("m1").unwrap(),
+            chat: ChatId::try_from("chat-1").unwrap(),
+            from_me: false,
+            sender_name: Some("Ana".into()),
+            text: String::new(),
+            sent_at_ms: 1,
+            status: None,
+            attachments: vec![AttachmentSummary {
+                id: AttachmentId::try_from("a0").unwrap(),
+                content_type: "image/jpeg".into(),
+                size_bytes: 1234,
+                width: Some(4),
+                height: Some(3),
+                blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
+                file_name: None,
+                voice_note: false,
+                state: AttachmentState::NotDownloaded,
+            }],
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["attachments"][0]["state"], "not_downloaded");
+        assert_eq!(json["attachments"][0]["width"], 4);
+        assert!(msg.attachments[0].is_image());
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
+        let variant: AttachmentVariant = serde_json::from_str(r#""thumbnail""#).unwrap();
+        assert_eq!(variant, AttachmentVariant::Thumbnail);
     }
 }

@@ -240,7 +240,8 @@ keyring → open database → show UI from the database → connect → drain qu
 ```
 
 - Each step shows its elapsed time and offers Retry, Use passphrase and Show log.
-- Keyring calls time out after 5 s (60 s when an unlock prompt is expected).
+- Keyring calls time out after 5 s, or 60 s when the keyring may prompt: an unlock, or
+  a per-access confirmation (KeePassXC, Keychain, Credential Manager).
 - **Linux pre-flight:** check whether anything provides `org.freedesktop.secrets`, and
   whether it exposes a default collection. KeePassXC with no exposed group is the case
   that made Flare hang; say so in plain words.
@@ -264,7 +265,8 @@ keyring → open database → show UI from the database → connect → drain qu
 - Native tray icon with an unread count, native notifications with privacy levels, and
   Wayland first.
 - Notification settings follow Signal Desktop, in Telegram Desktop's words: on or off,
-  what they say, and "draw attention to the window" (off by default, as in Signal).
+  what they say, and "draw attention to the window" (off by default, as in Signal). Unlike
+  Signal, drawing attention works with notifications off: the window flashes, nothing pops up.
 
 ## Packaging
 

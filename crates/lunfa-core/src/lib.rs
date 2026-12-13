@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod backend;
+mod base64;
 pub mod chat;
 pub mod db;
 pub mod engine;
@@ -25,13 +26,16 @@ pub use api::{
     ErrorCode, Event, EventKind, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS,
     LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS, registry,
 };
-pub use backend::{Backend, BackendError, BackendErrorKind, MessagePage, Update};
-pub use chat::{ChatId, ChatKind, ChatSummary, InvalidId, Message, MessageId, MessageStatus};
+pub use backend::{AttachmentBytes, Backend, BackendError, BackendErrorKind, MessagePage, Update};
+pub use chat::{
+    ATTACHMENT_DATA_MAX_BYTES, AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant,
+    ChatId, ChatKind, ChatSummary, InvalidId, Message, MessageId, MessageStatus, THUMBNAIL_MAX_PX,
+};
 pub use engine::{CommandSender, Core, SubmitError, dispatch};
 pub use error::CoreError;
 pub use fake::{
-    DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE, DEMO_STATIC_NOW_MS, FAKE_LINK_URL,
-    FakeBackend,
+    DEMO_ACCOUNT, DEMO_ATTACHMENT, DEMO_ATTACHMENT_CHAT, DEMO_ATTACHMENT_MESSAGE,
+    DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend,
 };
 pub use guard::{SEND_ALLOW_LIST_ENV, SendAllowList};
 pub use ids::{AccountId, InvalidAccountId, RequestId};

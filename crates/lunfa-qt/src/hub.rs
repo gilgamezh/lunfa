@@ -484,6 +484,7 @@ impl UiHub {
             text: text.to_owned(),
             sent_at_ms: self.clock.now_ms(),
             status: Some(MessageStatus::Sending),
+            attachments: Vec::new(),
         };
         if !self.timeline.at_latest() {
             // The echo goes at the bottom; show the bottom first.
@@ -590,6 +591,8 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            // Nothing asks for attachments yet: drawing them is #33.
+            Event::AttachmentData { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -776,7 +779,9 @@ impl UiHub {
             },
         };
         if let Some(alert) = self.notifications.incoming(info, message) {
-            self.notifier.apply(vec![alert.show]);
+            if let Some(show) = alert.show {
+                self.notifier.apply(vec![show]);
+            }
             if alert.attention {
                 self.attention_requested(ATTENTION_MSEC);
             }
@@ -1485,6 +1490,7 @@ mod tests {
             text: "¿y?".into(),
             sent_at_ms: crate::format::tests::NOW,
             status: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1710,6 +1716,7 @@ mod tests {
             text: "¿y?".into(),
             sent_at_ms: crate::format::tests::NOW,
             status: None,
+            attachments: Vec::new(),
         };
         rig.hub.apply_events(vec![
             Event::MessageAdded {
@@ -1993,6 +2000,12 @@ mod tests {
         assert_eq!(rig.take_notes(), [], "nothing new shows");
 
         rig.hub.set_draw_attention(true);
+        rig.arrive(from("n-2b", "chat-martin", "Martín", "dos y medio"));
+        assert_eq!(
+            rig.take_notes(),
+            [],
+            "attention alone shows no notification"
+        );
         rig.hub.set_notifications_enabled(true);
         rig.arrive(from("n-3", "chat-martin", "Martín", "tres"));
         assert_eq!(rig.take_shown(), [("Martín".into(), "tres".into())]);

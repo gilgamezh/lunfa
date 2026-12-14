@@ -45,8 +45,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use lunfa_core::{
-    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, Message, MessageId,
-    MessagePage, MessageStatus, Server, Update,
+    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, ConnectionState,
+    Message, MessageId, MessagePage, MessageStatus, Server, Update,
 };
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
@@ -128,6 +128,8 @@ struct Handle {
     me: Aci,
     /// `true` while connected and caught up (see [`receive::run`]).
     drained: watch::Receiver<bool>,
+    /// The connection state the receive loop last pushed.
+    connection: watch::Receiver<ConnectionState>,
     marks: Marks,
     store_path: PathBuf,
 }
@@ -137,6 +139,7 @@ impl std::fmt::Debug for Handle {
         // Never print the manager: it holds the account's keys.
         f.debug_struct("Handle")
             .field("drained", &*self.drained.borrow())
+            .field("connection", &*self.connection.borrow())
             .finish_non_exhaustive()
     }
 }
@@ -223,10 +226,13 @@ impl PresageBackend {
         )
         .await?;
         let (drained_tx, drained) = watch::channel(false);
+        // `offline` until the loop starts, so its first `connecting` is pushed.
+        let (connection_tx, connection) = watch::channel(ConnectionState::Offline);
         let handle = Handle {
             manager,
             me,
             drained,
+            connection,
             marks,
             store_path: path,
         };
@@ -235,6 +241,7 @@ impl PresageBackend {
             account.clone(),
             self.updates_tx.clone(),
             drained_tx,
+            connection_tx,
         ));
         tracing::info!(%account, server = %self.server, "receiving");
         *self.live.borrow_mut() = Some(Live {
@@ -531,6 +538,12 @@ impl Backend for PresageBackend {
             tracing::warn!(%account, "dropped a chat update: the update queue is full");
         }
         Ok(())
+    }
+
+    async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
+        let live = self.linked(account).await?;
+        let state = *live.connection.borrow();
+        Ok(state)
     }
 
     async fn next_update(&self) -> Update {

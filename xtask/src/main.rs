@@ -5,7 +5,8 @@
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
 //!   the chat list and message delegates are drawn too, then again with a send that fails
-//!   (`*-failed-send.png`), checking that the error covers no message (#60). `--exe PATH` runs a given binary
+//!   (`*-failed-send.png`), checking that the error covers no message (#60), and then
+//!   with the startup screen and connection line held in one state (`*-startup-*.png`, #29). `--exe PATH` runs a given binary
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
 
 use std::collections::{HashMap, HashSet};
@@ -342,7 +343,7 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     run_app(&root, &exe, &failed, &args, native)?;
     // The attachments (#33): pictures, a file and a voice note. The demo answers one
     // load at a time, 400 ms each the first time, so give them time.
-    let attachments = sibling_shot(&shot, "attachments");
+    let attachments = named_shot(&shot, "attachments");
     let attachment_args = [
         "--backend",
         "demo",
@@ -353,26 +354,42 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     ];
     run_app(&root, &exe, &attachments, &attachment_args, native)?;
     // And one picture in the viewer: the app fails unless the whole picture shows.
-    let viewer = sibling_shot(&shot, "viewer");
+    let viewer = named_shot(&shot, "viewer");
     let mut args = attachment_args.to_vec();
     args.extend(["--screenshot-open-picture", DEMO_PICTURE]);
-    run_app(&root, &exe, &viewer, &args, native)
+    run_app(&root, &exe, &viewer, &args, native)?;
+    // Then the startup screen and the connection line, each held in one state (#29).
+    for preview in STARTUP_PREVIEWS {
+        let mut args = demo_args.to_vec();
+        args.extend(["--preview-startup", preview]);
+        run_app(
+            &root,
+            &exe,
+            &named_shot(&shot, &format!("startup-{preview}")),
+            &args,
+            native,
+        )?;
+    }
+    Ok(())
 }
+
+/// The `--preview-startup` states the demo smoke run draws (lunfa-qt's `StartupPreview`).
+const STARTUP_PREVIEWS: [&str; 3] = ["keyring", "connect", "failed"];
 
 /// What the failed-send smoke run types.
 const FAILED_SEND_TEXT: &str = "This one will not go out";
 
 /// `lunfa-demo.png` → `lunfa-demo-failed-send.png`, next to it.
 fn failed_send_shot(shot: &Path) -> PathBuf {
-    sibling_shot(shot, "failed-send")
+    named_shot(shot, "failed-send")
 }
 
-/// `lunfa-demo.png` → `lunfa-demo-<what>.png`, next to it.
-fn sibling_shot(shot: &Path, what: &str) -> PathBuf {
+/// `lunfa-demo.png` and `name` → `lunfa-demo-<name>.png`, next to it.
+fn named_shot(shot: &Path, name: &str) -> PathBuf {
     let stem = shot
         .file_stem()
         .map_or_else(|| "lunfa".into(), |s| s.to_string_lossy().into_owned());
-    shot.with_file_name(format!("{stem}-{what}.png"))
+    shot.with_file_name(format!("{stem}-{name}.png"))
 }
 
 /// Runs the app once with `--screenshot shot` and `extra` arguments, and fails on any QML

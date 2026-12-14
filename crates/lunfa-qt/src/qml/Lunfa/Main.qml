@@ -86,6 +86,7 @@ ApplicationWindow {
             notificationsEnabled: window.hub.notificationsEnabled
             notificationPrivacy: window.hub.notificationPrivacy
             drawAttention: window.hub.drawAttention
+            connection: window.hub.connection
             onChatActivated: (chatId) => window.hub.openChat(chatId)
             onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
@@ -128,6 +129,35 @@ ApplicationWindow {
             onCloseRequested: window.hub.closeViewer()
             onOpenChanged: if (open) forceActiveFocus()
         }
+
+        // Covers the window while there is nothing to show yet, or startup failed. A fast
+        // start never shows it: it waits a moment first, unless something failed.
+        StartupScreen {
+            id: startupScreen
+            anchors.fill: parent
+            visible: window.hub.startupBlocking && (startupDelay.elapsed || window.hub.startupErrors.length > 0)
+            step: window.hub.startupStep
+            stepMs: window.hub.startupStepMs
+            errors: window.hub.startupErrors
+            failed: window.hub.startupFailed
+            onContinueRequested: window.hub.continueStartup()
+        }
+    }
+
+    Timer {
+        id: startupDelay
+        property bool elapsed: false
+        interval: 400
+        running: window.hub.startupBlocking && !elapsed
+        onTriggered: elapsed = true
+    }
+
+    // The step under way's time counts up while the screen shows.
+    Timer {
+        interval: 100
+        repeat: true
+        running: startupScreen.visible && !window.hub.startupFailed
+        onTriggered: window.hub.tickStartup()
     }
 
     Connections {

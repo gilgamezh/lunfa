@@ -9,6 +9,13 @@
 #   `paths-ignore` would skip `CI passed` too and leave the required check pending.)
 # - Only main saves the Rust caches. PRs restore main's, so the 10 GB cache limit isn't
 #   spent on one copy per branch and main's caches aren't evicted.
+# - macOS and Windows (the `app` jobs) don't run on pull requests (14/12/2026): with ~20
+#   agent PRs open, the 5 concurrent macOS runners GitHub gives a free account queued
+#   macOS jobs for 10+ minutes and held every PR's `CI passed`. Linux checks everything
+#   on each PR push (fmt, clippy, tests, Linux smoke); macOS and Windows run on main after
+#   each merge, on a merge queue if the repo ever gets one, on "Run workflow", and on a
+#   PR that carries the `all-os` label (from its next push on). A UI PR that needs
+#   Windows or macOS screenshots for review adds the label.
 # - The ruleset on main requires only `CI passed`, the last job. Skipped jobs can't be
 #   required by name: a skipped matrix job reports as `app (${{ matrix.os }})`, never as
 #   `app (macos-15)`, so the required check would stay pending.
@@ -18,6 +25,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Only fires if the repo has a merge queue (organisation repos); harmless otherwise.
+  merge_group:
   schedule:
     - cron: "17 5 * * *" # daily: catch new RustSec advisories
   workflow_dispatch:
@@ -55,10 +64,12 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         # A PR checks out its merge commit: HEAD^1 is the base it merges into.
         run: |
           case $EVENT in
             pull_request) range=(HEAD^1 HEAD) ;;
+            merge_group) range=("$QUEUE_BASE" HEAD) ;;
             push) range=("$BEFORE" HEAD) ;;
             *) range=() ;; # schedule, manual run: everything
           esac
@@ -177,7 +188,11 @@ jobs:
   qt:
     name: app (${{ matrix.os }})
     needs: changes
-    if: github.event_name != 'schedule' && needs.changes.outputs.app == 'true'
+    # Not on PRs unless labelled `all-os`: see "Cost rules" at the top.
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'all-os'))
     strategy:
       fail-fast: false
       matrix:

@@ -10,6 +10,10 @@
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
 //!   Every screenshot also fails on a black square of 16x16 px or more: nothing in the
 //!   design is black, but a control the style couldn't draw is (#113).
+//! - `keyring-matrix [--exe PATH]` (Linux): the keyring setups people run (#80), each in
+//!   a throwaway D-Bus session, checked through `lunfa-cli --diagnose`.
+
+mod keyring;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -57,6 +61,15 @@ enum Task {
         #[arg(long)]
         native: bool,
     },
+    /// Linux: run `lunfa-cli --diagnose` under each keyring setup from #80 (no Secret
+    /// Service, GNOME Keyring unlocked, no default collection, keyring switched under
+    /// existing data) and check what it says. Needs dbus-run-session and
+    /// gnome-keyring-daemon.
+    KeyringMatrix {
+        /// Use this lunfa-cli instead of building one.
+        #[arg(long, value_name = "PATH")]
+        exe: Option<PathBuf>,
+    },
 }
 
 /// The chat `smoke --demo` opens: the one with 300 messages.
@@ -103,6 +116,7 @@ fn main() -> ExitCode {
             exe,
             native,
         } => smoke(&screenshot, demo, exe.as_deref(), native),
+        Task::KeyringMatrix { exe } => keyring_matrix(exe),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -111,6 +125,25 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn keyring_matrix(exe: Option<PathBuf>) -> Result<()> {
+    let cli = match exe {
+        Some(exe) => exe,
+        None => {
+            say("building lunfa-cli");
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-q", "-p", "lunfa-cli"])
+                .current_dir(workspace_root()?)
+                .status()
+                .context("running cargo build")?;
+            if !status.success() {
+                bail!("building lunfa-cli failed");
+            }
+            workspace_root()?.join("target/debug/lunfa-cli")
+        }
+    };
+    keyring::matrix(&cli)
 }
 
 fn say(line: &str) {

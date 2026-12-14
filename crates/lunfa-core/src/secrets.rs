@@ -314,9 +314,11 @@ mod os {
             Ok(Ok(Some(_))) => Check::ok("default collection", "exposed"),
             Ok(Ok(None)) => Check::fail(
                 "default collection",
-                "the keyring exposes no default collection, so Lunfa would wait on it. In \
-                 KeePassXC: Tools > Settings > Secret Service Integration, turn it on; then \
-                 Database > Database Settings > Secret Service Integration, expose a group",
+                "the keyring has no default collection, so Lunfa would wait on it. In GNOME \
+                 Keyring (Passwords and Keys, Seahorse): make a keyring and set it as the \
+                 default. In KeePassXC: Tools > Settings > Secret Service Integration, turn \
+                 it on; then Database > Database Settings > Secret Service Integration, \
+                 expose a group",
             ),
             Ok(Err(err)) => {
                 Check::fail("default collection", format!("could not ask for it: {err}"))

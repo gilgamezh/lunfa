@@ -229,6 +229,14 @@ impl MessageKind {
     pub fn is_text(&self) -> bool {
         *self == Self::Text
     }
+
+    /// Whether an incoming message of this kind counts toward a chat's unread count.
+    /// Group changes and calls don't: they are centred lines, and Lunfa can't tell a
+    /// missed call from an answered one yet.
+    #[must_use]
+    pub fn counts_as_unread(&self) -> bool {
+        !matches!(self, Self::GroupUpdate | Self::Call)
+    }
 }
 
 /// Someone's reaction to a message.

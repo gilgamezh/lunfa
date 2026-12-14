@@ -21,8 +21,8 @@ use presage::libsignal_service::utils::parse_aci_with_fallback;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
-use presage::proto::sync_message;
 use presage::proto::{BodyRange, DataMessage, GroupContextV2};
+use presage::proto::{call_message, sync_message};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -177,6 +177,16 @@ pub(crate) struct Text {
 /// secret params and a server round trip).
 pub(crate) const GROUP_UPDATED: &str = "The group was updated";
 
+/// What a call says. Lunfa can't take calls, so it can't tell an answered call from a
+/// missed one yet: the row only says who called.
+pub(crate) const INCOMING_VOICE_CALL: &str = "Incoming voice call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const INCOMING_VIDEO_CALL: &str = "Incoming video call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const OUTGOING_VOICE_CALL: &str = "Outgoing voice call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const OUTGOING_VIDEO_CALL: &str = "Outgoing video call";
+
 /// A reply's quote, as the reply carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawQuote {
@@ -262,9 +272,10 @@ pub(crate) fn thread_of(
 /// device sent as a plain data message from us, addressed to `metadata.destination`.
 ///
 /// Texts, stickers, story replies and group changes are messages, with their quotes and
-/// mentions. Reactions, deletions, edits, receipts, typing, calls, stories and messages
-/// with only attachments give `None` for now: the first three change another message,
-/// which needs the app database (#32, slice 3).
+/// mentions. So are 1:1 calls: an offer someone sends us, or the call event our other
+/// device syncs for a call it placed. Reactions, deletions, edits, receipts, typing,
+/// group calls, stories and messages with only attachments give `None`: the first three
+/// change another message (see [`change`]).
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -281,19 +292,73 @@ pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
         }
         // Sync messages come only from this account's own devices; one from anyone else
         // is forged (faro's convert.rs notes GHSA-wjhx-4prr-c426), so it is dropped.
-        ContentBody::SynchronizeMessage(sync) if sender == me => {
-            let Some(sync_message::Content::Sent(sent)) = &sync.content else {
-                return None;
-            };
-            let data = sent.message.as_ref()?;
-            let direct = match sent.parse_destination_service_id() {
-                None => Chat::NoteToSelf,
-                Some(to) if to == me => Chat::NoteToSelf,
-                Some(to) => Chat::Direct(to),
-            };
-            from_data(data, direct, me, me, sent_at_ms)
+        ContentBody::SynchronizeMessage(sync) if sender == me => match &sync.content {
+            Some(sync_message::Content::Sent(sent)) => {
+                let data = sent.message.as_ref()?;
+                let direct = match sent.parse_destination_service_id() {
+                    None => Chat::NoteToSelf,
+                    Some(to) if to == me => Chat::NoteToSelf,
+                    Some(to) => Chat::Direct(to),
+                };
+                from_data(data, direct, me, me, sent_at_ms)
+            }
+            Some(sync_message::Content::CallEvent(event)) => outgoing_call(event, me, sent_at_ms),
+            _ => None,
+        },
+        ContentBody::CallMessage(call) if sender != me => {
+            let offer = call.offer.as_ref()?;
+            let video = offer.r#type() == call_message::offer::Type::OfferVideoCall;
+            Some(call_row(
+                Chat::Direct(sender),
+                sender,
+                me,
+                sent_at_ms,
+                video,
+            ))
         }
         _ => None,
+    }
+}
+
+/// A call we made on another of our devices, from the call event it syncs (#32). Only
+/// 1:1 voice and video calls we placed make a row: an incoming call already made one from
+/// its offer, and group calls are not in the timeline yet. Like every message, it is filed
+/// at its envelope's time, so history pages by the same key.
+fn outgoing_call(event: &sync_message::CallEvent, me: ServiceId, sent_at_ms: u64) -> Option<Text> {
+    use sync_message::call_event::{Direction, Event, Type};
+    if event.direction() != Direction::Outgoing || event.event() == Event::Delete {
+        return None;
+    }
+    let video = match event.r#type() {
+        Type::AudioCall => false,
+        Type::VideoCall => true,
+        Type::UnknownType | Type::GroupCall | Type::AdHocCall => return None,
+    };
+    let peer = ServiceId::parse_from_service_id_binary(event.conversation_id.as_deref()?)?;
+    if peer == me {
+        return None;
+    }
+    Some(call_row(Chat::Direct(peer), me, me, sent_at_ms, video))
+}
+
+/// A call's row: a centred line saying who called and how.
+fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video: bool) -> Text {
+    let from_me = author == me;
+    let body = match (from_me, video) {
+        (false, false) => INCOMING_VOICE_CALL,
+        (false, true) => INCOMING_VIDEO_CALL,
+        (true, false) => OUTGOING_VOICE_CALL,
+        (true, true) => OUTGOING_VIDEO_CALL,
+    };
+    Text {
+        chat,
+        author,
+        from_me,
+        body: body.to_owned(),
+        sent_at_ms,
+        kind: MessageKind::Call,
+        quote: None,
+        mentions: Vec::new(),
     }
 }
 
@@ -862,6 +927,118 @@ pub(crate) mod tests {
         let deleted = change(&c, aci(ME)).unwrap();
         assert!(matches!(deleted, Changed::Delete { sent_at_ms: 70, .. }));
         assert_eq!(deleted.target().unwrap().as_str(), format!("10:{THEM}"));
+    }
+
+    fn at(mut content: Content, ms: u64) -> Content {
+        let at = (std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)).into();
+        content.metadata.client_timestamp = at;
+        content.metadata.server_timestamp = at;
+        content
+    }
+
+    fn offer(video: bool) -> ContentBody {
+        use call_message::offer::Type;
+        let mut offer = call_message::Offer {
+            id: Some(7),
+            ..Default::default()
+        };
+        offer.set_type(if video {
+            Type::OfferVideoCall
+        } else {
+            Type::OfferAudioCall
+        });
+        ContentBody::CallMessage(presage::proto::CallMessage {
+            offer: Some(offer),
+            ..Default::default()
+        })
+    }
+
+    fn call_event(
+        peer: ServiceId,
+        kind: sync_message::call_event::Type,
+        direction: sync_message::call_event::Direction,
+        event: sync_message::call_event::Event,
+    ) -> ContentBody {
+        let mut call = sync_message::CallEvent {
+            conversation_id: Some(peer.service_id_binary()),
+            call_id: Some(7),
+            timestamp: Some(30),
+            ..Default::default()
+        };
+        call.set_type(kind);
+        call.set_direction(direction);
+        call.set_event(event);
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(sync_message::Content::CallEvent(call)),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_call_offer_to_us_is_an_incoming_call_in_the_callers_chat() {
+        let voice = text(&at(content(aci(THEM), offer(false)), 40), aci(ME)).unwrap();
+        assert_eq!(voice.chat, Chat::Direct(aci(THEM).into()));
+        assert_eq!(voice.kind, MessageKind::Call);
+        assert_eq!(voice.body, INCOMING_VOICE_CALL);
+        assert!(!voice.from_me);
+        assert_eq!(voice.id().unwrap().as_str(), format!("40:{THEM}"));
+        assert!(!voice.kind.counts_as_unread());
+        let video = text(&at(content(aci(THEM), offer(true)), 41), aci(ME)).unwrap();
+        assert_eq!(video.body, INCOMING_VIDEO_CALL);
+
+        // Hangups and the rest of the signalling make no row.
+        let hangup = ContentBody::CallMessage(presage::proto::CallMessage {
+            hangup: Some(call_message::Hangup::default()),
+            ..Default::default()
+        });
+        assert_eq!(text(&content(aci(THEM), hangup), aci(ME)), None);
+    }
+
+    #[test]
+    fn a_call_we_placed_on_the_phone_is_an_outgoing_call_in_the_peers_chat() {
+        use sync_message::call_event::{Direction, Event, Type};
+        let them = ServiceId::from(aci(THEM));
+        let synced = |body| text(&at(content(aci(ME), body), 50), aci(ME));
+
+        let video = synced(call_event(
+            them,
+            Type::VideoCall,
+            Direction::Outgoing,
+            Event::Accepted,
+        ))
+        .unwrap();
+        assert_eq!(video.chat, Chat::Direct(them));
+        assert_eq!(video.kind, MessageKind::Call);
+        assert_eq!(video.body, OUTGOING_VIDEO_CALL);
+        assert!(video.from_me);
+        assert_eq!(video.id().unwrap().as_str(), format!("50:{ME}"));
+        let voice = synced(call_event(
+            them,
+            Type::AudioCall,
+            Direction::Outgoing,
+            Event::NotAccepted,
+        ))
+        .unwrap();
+        assert_eq!(voice.body, OUTGOING_VOICE_CALL);
+
+        // Incoming calls came as offers; group calls, deleted entries and calls with
+        // ourselves make no row.
+        for body in [
+            call_event(them, Type::AudioCall, Direction::Incoming, Event::Accepted),
+            call_event(them, Type::GroupCall, Direction::Outgoing, Event::Accepted),
+            call_event(them, Type::AudioCall, Direction::Outgoing, Event::Delete),
+            call_event(
+                aci(ME).into(),
+                Type::AudioCall,
+                Direction::Outgoing,
+                Event::Accepted,
+            ),
+        ] {
+            assert_eq!(synced(body), None);
+        }
+        // A call event synced by someone else is forged.
+        let forged = call_event(them, Type::AudioCall, Direction::Outgoing, Event::Accepted);
+        assert_eq!(text(&content(aci(THEM), forged), aci(ME)), None);
     }
 
     #[test]

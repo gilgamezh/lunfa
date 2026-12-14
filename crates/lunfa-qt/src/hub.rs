@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use lunfa_core::{
-    AccountId, ChatId, ChatKind, Command, CommandSender, ErrorCode, Event, LOAD_MESSAGES_DEFAULT,
-    Message, MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, StartupState,
-    TEXT_MAX_CHARS,
+    AccountId, AttachmentId, AttachmentVariant, ChatId, ChatKind, Command, CommandSender,
+    ErrorCode, Event, LOAD_MESSAGES_DEFAULT, Message, MessageId, MessageStatus, RequestId,
+    SEND_ALLOW_LIST_ENV, StartupState, TEXT_MAX_CHARS,
 };
 use qtbridge::qobject;
 
+use crate::attachments::{self, ThumbnailCache, ThumbnailKey};
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::models::ModelSink;
@@ -46,6 +47,22 @@ enum Pending {
         chat: ChatId,
         up_to: MessageId,
     },
+    /// An attachment's thumbnail (for the timeline) or whole file (for the viewer).
+    Attachment {
+        key: ThumbnailKey,
+        variant: AttachmentVariant,
+    },
+}
+
+/// What a picture's tile or the viewer says when its bytes could not be loaded.
+fn attachment_problem_text(code: ErrorCode) -> String {
+    match code {
+        ErrorCode::TooLarge => "Too large to show here",
+        ErrorCode::Unsupported => "Can't show this here yet",
+        ErrorCode::NotFound => "No longer available",
+        _ => "Couldn't load",
+    }
+    .to_owned()
 }
 
 /// What the window says when a send fails. A send the allow-list refused never left the
@@ -108,6 +125,12 @@ pub(crate) struct UiHub {
     /// Called with the new notification settings when the person changes them, to save
     /// them.
     save_prefs: Box<dyn FnMut(Prefs)>,
+    /// Thumbnails loaded so far, as `data:` URLs (memory only).
+    thumbnails: ThumbnailCache,
+    /// Thumbnails that could not be loaded, and why. A retry clears the entry.
+    attachment_problems: HashMap<ThumbnailKey, String>,
+    /// The picture the viewer shows, while it is open.
+    viewer: Option<ThumbnailKey>,
 
     version: String,
     backend: String,
@@ -130,6 +153,19 @@ pub(crate) struct UiHub {
     notifications_enabled: bool,
     notification_privacy: String,
     draw_attention: bool,
+    viewer_open: bool,
+    /// The whole picture as a `data:` URL, once loaded.
+    viewer_source: String,
+    /// Its thumbnail, shown while the whole picture loads.
+    viewer_preview: String,
+    /// Why the picture could not be shown, or empty.
+    viewer_problem: String,
+    /// The picture's size if the sender gave it, else 0: QML shapes the frame with it
+    /// before anything has loaded.
+    viewer_width: i32,
+    viewer_height: i32,
+    /// The blurhash's colour, for the frame before anything has loaded.
+    viewer_color: String,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -172,6 +208,9 @@ impl UiHub {
             notifier: Box::new(NoNotifier),
             tray_group: None,
             save_prefs: Box::new(|_| {}),
+            thumbnails: ThumbnailCache::default(),
+            attachment_problems: HashMap::new(),
+            viewer: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backend: waiting.clone(),
             server: String::new(),
@@ -193,6 +232,13 @@ impl UiHub {
             notifications_enabled: prefs.enabled,
             notification_privacy: prefs.privacy.as_str().to_owned(),
             draw_attention: prefs.draw_attention,
+            viewer_open: false,
+            viewer_source: String::new(),
+            viewer_preview: String::new(),
+            viewer_problem: String::new(),
+            viewer_width: 0,
+            viewer_height: 0,
+            viewer_color: String::new(),
         }
     }
 
@@ -306,6 +352,38 @@ impl UiHub {
         Member = draw_attention,
         Notify = draw_attention_changed
     );
+    // The picture viewer (#33): open over the window, showing one picture of the open chat.
+    qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
+    qproperty!(
+        "viewerSource",
+        Member = viewer_source,
+        Notify = viewer_changed
+    );
+    qproperty!(
+        "viewerPreview",
+        Member = viewer_preview,
+        Notify = viewer_changed
+    );
+    qproperty!(
+        "viewerProblem",
+        Member = viewer_problem,
+        Notify = viewer_changed
+    );
+    qproperty!(
+        "viewerWidth",
+        Member = viewer_width,
+        Notify = viewer_changed
+    );
+    qproperty!(
+        "viewerHeight",
+        Member = viewer_height,
+        Notify = viewer_changed
+    );
+    qproperty!(
+        "viewerColor",
+        Member = viewer_color,
+        Notify = viewer_changed
+    );
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -339,6 +417,19 @@ impl UiHub {
     fn notification_privacy_changed(&mut self);
     #[qsignal]
     fn draw_attention_changed(&mut self);
+    #[qsignal]
+    fn viewer_changed(&mut self);
+
+    /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
+    /// handlers must not call back into the hub: it is still busy.
+    #[qsignal]
+    fn attachment_loaded(
+        &mut self,
+        message: String,
+        attachment: String,
+        url: String,
+        problem: String,
+    );
 
     /// Draw attention to the window for `msec` milliseconds, 0 meaning until it's
     /// activated (`QWindow::alert`). Only while it isn't active: that's QML's to know.
@@ -396,6 +487,7 @@ impl UiHub {
             .chats
             .get(&chat)
             .is_some_and(|c| c.kind == ChatKind::Group);
+        self.close_viewer();
         let ops = self.timeline.open(Some(chat.clone()), group);
         self.sink.messages(ops);
         self.unseen = false;
@@ -557,6 +649,94 @@ impl UiHub {
         }
     }
 
+    /// A picture's thumbnail in the open chat, as a `data:` URL, or empty while it loads.
+    /// Starts loading it unless it is loading already or failed (see
+    /// [`UiHub::retry_attachment`]); `attachmentLoaded` says when it arrives.
+    #[qslot]
+    fn attachment_thumbnail(&mut self, message: String, attachment: String) -> String {
+        let Some(key) = self.picture_key(&message, &attachment) else {
+            return String::new();
+        };
+        if let Some(url) = self.thumbnails.get(&key) {
+            return url.to_owned();
+        }
+        if !self.attachment_problems.contains_key(&key) {
+            self.request_attachment(key, AttachmentVariant::Thumbnail);
+        }
+        String::new()
+    }
+
+    /// Why a picture's thumbnail could not be loaded, or empty.
+    #[qslot]
+    fn attachment_problem(&mut self, message: String, attachment: String) -> String {
+        self.picture_key(&message, &attachment)
+            .and_then(|key| self.attachment_problems.get(&key).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Tries a picture's thumbnail again (the person clicked a failed tile).
+    #[qslot]
+    fn retry_attachment(&mut self, message: String, attachment: String) {
+        if let Some(key) = self.picture_key(&message, &attachment) {
+            self.attachment_problems.remove(&key);
+            self.request_attachment(key, AttachmentVariant::Thumbnail);
+        }
+    }
+
+    /// Opens the viewer on a picture of the open chat and loads the whole picture.
+    #[qslot]
+    fn open_picture(&mut self, message: String, attachment: String) {
+        let Some(key) = self.picture_key(&message, &attachment) else {
+            return;
+        };
+        let summary = self
+            .timeline
+            .find(&key.1)
+            .and_then(|m| m.attachments.iter().find(|a| a.id == key.2).cloned());
+        let (width, height, color) = summary.map_or((0, 0, String::new()), |a| {
+            let size = |v: Option<u32>| v.and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+            (
+                size(a.width),
+                size(a.height),
+                a.blurhash
+                    .as_deref()
+                    .and_then(attachments::blurhash_color)
+                    .unwrap_or_default(),
+            )
+        });
+        self.viewer_open = true;
+        self.viewer_source = String::new();
+        self.viewer_preview = self
+            .thumbnails
+            .get(&key)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        self.viewer_problem = String::new();
+        self.viewer_width = width;
+        self.viewer_height = height;
+        self.viewer_color = color;
+        self.viewer = Some(key.clone());
+        self.viewer_changed();
+        self.request_attachment(key, AttachmentVariant::Full);
+    }
+
+    /// Closes the viewer and lets go of the whole picture.
+    #[qslot]
+    fn close_viewer(&mut self) {
+        if self.viewer.is_none() && !self.viewer_open {
+            return;
+        }
+        self.viewer = None;
+        self.viewer_open = false;
+        self.viewer_source = String::new();
+        self.viewer_preview = String::new();
+        self.viewer_problem = String::new();
+        self.viewer_width = 0;
+        self.viewer_height = 0;
+        self.viewer_color = String::new();
+        self.viewer_changed();
+    }
+
     /// Re-labels times and day headers; QML calls it every minute.
     #[qslot]
     fn refresh_times(&mut self) {
@@ -591,8 +771,23 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
-            // Nothing asks for attachments yet: drawing them is #33.
-            Event::AttachmentData { .. } => {}
+            Event::AttachmentData {
+                request_id,
+                account,
+                variant,
+                content_type,
+                data,
+                ..
+            } => {
+                let Some(Pending::Attachment { key, .. }) = self.pending.remove(&request_id) else {
+                    return;
+                };
+                if self.account.as_ref() != Some(&account) {
+                    return;
+                }
+                let url = attachments::picture_url(&content_type, &data);
+                self.attachment_arrived(key, variant, url);
+            }
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -729,6 +924,12 @@ impl UiHub {
                         }
                         message
                     }
+                    // The tile or the viewer says so, where it happened: no error bar.
+                    Some(Pending::Attachment { key, variant }) => {
+                        tracing::debug!(?code, ?variant, "an attachment could not be loaded");
+                        self.attachment_failed(key, variant, attachment_problem_text(code));
+                        return;
+                    }
                     _ => message,
                 };
                 self.report_error(request_id, message);
@@ -742,6 +943,7 @@ impl UiHub {
             return;
         }
         self.account = account.clone();
+        self.close_viewer();
         let ops = self.notifications.clear();
         self.notifier.apply(ops);
         let ops = self.chats.replace(&*self.clock, Vec::new());
@@ -878,6 +1080,106 @@ impl UiHub {
         }
     }
 
+    /// The key of a picture in the open chat, or `None` if `message` is not loaded,
+    /// has no such attachment, or it is not a picture the window draws.
+    fn picture_key(&self, message: &str, attachment: &str) -> Option<ThumbnailKey> {
+        let message = MessageId::try_from(message).ok()?;
+        let attachment = AttachmentId::try_from(attachment).ok()?;
+        let found = self.timeline.find(&message)?;
+        let summary = found.attachments.iter().find(|a| a.id == attachment)?;
+        attachments::is_picture(summary).then(|| (found.chat.clone(), message, attachment))
+    }
+
+    /// Asks the core for an attachment's bytes, unless that request is already out.
+    fn request_attachment(&mut self, key: ThumbnailKey, variant: AttachmentVariant) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        let asked = self.pending.values().any(|p| {
+            matches!(p, Pending::Attachment { key: k, variant: v } if k == &key && *v == variant)
+        });
+        if asked {
+            return;
+        }
+        let request_id = self.request_id();
+        let (chat, message, attachment) = key.clone();
+        self.pending
+            .insert(request_id, Pending::Attachment { key, variant });
+        self.submit(Command::LoadAttachment {
+            request_id,
+            account,
+            chat,
+            message,
+            attachment,
+            variant,
+        });
+    }
+
+    /// An attachment's bytes arrived: `url` is `None` if they are not a picture the
+    /// window draws.
+    fn attachment_arrived(
+        &mut self,
+        key: ThumbnailKey,
+        variant: AttachmentVariant,
+        url: Option<String>,
+    ) {
+        let Some(url) = url else {
+            self.attachment_failed(key, variant, String::from("Can't show this picture type"));
+            return;
+        };
+        match variant {
+            AttachmentVariant::Thumbnail => {
+                self.attachment_problems.remove(&key);
+                self.thumbnails.insert(key.clone(), url.clone());
+                if self.viewer.as_ref() == Some(&key) && self.viewer_preview.is_empty() {
+                    self.viewer_preview = url.clone();
+                    self.viewer_changed();
+                }
+                let (_, message, attachment) = key;
+                self.attachment_loaded(
+                    message.as_str().to_owned(),
+                    attachment.as_str().to_owned(),
+                    url,
+                    String::new(),
+                );
+            }
+            AttachmentVariant::Full => {
+                if self.viewer.as_ref() == Some(&key) {
+                    self.viewer_source = url;
+                    self.viewer_problem = String::new();
+                    self.viewer_changed();
+                }
+            }
+        }
+    }
+
+    fn attachment_failed(
+        &mut self,
+        key: ThumbnailKey,
+        variant: AttachmentVariant,
+        problem: String,
+    ) {
+        match variant {
+            AttachmentVariant::Thumbnail => {
+                self.attachment_problems
+                    .insert(key.clone(), problem.clone());
+                let (_, message, attachment) = key;
+                self.attachment_loaded(
+                    message.as_str().to_owned(),
+                    attachment.as_str().to_owned(),
+                    String::new(),
+                    problem,
+                );
+            }
+            AttachmentVariant::Full => {
+                if self.viewer.as_ref() == Some(&key) {
+                    self.viewer_problem = problem;
+                    self.viewer_changed();
+                }
+            }
+        }
+    }
+
     fn load_latest_of(&mut self, chat: ChatId) {
         let Some(account) = self.account.clone() else {
             return;
@@ -1000,8 +1302,9 @@ mod tests {
     use std::time::Duration;
 
     use lunfa_core::{
-        AccountSummary, Backend, BackendError, ChatSummary, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT,
-        FakeBackend, MessagePage, SendAllowList, Server, StartupState, Update,
+        AccountSummary, Backend, BackendError, ChatSummary, Core, DEMO_ACCOUNT, DEMO_ATTACHMENT,
+        DEMO_ATTACHMENT_CHAT, DEMO_ATTACHMENT_MESSAGE, DEMO_EXAMPLE_CHAT, FakeBackend, MessagePage,
+        SendAllowList, Server, StartupState, Update,
     };
     use tokio::sync::mpsc::Receiver;
     use tokio::sync::mpsc::error::TryRecvError;
@@ -2044,5 +2347,221 @@ mod tests {
         let total = u32::try_from(sum - 2).unwrap();
         assert_eq!(rig.hub.tray_icon, crate::tray::icon_file(total));
         rig.finish();
+    }
+
+    // ---------------------------------------------------------------- attachments (#33)
+
+    /// The demo's attachment chat, open, its messages loaded.
+    fn sofia() -> Rig {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_ATTACHMENT_CHAT.to_owned());
+        rig.settle();
+        rig
+    }
+
+    /// The demo answers a first load after 400 ms.
+    const FIRST_LOAD: Duration = Duration::from_millis(700);
+
+    fn attachment_requests(rig: &Rig) -> usize {
+        rig.hub
+            .pending
+            .values()
+            .filter(|p| matches!(p, Pending::Attachment { .. }))
+            .count()
+    }
+
+    #[test]
+    fn rows_describe_their_attachments() {
+        let rig = sofia();
+        let rows = rig.models.messages.borrow().clone();
+        let with = |key: &str| rows.iter().find(|r| r.key == key).cloned().unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(&with(DEMO_ATTACHMENT_MESSAGE).attachments).unwrap();
+        assert_eq!(first["album"]["tiles"][0]["key"], DEMO_ATTACHMENT);
+        assert!(
+            rows.iter().any(|r| r.attachments.is_empty()),
+            "a text message has none"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.attachments.contains("receta-empanadas.txt"))
+        );
+        assert!(rows.iter().any(|r| r.attachments.contains("\"voice\"")));
+        rig.finish();
+    }
+
+    #[test]
+    fn a_thumbnail_is_asked_for_once_and_then_comes_from_memory() {
+        let mut rig = sofia();
+        let (m, a) = (
+            DEMO_ATTACHMENT_MESSAGE.to_owned(),
+            DEMO_ATTACHMENT.to_owned(),
+        );
+        assert_eq!(rig.hub.attachment_thumbnail(m.clone(), a.clone()), "");
+        assert_eq!(rig.hub.attachment_thumbnail(m.clone(), a.clone()), "");
+        assert_eq!(
+            attachment_requests(&rig),
+            1,
+            "one request, however often QML asks"
+        );
+        rig.pump_for(FIRST_LOAD);
+        let url = rig.hub.attachment_thumbnail(m.clone(), a.clone());
+        assert!(
+            url.starts_with("data:image/png;base64,iVBORw0KGgo"),
+            "{}",
+            url.chars().take(40).collect::<String>()
+        );
+        assert_eq!(attachment_requests(&rig), 0, "answered from memory");
+        assert_eq!(rig.hub.attachment_problem(m, a), "");
+        rig.finish();
+    }
+
+    #[test]
+    fn only_pictures_of_loaded_messages_are_asked_for() {
+        let mut rig = sofia();
+        let rows = rig.models.messages.borrow().clone();
+        let file = rows
+            .iter()
+            .find(|r| r.attachments.contains("receta"))
+            .unwrap()
+            .key
+            .clone();
+        assert_eq!(
+            rig.hub
+                .attachment_thumbnail(file, "sofia-receta".to_owned()),
+            ""
+        );
+        assert_eq!(
+            rig.hub
+                .attachment_thumbnail("not-loaded".to_owned(), DEMO_ATTACHMENT.to_owned()),
+            ""
+        );
+        assert_eq!(
+            rig.hub
+                .attachment_thumbnail(DEMO_ATTACHMENT_MESSAGE.to_owned(), "nope".to_owned()),
+            ""
+        );
+        assert_eq!(attachment_requests(&rig), 0);
+        rig.finish();
+    }
+
+    #[test]
+    fn a_failed_thumbnail_says_so_quietly_and_waits_for_a_retry() {
+        let mut rig = sofia();
+        // The demo's panorama fails its first fetch: it is in the newest message.
+        let m = rig.models.newest().key;
+        let a = String::from("sofia-panorama");
+        assert_eq!(rig.hub.attachment_thumbnail(m.clone(), a.clone()), "");
+        rig.pump_for(FIRST_LOAD);
+        assert_eq!(
+            rig.hub.attachment_problem(m.clone(), a.clone()),
+            "Couldn't load"
+        );
+        assert!(
+            rig.hub.last_error.is_empty(),
+            "the tile says it, not the error bar"
+        );
+        assert_eq!(rig.hub.attachment_thumbnail(m.clone(), a.clone()), "");
+        assert_eq!(attachment_requests(&rig), 0, "no retry until asked");
+        rig.hub.retry_attachment(m.clone(), a.clone());
+        assert_eq!(rig.hub.attachment_problem(m.clone(), a.clone()), "");
+        rig.pump_for(FIRST_LOAD);
+        assert!(
+            rig.hub
+                .attachment_thumbnail(m, a)
+                .starts_with("data:image/png")
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn the_viewer_shows_the_thumbnail_then_the_whole_picture() {
+        let mut rig = sofia();
+        let (m, a) = (
+            DEMO_ATTACHMENT_MESSAGE.to_owned(),
+            DEMO_ATTACHMENT.to_owned(),
+        );
+        let _ = rig.hub.attachment_thumbnail(m.clone(), a.clone());
+        rig.pump_for(FIRST_LOAD);
+        rig.hub.open_picture(m.clone(), a.clone());
+        assert!(rig.hub.viewer_open);
+        assert!(
+            rig.hub.viewer_preview.starts_with("data:image/png"),
+            "the thumbnail at once"
+        );
+        assert!(rig.hub.viewer_source.is_empty());
+        assert_eq!((rig.hub.viewer_width, rig.hub.viewer_height), (480, 320));
+        assert!(rig.hub.viewer_color.starts_with('#'));
+        rig.pump_for(FIRST_LOAD);
+        assert!(rig.hub.viewer_source.starts_with("data:image/png"));
+        assert!(
+            rig.hub.viewer_source.len() > rig.hub.viewer_preview.len(),
+            "the whole picture is bigger than its thumbnail"
+        );
+        rig.hub.close_viewer();
+        assert!(!rig.hub.viewer_open);
+        assert!(rig.hub.viewer_source.is_empty() && rig.hub.viewer_preview.is_empty());
+        rig.finish();
+    }
+
+    #[test]
+    fn a_late_picture_for_a_closed_viewer_is_dropped() {
+        let mut rig = sofia();
+        rig.hub.open_picture(
+            DEMO_ATTACHMENT_MESSAGE.to_owned(),
+            DEMO_ATTACHMENT.to_owned(),
+        );
+        rig.hub.close_viewer();
+        rig.pump_for(FIRST_LOAD);
+        assert!(!rig.hub.viewer_open);
+        assert!(rig.hub.viewer_source.is_empty());
+        rig.finish();
+    }
+
+    #[test]
+    fn switching_chats_closes_the_viewer() {
+        let mut rig = sofia();
+        rig.hub.open_picture(
+            DEMO_ATTACHMENT_MESSAGE.to_owned(),
+            DEMO_ATTACHMENT.to_owned(),
+        );
+        assert!(rig.hub.viewer_open);
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        assert!(!rig.hub.viewer_open);
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn a_failed_whole_picture_shows_in_the_viewer() {
+        let mut rig = sofia();
+        let m = rig.models.newest().key;
+        rig.hub.open_picture(m, "sofia-panorama".to_owned());
+        rig.pump_for(FIRST_LOAD);
+        assert!(rig.hub.viewer_open);
+        assert_eq!(rig.hub.viewer_problem, "Couldn't load");
+        assert!(rig.hub.last_error.is_empty());
+        rig.finish();
+    }
+
+    /// Decrypted attachments never touch the disk (SPEC.md, Storage and secrets): the
+    /// code that handles them in this crate has no file I/O at all.
+    #[test]
+    fn attachment_code_writes_no_files() {
+        for (name, source) in [
+            ("attachments.rs", include_str!("attachments.rs")),
+            ("hub.rs", include_str!("hub.rs")),
+        ] {
+            for banned in [
+                "std::fs",
+                "fs::write",
+                "File::create",
+                "tempfile::",
+                "OpenOptions",
+            ] {
+                let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+                assert!(!code.contains(banned), "{name} uses {banned}");
+            }
+        }
     }
 }

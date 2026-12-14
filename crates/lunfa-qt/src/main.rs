@@ -5,6 +5,7 @@
 //! b6c0d91, with one change from research/qt-bridges-best-practices.md §5: the core runs
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
+mod attachments;
 mod chats;
 mod demo;
 mod desktop;
@@ -63,6 +64,10 @@ struct Args {
     /// large window size (`make smoke`, #60).
     #[arg(long, value_name = "TEXT", requires_all = ["screenshot", "demo_fail_sends"], hide = true)]
     screenshot_failed_send: Option<String>,
+    /// With --screenshot: open this picture of the open chat in the viewer first
+    /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`make smoke`, #33).
+    #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_open_picture: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -270,6 +275,8 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotDelay", &delay);
     let send = args.screenshot_failed_send.as_deref().unwrap_or_default();
     app.set_initial_property("screenshotFailedSend", &QString::from(send));
+    let picture = args.screenshot_open_picture.as_deref().unwrap_or_default();
+    app.set_initial_property("screenshotOpenPicture", &QString::from(picture));
     // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
     let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
         Ok("light") => "light",

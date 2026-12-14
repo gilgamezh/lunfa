@@ -8,6 +8,8 @@
 //!   (`*-failed-send.png`), checking that the error covers no message (#60), and then
 //!   with the startup screen and connection line held in one state (`*-startup-*.png`, #29). `--exe PATH` runs a given binary
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
+//!   Every screenshot also fails on a black square of 16x16 px or more: nothing in the
+//!   design is black, but a control the style couldn't draw is (#113).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -451,6 +453,15 @@ fn run_app(root: &Path, exe: &Path, shot: &Path, extra: &[&str], native: bool) -
                 shot.display(),
                 bytes.len()
             ));
+            match largest_black_square(&bytes) {
+                Ok(Some(found)) if found.side >= BLACK_SQUARE_LIMIT => problems.push(format!(
+                    "screenshot has a black area of at least {0}x{0} px at ({1}, {2}): \
+                     a control the style didn't draw (#113)",
+                    found.side, found.x, found.y
+                )),
+                Ok(_) => {}
+                Err(err) => problems.push(format!("could not read the screenshot: {err:#}")),
+            }
         }
         Ok(bytes) => problems.push(format!(
             "screenshot is not a real PNG ({} bytes)",
@@ -464,6 +475,73 @@ fn run_app(root: &Path, exe: &Path, shot: &Path, extra: &[&str], native: bool) -
     } else {
         bail!("smoke failed:\n  {}", problems.join("\n  "))
     }
+}
+
+/// A black square this big, in pixels, fails the smoke run. Nothing in the design is
+/// black (the darkest theme color is the dark backdrop, #121418), but a control the style
+/// couldn't draw is: Windows' native style under the offscreen platform (#113).
+const BLACK_SQUARE_LIMIT: u32 = 16;
+
+/// The largest square of black pixels in a screenshot: its side and top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlackSquare {
+    side: u32,
+    x: u32,
+    y: u32,
+}
+
+/// Finds the largest all-black square in a PNG, if there is any black pixel.
+fn largest_black_square(png_bytes: &[u8]) -> Result<Option<BlackSquare>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().context("not a PNG")?;
+    let size = reader
+        .output_buffer_size()
+        .context("the PNG is too large")?;
+    let mut buf = vec![0; size];
+    let info = reader.next_frame(&mut buf).context("decoding the PNG")?;
+    let channels = info.color_type.samples();
+    let width = usize::try_from(info.width)?;
+    let black: Vec<bool> = buf
+        .get(..info.buffer_size())
+        .context("short PNG buffer")?
+        .chunks_exact(info.line_size)
+        .flat_map(|line| line.chunks_exact(channels).take(width))
+        .map(|px| match px {
+            // Grey, grey + alpha.
+            [v] | [v, _] => *v <= 8,
+            [r, g, b, ..] => *r <= 8 && *g <= 8 && *b <= 8,
+            [] => false,
+        })
+        .collect();
+    Ok(largest_square(&black, width))
+}
+
+/// The largest square of `true` in a row-major grid `width` wide (the classic dynamic
+/// program: each cell's square is one more than the smallest of its three neighbours').
+fn largest_square(grid: &[bool], width: usize) -> Option<BlackSquare> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut prev = vec![0_usize; width];
+    for (y, line) in grid.chunks_exact(width.max(1)).enumerate() {
+        let mut row = Vec::with_capacity(width);
+        // The squares ending left of this cell, and above-left of it.
+        let (mut left, mut diag) = (0, 0);
+        for (x, (&on, &up)) in line.iter().zip(&prev).enumerate() {
+            let side = if on { 1 + left.min(up).min(diag) } else { 0 };
+            if side > best.map_or(0, |(s, _, _)| s) {
+                best = Some((side, x, y));
+            }
+            row.push(side);
+            (left, diag) = (side, up);
+        }
+        prev = row;
+    }
+    let (side, x, y) = best?;
+    Some(BlackSquare {
+        side: u32::try_from(side).ok()?,
+        x: u32::try_from(x + 1 - side).ok()?,
+        y: u32::try_from(y + 1 - side).ok()?,
+    })
 }
 
 /// QML warnings and errors in the app's stderr. Production QML has no console.log, so any
@@ -490,6 +568,61 @@ fn env_cargo() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_black_square_is_found() {
+        // 5 wide: a 3x3 block at (1, 1), and a lone black pixel at (4, 0).
+        let grid: Vec<bool> = [
+            "....#", //
+            ".###.", //
+            ".###.", //
+            ".###.", //
+            "##...",
+        ]
+        .concat()
+        .chars()
+        .map(|c| c == '#')
+        .collect();
+        assert_eq!(
+            largest_square(&grid, 5),
+            Some(BlackSquare {
+                side: 3,
+                x: 1,
+                y: 1
+            })
+        );
+        assert_eq!(largest_square(&[false; 6], 3), None);
+    }
+
+    #[test]
+    fn a_black_box_in_a_png_is_found() -> Result<()> {
+        // A light 40x30 RGB image, the backdrop's color, with a 20x20 black box at (12, 5).
+        let (w, h) = (40_u32, 30_u32);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (12..32).contains(&x) && (5..25).contains(&y);
+                pixels.extend(if inside {
+                    [0, 0, 0]
+                } else {
+                    [0xe9, 0xed, 0xf1]
+                });
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header()?.write_image_data(&pixels)?;
+        assert_eq!(
+            largest_black_square(&bytes)?,
+            Some(BlackSquare {
+                side: 20,
+                x: 12,
+                y: 5
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_failed_send_shot_sits_next_to_the_first() {

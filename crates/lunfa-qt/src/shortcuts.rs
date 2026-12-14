@@ -4,6 +4,9 @@
 //!   its `Shortcut`s from it and draws the cheat sheet from it; no key is hard-coded there.
 //! - [`Shortcuts`] is that list with the person's overrides from `ui-settings.json`
 //!   applied (`{"shortcuts": {"next_chat": "Ctrl+J"}}`; an empty string turns one off).
+//! - The settings screen changes them: [`key_text`] turns a key press into that text,
+//!   [`Shortcuts::assign`] takes it, moving it off any action that had it, and
+//!   [`Shortcuts::overrides`] is what gets saved.
 //! - [`Recent`] remembers the order chats were opened in, for Ctrl+Tab.
 //!
 //! Keys use Qt's portable text ("Ctrl+Tab", "Alt+Down"), which Qt maps to Cmd on macOS.
@@ -60,6 +63,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         id: "shortcuts",
         label: "Show the keyboard shortcuts (also ? when not typing)",
         keys: &["Ctrl+/", "F1"],
+    },
+    Action {
+        id: "settings",
+        label: "Open the settings",
+        keys: &["Ctrl+,"],
     },
 ];
 
@@ -122,12 +130,201 @@ impl Shortcuts {
         self.keys.iter().map(|k| k.join(KEYS_SEPARATOR)).collect()
     }
 
+    /// Each action's default keys, joined like [`Shortcuts::keys`].
+    pub(crate) fn default_keys() -> Vec<String> {
+        ACTIONS
+            .iter()
+            .map(|a| a.keys.join(KEYS_SEPARATOR))
+            .collect()
+    }
+
     /// One action's keys.
     #[cfg(test)]
     fn keys_of(&self, id: &str) -> Option<&[String]> {
         let index = ACTIONS.iter().position(|a| a.id == id)?;
         self.keys.get(index).map(Vec::as_slice)
     }
+
+    /// Gives action `id` the keys `keys` (one sequence), as its only keys. Any other
+    /// action that had the same keys loses them: one key press, one action. Returns
+    /// those actions' labels, for the settings screen to say what moved; `None` when `id`
+    /// is unknown or `keys` can't be keys.
+    pub(crate) fn assign(&mut self, id: &str, keys: &str) -> Option<Vec<&'static str>> {
+        let index = ACTIONS.iter().position(|a| a.id == id)?;
+        if !plausible_keys(keys) {
+            return None;
+        }
+        let keys = keys.trim().to_owned();
+        let mut moved = Vec::new();
+        for (other, list) in ACTIONS.iter().zip(self.keys.iter_mut()) {
+            if other.id != id && list.iter().any(|k| same_keys(k, &keys)) {
+                list.retain(|k| !same_keys(k, &keys));
+                moved.push(other.label);
+            }
+        }
+        *self.keys.get_mut(index)? = vec![keys];
+        Some(moved)
+    }
+
+    /// Turns action `id` off. Returns whether it changed anything.
+    pub(crate) fn turn_off(&mut self, id: &str) -> bool {
+        let Some(list) = ACTIONS
+            .iter()
+            .position(|a| a.id == id)
+            .and_then(|i| self.keys.get_mut(i))
+        else {
+            return false;
+        };
+        let changed = !list.is_empty();
+        list.clear();
+        changed
+    }
+
+    /// Puts action `id` back to its default keys, taking them from any other action that
+    /// has them since. Returns the labels of those actions, or `None` for an unknown id.
+    pub(crate) fn reset(&mut self, id: &str) -> Option<Vec<&'static str>> {
+        let action = ACTIONS.iter().find(|a| a.id == id)?;
+        let mut moved = Vec::new();
+        for (other, list) in ACTIONS.iter().zip(self.keys.iter_mut()) {
+            if other.id != id {
+                let before = list.len();
+                list.retain(|k| !action.keys.iter().any(|d| same_keys(k, d)));
+                if list.len() != before {
+                    moved.push(other.label);
+                }
+            }
+        }
+        let index = ACTIONS.iter().position(|a| a.id == id)?;
+        *self.keys.get_mut(index)? = defaults(action);
+        Some(moved)
+    }
+
+    /// What differs from the defaults, as `ui-settings.json` keeps it: action id → its
+    /// keys, or "" for one turned off. An action with more than one key that isn't the
+    /// default keeps its first; the settings screen only ever gives one.
+    pub(crate) fn overrides(&self) -> BTreeMap<String, String> {
+        ACTIONS
+            .iter()
+            .zip(&self.keys)
+            .filter(|(action, keys)| **keys != defaults(action))
+            .map(|(action, keys)| {
+                (
+                    action.id.to_owned(),
+                    keys.first().cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Whether two key texts are the same keys ("ctrl+k" and "Ctrl+K" are).
+fn same_keys(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Qt's modifier flags (`Qt::KeyboardModifier`), as QML's `event.modifiers` has them.
+mod modifier {
+    pub(super) const SHIFT: i32 = 0x0200_0000;
+    pub(super) const CONTROL: i32 = 0x0400_0000;
+    pub(super) const ALT: i32 = 0x0800_0000;
+    pub(super) const META: i32 = 0x1000_0000;
+}
+
+/// What a key press in the settings screen's "press the new keys" field is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pressed {
+    /// Only a modifier so far: keep listening.
+    Modifier,
+    /// Keys to assign, in Qt's portable text.
+    Keys(String),
+    /// Not usable as a shortcut, and why, in words for the screen.
+    Refused(&'static str),
+}
+
+/// Turns a key press (QML's `event.key` and `event.modifiers`, which are Qt's `Qt::Key`
+/// and `Qt::KeyboardModifiers`) into Qt's portable key text, such as "Ctrl+Shift+K". Qt
+/// reads "Ctrl" as Cmd on macOS, as it does in the defaults.
+///
+/// A printable key needs Ctrl, Alt or Meta: alone, or with only Shift, it would type.
+/// Function keys may stand alone.
+pub(crate) fn key_text(key: i32, modifiers: i32) -> Pressed {
+    let Some((name, printable)) = key_name(key) else {
+        return if is_modifier_key(key) {
+            Pressed::Modifier
+        } else {
+            Pressed::Refused("Lunfa can't use that key for a shortcut.")
+        };
+    };
+    let ctrl = modifiers & modifier::CONTROL != 0;
+    let alt = modifiers & modifier::ALT != 0;
+    let meta = modifiers & modifier::META != 0;
+    // Shift is part of a symbol ("?" is Shift+/ on most layouts), so it only counts with
+    // letters and keys that aren't printable.
+    let letter = name.len() == 1 && name.chars().all(|c| c.is_ascii_alphabetic());
+    let shift = modifiers & modifier::SHIFT != 0 && (letter || !printable);
+    let function = name
+        .strip_prefix('F')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    if !(ctrl || alt || meta || function) {
+        return Pressed::Refused(if printable {
+            "Use Ctrl or Alt with it: alone, it would type."
+        } else {
+            "Use Ctrl or Alt with it: alone, it moves around the window."
+        });
+    }
+    let mut text = String::new();
+    for (on, part) in [
+        (ctrl, "Ctrl+"),
+        (alt, "Alt+"),
+        (shift, "Shift+"),
+        (meta, "Meta+"),
+    ] {
+        if on {
+            text.push_str(part);
+        }
+    }
+    text.push_str(&name);
+    Pressed::Keys(text)
+}
+
+/// Qt's name for `key`, and whether it types a character; `None` for keys a shortcut
+/// can't use. Values are `Qt::Key`'s.
+fn key_name(key: i32) -> Option<(String, bool)> {
+    let named = match key {
+        0x0100_0000 => "Esc",
+        0x0100_0001 => "Tab",
+        0x0100_0002 => "Backtab",
+        0x0100_0003 => "Backspace",
+        0x0100_0004 => "Return",
+        0x0100_0005 => "Enter",
+        0x0100_0006 => "Ins",
+        0x0100_0007 => "Del",
+        0x0100_0010 => "Home",
+        0x0100_0011 => "End",
+        0x0100_0012 => "Left",
+        0x0100_0013 => "Up",
+        0x0100_0014 => "Right",
+        0x0100_0015 => "Down",
+        0x0100_0016 => "PgUp",
+        0x0100_0017 => "PgDown",
+        0x20 => return Some(("Space".to_owned(), true)),
+        // F1 to F35.
+        0x0100_0030..=0x0100_0052 => return Some((format!("F{}", key - 0x0100_0030 + 1), false)),
+        // Printable ASCII: digits, upper-case letters (Qt's key for a and A), symbols. "+"
+        // and "," are fine: Qt reads "Ctrl++" and "Ctrl+,".
+        0x21..=0x7e => {
+            let c = char::from(u8::try_from(key).ok()?);
+            return Some((c.to_string(), true));
+        }
+        _ => return None,
+    };
+    Some((named.to_owned(), false))
+}
+
+/// Shift, Ctrl, Meta, Alt, AltGr, CapsLock and friends: pressed on their own while the
+/// person builds a combination.
+fn is_modifier_key(key: i32) -> bool {
+    (0x0100_0020..=0x0100_0026).contains(&key) || key == 0x0100_1103
 }
 
 /// Between two key sequences of one action, as QML reads them. A comma alone can be a key
@@ -292,6 +489,90 @@ mod tests {
         assert_eq!(s.ids().len(), ACTIONS.len(), "unknown ids add nothing");
         assert!(plausible_keys("Ctrl++"));
         assert!(!plausible_keys("Ctrl+J, Ctrl+K"));
+    }
+
+    const CTRL: i32 = modifier::CONTROL;
+    const SHIFT: i32 = modifier::SHIFT;
+
+    #[test]
+    fn key_presses_become_qt_key_text() {
+        let keys = |key, mods| match key_text(key, mods) {
+            Pressed::Keys(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(keys(0x4b, CTRL), "Ctrl+K");
+        assert_eq!(keys(0x4b, CTRL | SHIFT | modifier::ALT), "Ctrl+Alt+Shift+K");
+        assert_eq!(keys(0x0100_0015, modifier::ALT), "Alt+Down");
+        assert_eq!(keys(0x0100_0017, CTRL), "Ctrl+PgDown");
+        assert_eq!(keys(0x2c, CTRL), "Ctrl+,");
+        // "?" already holds the Shift it took to type it.
+        assert_eq!(keys(0x3f, CTRL | SHIFT), "Ctrl+?");
+        assert_eq!(keys(0x0100_0031, 0), "F2", "function keys may stand alone");
+        assert_eq!(keys(0x0100_0001, CTRL | SHIFT), "Ctrl+Shift+Tab");
+        assert_eq!(
+            key_text(0x0100_0021, CTRL),
+            Pressed::Modifier,
+            "Ctrl, still held"
+        );
+        assert!(
+            matches!(key_text(0x4b, 0), Pressed::Refused(_)),
+            "it would type"
+        );
+        assert!(matches!(key_text(0x4b, SHIFT), Pressed::Refused(_)));
+        assert!(
+            matches!(key_text(0x0100_0013, 0), Pressed::Refused(_)),
+            "plain Up"
+        );
+        assert!(
+            matches!(key_text(0x0100_00ff, CTRL), Pressed::Refused(_)),
+            "unknown key"
+        );
+    }
+
+    #[test]
+    fn assigning_keys_moves_them_off_the_action_that_had_them() {
+        let mut s = Shortcuts::default();
+        // Ctrl+K is search's second key: it moves; search keeps Ctrl+F.
+        assert_eq!(
+            s.assign("next_chat", "ctrl+k"),
+            Some(vec!["Search chats (or just start typing)"])
+        );
+        assert_eq!(s.keys_of("next_chat").unwrap(), ["ctrl+k"]);
+        assert_eq!(s.keys_of("search").unwrap(), ["Ctrl+F"]);
+        assert_eq!(s.assign("next_chat", "Ctrl+J"), Some(vec![]));
+        assert_eq!(s.assign("nope", "Ctrl+J"), None);
+        assert_eq!(s.assign("next_chat", "Ctrl+"), None);
+        assert!(s.turn_off("close"));
+        assert!(!s.turn_off("close"));
+        let saved = s.overrides();
+        assert_eq!(saved.get("next_chat").map(String::as_str), Some("Ctrl+J"));
+        assert_eq!(saved.get("close").map(String::as_str), Some(""));
+        assert_eq!(
+            saved.get("search").map(String::as_str),
+            Some("Ctrl+F"),
+            "search lost Ctrl+K"
+        );
+        // What was saved reads back the same.
+        assert_eq!(Shortcuts::with_overrides(&saved), s);
+    }
+
+    #[test]
+    fn reset_puts_the_defaults_back_and_takes_them_from_others() {
+        let mut s = Shortcuts::default();
+        s.assign("search", "Ctrl+J").unwrap();
+        s.assign("close", "Ctrl+F").unwrap();
+        assert_eq!(
+            s.reset("search"),
+            Some(vec![
+                "Close one layer: this list, an error, the search, then the chat"
+            ])
+        );
+        assert_eq!(s.keys_of("search").unwrap(), ["Ctrl+F", "Ctrl+K"]);
+        assert!(s.keys_of("close").unwrap().is_empty());
+        assert_eq!(s.reset("close"), Some(vec![]));
+        assert_eq!(s, Shortcuts::default());
+        assert!(s.overrides().is_empty());
+        assert_eq!(Shortcuts::default_keys(), Shortcuts::default().keys());
     }
 
     #[test]

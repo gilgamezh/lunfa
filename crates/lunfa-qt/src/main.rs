@@ -77,6 +77,10 @@ struct Args {
     /// With --screenshot: open the keyboard cheat sheet for the picture (`make smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
+    /// With --screenshot: open the settings screen, waiting for new keys for search
+    /// (`make smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_settings: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`make smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -363,7 +367,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         // The thread ends on its own once the hub, and with it the saver, is dropped.
         let (saver, _detached) = settings::Saver::start(path)?;
         hub.borrow_mut()
-            .on_prefs_changed(Box::new(move |prefs| saver.save(prefs)));
+            .on_settings_changed(Box::new(move |change| saver.save(change)));
     }
 
     let pump = std::thread::Builder::new()
@@ -398,6 +402,7 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
     app.set_initial_property("screenshotShortcuts", &args.screenshot_shortcuts);
+    app.set_initial_property("screenshotSettings", &args.screenshot_settings);
     app.set_initial_property("screenshotScrollCheck", &args.screenshot_scroll_check);
     let search = args.screenshot_search.as_deref().unwrap_or_default();
     app.set_initial_property("screenshotSearch", &QString::from(search));

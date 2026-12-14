@@ -1,7 +1,7 @@
 //! The window's own preferences, kept in `<data root>/ui-settings.json`.
 //!
-//! The notification settings ([`Prefs`]) and shortcut overrides (`shortcuts.rs`, read
-//! only: the person edits the file). Nothing in it is secret, and it's the same
+//! The notification settings ([`Prefs`]) and shortcut overrides (`shortcuts.rs`), both
+//! changed in the settings screen. Nothing in it is secret, and it's the same
 //! for every server and account, so it sits at the data root, beside the per-server
 //! directories (`lunfa_core::storage`). Once the app database exists (#28), settings move
 //! there.
@@ -95,18 +95,49 @@ pub(crate) fn load(path: &Path) -> Prefs {
     }
 }
 
-/// Writes `prefs` to `path`, keeping the other settings it knows. Writes a temporary file and
-/// renames it over the old one, so a crash leaves the old file or the new, never half.
-fn save(path: &Path, prefs: Prefs) -> Result<()> {
+/// A setting the person changed, to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// All the notification settings.
+    Prefs(Prefs),
+    /// All the shortcut overrides (`Shortcuts::overrides`).
+    Shortcuts(BTreeMap<String, String>),
+}
+
+/// The newest of each kind of change in a burst: only those need writing.
+#[derive(Debug, Default)]
+struct Pending {
+    prefs: Option<Prefs>,
+    shortcuts: Option<BTreeMap<String, String>>,
+}
+
+impl Pending {
+    fn add(&mut self, change: Change) {
+        match change {
+            Change::Prefs(prefs) => self.prefs = Some(prefs),
+            Change::Shortcuts(shortcuts) => self.shortcuts = Some(shortcuts),
+        }
+    }
+}
+
+/// Writes the changes in `pending` to `path`, keeping the other settings it knows. Writes a
+/// temporary file and renames it over the old one, so a crash leaves the old file or the
+/// new, never half.
+fn save(path: &Path, pending: Pending) -> Result<()> {
     let mut settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
         .unwrap_or_default();
-    settings.notifications_enabled = Some(prefs.enabled);
-    settings.notification_privacy = Some(prefs.privacy.as_str().to_owned());
-    settings.notification_draw_attention = Some(prefs.draw_attention);
-    settings.notification_sound = Some(prefs.sound);
-    settings.badge_count = Some(prefs.badge.as_str().to_owned());
+    if let Some(prefs) = pending.prefs {
+        settings.notifications_enabled = Some(prefs.enabled);
+        settings.notification_privacy = Some(prefs.privacy.as_str().to_owned());
+        settings.notification_draw_attention = Some(prefs.draw_attention);
+        settings.notification_sound = Some(prefs.sound);
+        settings.badge_count = Some(prefs.badge.as_str().to_owned());
+    }
+    if let Some(shortcuts) = pending.shortcuts {
+        settings.shortcuts = shortcuts;
+    }
     let text = serde_json::to_string_pretty(&settings).context("encoding the settings")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -121,7 +152,7 @@ fn save(path: &Path, prefs: Prefs) -> Result<()> {
 /// and end.
 #[derive(Debug)]
 pub(crate) struct Saver {
-    tx: mpsc::Sender<Prefs>,
+    tx: mpsc::Sender<Change>,
 }
 
 impl Saver {
@@ -131,16 +162,18 @@ impl Saver {
     ///
     /// When the thread can't be started.
     pub(crate) fn start(path: PathBuf) -> Result<(Self, std::thread::JoinHandle<()>)> {
-        let (tx, rx) = mpsc::channel::<Prefs>();
+        let (tx, rx) = mpsc::channel::<Change>();
         let thread = std::thread::Builder::new()
             .name("lunfa-settings".to_owned())
             .spawn(move || {
-                while let Ok(mut prefs) = rx.recv() {
-                    // Only the newest of a burst of changes matters.
+                while let Ok(change) = rx.recv() {
+                    // Only the newest of each kind in a burst of changes matters.
+                    let mut pending = Pending::default();
+                    pending.add(change);
                     while let Ok(newer) = rx.try_recv() {
-                        prefs = newer;
+                        pending.add(newer);
                     }
-                    if let Err(err) = save(&path, prefs) {
+                    if let Err(err) = save(&path, pending) {
                         tracing::warn!("could not save the window settings: {err:#}");
                     }
                 }
@@ -150,8 +183,8 @@ impl Saver {
     }
 
     /// Queues a save. Never blocks.
-    pub(crate) fn save(&self, prefs: Prefs) {
-        if self.tx.send(prefs).is_err() {
+    pub(crate) fn save(&self, change: Change) {
+        if self.tx.send(change).is_err() {
             tracing::warn!("the settings thread is gone; the setting was not saved");
         }
     }
@@ -160,6 +193,13 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prefs(prefs: Prefs) -> Pending {
+        Pending {
+            prefs: Some(prefs),
+            shortcuts: None,
+        }
+    }
 
     const NAME_ONLY: Prefs = Prefs {
         enabled: true,
@@ -187,7 +227,7 @@ mod tests {
                 ..Prefs::default()
             }
         );
-        save(&path, NAME_ONLY).unwrap();
+        save(&path, prefs(NAME_ONLY)).unwrap();
         assert_eq!(load(&path), NAME_ONLY);
         // UiSettings doesn't know `future_key`, so it isn't kept; reading still works.
         let text = std::fs::read_to_string(&path).unwrap();
@@ -207,13 +247,25 @@ mod tests {
             r#"{"shortcuts": {"next_chat": "Ctrl+J", "close": ""}}"#,
         )
         .unwrap();
-        save(&path, NAME_ONLY).unwrap();
+        save(&path, prefs(NAME_ONLY)).unwrap();
         let shortcuts = load_shortcuts(&path);
         assert_eq!(
             shortcuts.get("next_chat").map(String::as_str),
             Some("Ctrl+J")
         );
         assert_eq!(shortcuts.get("close").map(String::as_str), Some(""));
+        assert_eq!(load(&path), NAME_ONLY);
+        // Saving shortcuts keeps the notification settings, and replaces the overrides.
+        let mut pending = Pending::default();
+        pending.add(Change::Shortcuts(BTreeMap::from([(
+            "search".to_owned(),
+            "Ctrl+J".to_owned(),
+        )])));
+        save(&path, pending).unwrap();
+        assert_eq!(
+            load_shortcuts(&path),
+            BTreeMap::from([("search".to_owned(), "Ctrl+J".to_owned())])
+        );
         assert_eq!(load(&path), NAME_ONLY);
         std::fs::write(&path, "not json").unwrap();
         assert!(load_shortcuts(&path).is_empty());
@@ -239,7 +291,7 @@ mod tests {
             "only the bad level and badge fall back"
         );
         // A bad file is replaced by the next save.
-        save(&path, NAME_ONLY).unwrap();
+        save(&path, prefs(NAME_ONLY)).unwrap();
         assert_eq!(load(&path), NAME_ONLY);
     }
 
@@ -248,8 +300,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join(FILE_NAME);
         let (saver, thread) = Saver::start(path.clone()).unwrap();
-        saver.save(Prefs::default());
-        saver.save(NAME_ONLY);
+        saver.save(Change::Prefs(Prefs::default()));
+        saver.save(Change::Prefs(NAME_ONLY));
         drop(saver);
         thread.join().unwrap();
         assert_eq!(load(&path), NAME_ONLY);

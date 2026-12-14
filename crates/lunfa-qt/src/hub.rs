@@ -593,6 +593,8 @@ impl UiHub {
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
             // Nothing asks for attachments yet: drawing them is #33.
             Event::AttachmentData { .. } => {}
+            // The connection bar and notification gating are the UI's part of #63.
+            Event::ConnectionState { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

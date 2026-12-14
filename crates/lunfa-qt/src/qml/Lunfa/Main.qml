@@ -2,7 +2,7 @@
 // (crates/lunfa-qt/src/hub.rs, models.rs), and every action calls a hub slot that sends a
 // core Command. Only this file talks to the hub; the panes get plain properties.
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Fusion
 import Qt.labs.platform as Platform
 
 ApplicationWindow {
@@ -140,6 +140,7 @@ ApplicationWindow {
             stepMs: window.hub.startupStepMs
             errors: window.hub.startupErrors
             failed: window.hub.startupFailed
+            errorStep: window.hub.startupErrorStep
             onContinueRequested: window.hub.continueStartup()
         }
     }

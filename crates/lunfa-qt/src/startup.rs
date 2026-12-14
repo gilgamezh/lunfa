@@ -74,6 +74,9 @@ pub(crate) struct StartupView {
     errors: Vec<String>,
     /// The step under way failed, and startup waits for Retry.
     failed: bool,
+    /// The step that was under way when the first error with no request id came (an
+    /// account that didn't open), or -1: the screen marks it failed, not done.
+    error_step: i32,
     /// The person chose to carry on without what failed.
     dismissed: bool,
     /// Ignore the core's startup states: a screenshot is showing a fixed one.
@@ -88,6 +91,7 @@ impl Default for StartupView {
             step_ms: vec![NOT_STARTED; STEPS.len()],
             errors: Vec::new(),
             failed: false,
+            error_step: -1,
             dismissed: false,
             frozen: false,
         }
@@ -204,6 +208,9 @@ impl StartupView {
 
     /// Something failed during startup.
     pub(crate) fn fail(&mut self, message: String) {
+        if self.error_step < 0 && (0..READY).contains(&self.step) {
+            self.error_step = self.step;
+        }
         self.errors.push(message);
         self.dismissed = false;
     }
@@ -239,6 +246,11 @@ impl StartupView {
 
     pub(crate) fn step(&self) -> i32 {
         self.step
+    }
+
+    /// The step to mark failed for an error with no request id, or -1.
+    pub(crate) fn error_step(&self) -> i32 {
+        self.error_step
     }
 
     pub(crate) fn step_ms(&self) -> &[i64] {
@@ -339,6 +351,27 @@ mod tests {
         assert!(!view.blocking());
         assert!(!view.in_progress());
         assert!(!view.dismiss(), "only once");
+    }
+
+    #[test]
+    fn an_error_marks_the_step_it_came_in() {
+        let start = Instant::now();
+        let mut view = StartupView::default();
+        view.fail("before any step".to_owned());
+        assert_eq!(view.error_step(), -1);
+        view.enter(StartupState::Keyring, 0, None, start);
+        view.fail("account a: the keyring did not answer".to_owned());
+        view.enter(StartupState::OpenDatabase, 0, None, at(start, 10));
+        view.fail("account b: the database did not open".to_owned());
+        view.enter(StartupState::Ready, 0, None, at(start, 20));
+        // The first error's step: the keyring, not the step under way at the end.
+        assert_eq!(view.error_step(), 0);
+        assert!(view.blocking());
+
+        let mut late = StartupView::default();
+        late.enter(StartupState::Ready, 0, None, start);
+        late.fail("after startup".to_owned());
+        assert_eq!(late.error_step(), -1);
     }
 
     #[test]

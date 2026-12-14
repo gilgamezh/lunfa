@@ -30,7 +30,8 @@ use crate::api::{AccountSummary, ConnectionState};
 use crate::backend::{AttachmentBytes, Backend, BackendError, MessagePage, Update};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
-    ChatSummary, Message, MessageId, MessageStatus,
+    ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
+    Reaction,
 };
 use crate::ids::AccountId;
 use crate::server::Server;
@@ -103,7 +104,7 @@ struct FakeChat {
 #[derive(Debug, Clone)]
 enum Pending {
     /// Ready to hand out as is.
-    Ready(Update),
+    Ready(Box<Update>),
     /// A message arrives from someone.
     Incoming {
         chat: ChatId,
@@ -388,17 +389,17 @@ impl FakeBackend {
         drop(chats);
         self.schedule(
             Duration::ZERO,
-            Pending::Ready(Update::MessageUpdated {
+            Pending::Ready(Box::new(Update::MessageUpdated {
                 account: account.clone(),
                 message: updated,
-            }),
+            })),
         );
     }
 
     /// Makes a scheduled happening real and returns the updates it causes.
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
-            Pending::Ready(update) => vec![update],
+            Pending::Ready(update) => vec![*update],
             Pending::Incoming { chat, sender, text } => {
                 let connected = self
                     .chats
@@ -486,6 +487,7 @@ impl FakeBackend {
             sent_at_ms,
             status: None,
             attachments: Vec::new(),
+            extras: MessageExtras::default(),
         };
         let mut chats = self.chats.borrow_mut();
         let Some(c) = chats.iter_mut().find(|c| &c.summary.id == chat) else {
@@ -656,6 +658,7 @@ impl Backend for FakeBackend {
             sent_at_ms: self.now_ms(),
             status: Some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: MessageExtras::default(),
         };
         let mut chats = self.chats.borrow_mut();
         let c = chats
@@ -671,10 +674,10 @@ impl Backend for FakeBackend {
 
         self.schedule(
             Duration::ZERO,
-            Pending::Ready(Update::ChatUpdated {
+            Pending::Ready(Box::new(Update::ChatUpdated {
                 account: account.clone(),
                 chat: row,
-            }),
+            })),
         );
         if self.live && kind != ChatKind::NoteToSelf {
             for (after, status) in [
@@ -738,10 +741,10 @@ impl Backend for FakeBackend {
         drop(chats);
         self.schedule(
             Duration::ZERO,
-            Pending::Ready(Update::ChatUpdated {
+            Pending::Ready(Box::new(Update::ChatUpdated {
                 account: account.clone(),
                 chat: row,
-            }),
+            })),
         );
         Ok(())
     }
@@ -808,7 +811,7 @@ impl Backend for FakeBackend {
             for (i, rest) in updates.enumerate() {
                 self.queue
                     .borrow_mut()
-                    .insert(i, (Instant::now(), Pending::Ready(rest)));
+                    .insert(i, (Instant::now(), Pending::Ready(Box::new(rest))));
             }
             return first;
         }
@@ -899,6 +902,7 @@ impl ChatBuilder {
             sent_at_ms: at_ms,
             status: from.is_none().then_some(MessageStatus::Read),
             attachments: Vec::new(),
+            extras: MessageExtras::default(),
         };
         touch(&mut self.chat.summary, &message);
         self.chat.messages.push(message);
@@ -918,6 +922,31 @@ impl ChatBuilder {
         self
     }
 
+    /// Adds a centred line (a group change or a call) written by the core.
+    fn event(self, kind: MessageKind, text: &str, at_ms: u64) -> Self {
+        let mut this = self.say(Some(""), text, at_ms);
+        if let Some(message) = this.chat.messages.last_mut() {
+            message.sender_name = None;
+            message.extras.kind = kind;
+        }
+        this
+    }
+
+    /// Changes the extras of the last message said.
+    fn with(mut self, change: impl FnOnce(&mut Message)) -> Self {
+        if let Some(message) = self.chat.messages.last_mut() {
+            change(message);
+        }
+        self
+    }
+
+    /// The id of the message `back` places before the last one (0 is the last).
+    fn id_back(&self, back: usize) -> Option<MessageId> {
+        let messages = &self.chat.messages;
+        let index = messages.len().checked_sub(back + 1)?;
+        messages.get(index).map(|m| m.id.clone())
+    }
+
     fn unread(mut self, count: u32) -> Self {
         self.chat.summary.unread_count = count;
         self
@@ -925,6 +954,15 @@ impl ChatBuilder {
 
     fn build(self) -> FakeChat {
         self.chat
+    }
+}
+
+fn reaction(emoji: &str, from: Option<&str>, at_ms: u64) -> Reaction {
+    Reaction {
+        emoji: emoji.to_owned(),
+        from_me: from.is_none(),
+        sender_name: from.map(str::to_owned),
+        sent_at_ms: at_ms,
     }
 }
 
@@ -972,25 +1010,67 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .unread(2)
     .build();
 
-    let asado = ChatBuilder::new(
+    // Every kind of message (#32): group changes, a call, reactions, a reply, an edit, a
+    // delete and mentions. The newest three stay plain, so the chat list looks as before.
+    let mut asado = ChatBuilder::new(
         account,
         summary("group-asado", ChatKind::Group, "Asado del domingo"),
         &["Ana", "Martín", "Lucía"],
+    )
+    .event(
+        MessageKind::GroupUpdate,
+        "Lucía created the group",
+        ago(300),
+    )
+    .event(
+        MessageKind::GroupUpdate,
+        "Lucía added Ana, Martín and you",
+        ago(299),
     )
     .say(
         Some("Lucía"),
         "¿Confirmamos para el domingo a las 13?",
         ago(240),
-    )
-    .say(None, "Yo voy", ago(235))
-    .say(Some("Martín"), "Voy, llevo el vino", ago(200))
-    .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
-    .say(Some("Lucía"), "¿Alguien tiene parrilla portátil?", ago(25))
-    .say(Some("Martín"), "La mía está rota 😬", ago(24))
-    .say(Some("Ana"), "Pregunto en casa", ago(20))
-    .say(Some("Lucía"), "Genial, ¡gracias!", ago(19))
-    .unread(4)
-    .build();
+    );
+    let question = asado.id_back(0);
+    asado = asado
+        .say(None, "Yo voy", ago(235))
+        .with(|m| {
+            m.extras.reactions = vec![
+                reaction("👍", Some("Lucía"), ago(234)),
+                reaction("🎉", Some("Martín"), ago(233)),
+            ];
+        })
+        .say(Some("Martín"), "Voy, llevo el vino", ago(200))
+        .with(|m| {
+            m.extras.quote = Some(Quote {
+                message: question,
+                from_me: false,
+                sender_name: Some("Lucía".to_owned()),
+                text: "¿Confirmamos para el domingo a las 13?".to_owned(),
+                has_attachments: false,
+            });
+            m.extras.reactions = vec![reaction("🍷", None, ago(199))];
+        })
+        .event(MessageKind::Call, "Missed group voice call", ago(120))
+        .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
+        .with(|m| m.extras.edited_at_ms = Some(ago(29)))
+        .say(Some("Martín"), "", ago(27))
+        .with(|m| m.extras.deleted = true)
+        // U+FFFC is where Signal puts a mention; the range covers it.
+        .say(Some("Lucía"), "\u{FFFC} ¿vos tenés parrilla portátil?", ago(25))
+        .with(|m| {
+            m.extras.mentions = vec![Mention {
+                start: 0,
+                length: 1,
+                name: "You".to_owned(),
+                is_me: true,
+            }];
+        })
+        .say(Some("Martín"), "La mía está rota 😬", ago(24))
+        .say(Some("Ana"), "Pregunto en casa", ago(20))
+        .say(Some("Lucía"), "Genial, ¡gracias!", ago(19));
+    let asado = asado.unread(4).build();
 
     // The attachments (#61), two days back, so the chat list keeps its order.
     let sofia = ChatBuilder::new(
@@ -1296,6 +1376,40 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind, crate::BackendErrorKind::NotFound, "{chat_id}");
         }
+    }
+
+    #[test]
+    fn the_group_shows_every_kind_of_message_and_keeps_its_plain_tail() {
+        let rt = rt();
+        let fake = FakeBackend::demo_static();
+        let page = rt
+            .block_on(fake.messages(&account(), &chat("group-asado"), None, 50))
+            .unwrap();
+        let all = &page.messages;
+        let has = |f: &dyn Fn(&Message) -> bool| all.iter().any(f);
+        assert!(has(
+            &|m| m.extras.kind == MessageKind::GroupUpdate && m.sender_name.is_none()
+        ));
+        assert!(has(&|m| m.extras.kind == MessageKind::Call));
+        assert!(has(&|m| m.extras.reactions.len() == 2));
+        assert!(has(&|m| m.extras.edited_at_ms.is_some()));
+        assert!(has(&|m| m.extras.deleted && m.text.is_empty()));
+        assert!(has(&|m| m.extras.mentions.iter().any(|x| x.is_me)));
+        let reply = all.iter().find(|m| m.extras.quote.is_some()).unwrap();
+        let quoted = reply
+            .extras
+            .quote
+            .as_ref()
+            .unwrap()
+            .message
+            .clone()
+            .unwrap();
+        assert!(
+            all.iter().any(|m| m.id == quoted),
+            "the quote points into the chat"
+        );
+        let tail = &all[all.len() - 3..];
+        assert!(tail.iter().all(|m| m.extras == MessageExtras::default()));
     }
 
     #[test]

@@ -476,6 +476,7 @@ impl Backend for PresageBackend {
             sent_at_ms,
             status: Some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         };
         let row = ChatSummary {
             id: chat.clone(),

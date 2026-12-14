@@ -388,6 +388,7 @@ pub(crate) mod tests {
             sent_at_ms: at,
             status: sender.is_none().then_some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         }
     }
 

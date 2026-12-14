@@ -556,6 +556,7 @@ impl UiHub {
             sent_at_ms: self.clock.now_ms(),
             status: Some(MessageStatus::Sending),
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         };
         if !self.timeline.at_latest() {
             // The echo goes at the bottom; show the bottom first.
@@ -1623,6 +1624,7 @@ mod tests {
             sent_at_ms: crate::format::tests::NOW,
             status: None,
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         }
     }
 
@@ -1919,6 +1921,7 @@ mod tests {
             sent_at_ms: crate::format::tests::NOW,
             status: None,
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         };
         rig.hub.apply_events(vec![
             Event::MessageAdded {

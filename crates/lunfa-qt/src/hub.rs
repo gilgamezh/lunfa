@@ -1043,6 +1043,8 @@ impl UiHub {
                     self.sync_startup();
                 }
             }
+            // Nothing asks for the log yet: Show log is the startup screen's (#29).
+            Event::Log { .. } => {}
             // Drawn by the history banner (UI, next).
             Event::HistoryImport { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
@@ -2358,6 +2360,9 @@ mod tests {
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
             state: StartupState::Keyring,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         }]);
         assert_eq!(rig.hub.startup_step, 0);
         assert!(
@@ -2374,6 +2379,9 @@ mod tests {
             Event::StartupState {
                 request_id: None,
                 state: StartupState::Ready,
+                account: None,
+                elapsed_ms: 0,
+                failure: None,
             },
         ]);
         assert_eq!(
@@ -2408,6 +2416,9 @@ mod tests {
         let push = |state| Event::StartupState {
             request_id: None,
             state,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         };
         rig.hub.apply_events(vec![push(StartupState::ShowCachedUi)]);
         assert!(!rig.hub.startup_blocking, "chats show from the database");
@@ -2590,6 +2601,9 @@ mod tests {
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
             state: StartupState::Ready,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         }]);
         rig.hub.apply_events(vec![Event::Error {
             request_id: None,
@@ -2624,12 +2638,18 @@ mod tests {
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
             state: StartupState::DrainQueue,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         }]);
         rig.arrive(from("n-2", "chat-martin", "Martín", "backlog"));
         assert_eq!(rig.take_notes(), Vec::new(), "still draining");
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
             state: StartupState::Ready,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         }]);
         rig.arrive(from("n-3", "chat-martin", "Martín", "¿venís?"));
         assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
@@ -2650,6 +2670,9 @@ mod tests {
             Event::StartupState {
                 request_id: None,
                 state: StartupState::Ready,
+                account: None,
+                elapsed_ms: 0,
+                failure: None,
             },
         ]);
         assert_eq!(rig.hub.connection, "");

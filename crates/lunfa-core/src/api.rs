@@ -56,6 +56,23 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
+    /// Run the step startup stopped at again (the Retry button). The answer is
+    /// [`Event::StartupState`] as the step starts over, with no failure; progress is
+    /// pushed as usual. When startup has not failed it changes nothing and answers the
+    /// current state.
+    RetryStartup {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// Read this run's most recent log lines (the Show log button). Lines hold no message
+    /// text, phone numbers or keys ([`crate::logging`]).
+    GetLog {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// How many of the newest lines, 1 to [`LOG_LINES_MAX`].
+        #[serde(default = "default_log_limit")]
+        limit: u32,
+    },
     /// Ask whether an account is connected to Signal, catching up, or offline. Changes
     /// are also pushed as [`Event::ConnectionState`] with no request id.
     GetConnectionState {
@@ -166,6 +183,15 @@ fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
 }
 
+/// The default for [`Command::GetLog`]'s `limit`.
+pub const LOG_LINES_DEFAULT: u32 = 200;
+/// The most lines one [`Command::GetLog`] returns, and how many the core keeps.
+pub const LOG_LINES_MAX: u32 = 2000;
+
+fn default_log_limit() -> u32 {
+    LOG_LINES_DEFAULT
+}
+
 /// The default for [`Command::LinkDevice`]'s `timeout_secs`.
 pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = 300;
 /// The longest a link may wait.
@@ -185,6 +211,8 @@ impl Command {
             Self::Ping { request_id }
             | Self::GetInfo { request_id }
             | Self::GetStartupState { request_id }
+            | Self::RetryStartup { request_id }
+            | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
@@ -231,13 +259,35 @@ pub enum Event {
         /// The Signal servers the backend talks to; `None` when it talks to none.
         server: Option<Server>,
     },
-    /// Where startup is. Answers [`Command::GetStartupState`], and is also pushed with no
-    /// request id whenever the state changes.
+    /// Where startup is. Answers [`Command::GetStartupState`] and
+    /// [`Command::RetryStartup`], and is also pushed with no request id whenever the state
+    /// changes or a step fails.
+    ///
+    /// Startup only goes forward and reaches [`StartupState::Ready`] once per run. A step
+    /// that fails stops startup there: the event comes again with the same `state` and a
+    /// `failure`, and nothing moves until [`Command::RetryStartup`]. Commands are answered
+    /// meanwhile.
     StartupState {
         /// From the command, or `None` when the core pushed it.
         request_id: Option<RequestId>,
-        /// The current state.
+        /// The current step.
         state: StartupState,
+        /// The account the step is about: set for `keyring` and `open_database`, which
+        /// run once per account; `None` for the steps that are about all of Lunfa.
+        account: Option<AccountId>,
+        /// How long `state` had been running when this event was made, in milliseconds.
+        /// Count on from here locally to show a running time.
+        elapsed_ms: u64,
+        /// Why startup stopped at `state`; `None` while it is going (or done).
+        failure: Option<StartupFailure>,
+    },
+    /// Answer to [`Command::GetLog`].
+    Log {
+        /// From the command.
+        request_id: RequestId,
+        /// The newest lines of this run, oldest first, without line ends. Empty when the
+        /// program keeps no log in memory.
+        lines: Vec<String>,
     },
     /// An account's connection to Signal. Answers [`Command::GetConnectionState`], and is
     /// also pushed with no request id whenever it changes: after a network drop it goes
@@ -395,7 +445,8 @@ impl Event {
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::MarkedRead { request_id, .. }
-            | Self::AttachmentData { request_id, .. } => Some(*request_id),
+            | Self::AttachmentData { request_id, .. }
+            | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::ConnectionState { request_id, .. }
             | Self::Error { request_id, .. } => *request_id,
@@ -414,8 +465,10 @@ impl Event {
     }
 }
 
-/// The startup steps from `SPEC.md` ("Startup"), in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
+/// The startup steps from `SPEC.md` ("Startup"), in order: a later step compares greater.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum StartupState {
@@ -441,6 +494,19 @@ impl StartupState {
     pub fn as_str(self) -> &'static str {
         self.into()
     }
+}
+
+/// Why startup stopped, in [`Event::StartupState`]'s `failure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupFailure {
+    /// What kind of failure, for code to match on: [`ErrorCode::Timeout`] when the
+    /// keyring did not answer in time, [`ErrorCode::Backend`] for most others.
+    pub code: ErrorCode,
+    /// The account the step failed for; `None` when it is not about one account.
+    pub account: Option<AccountId>,
+    /// For people: what went wrong and, when known, what to do. Never contains secrets or
+    /// message content.
+    pub reason: String,
 }
 
 /// An account's connection to Signal, from [`Event::ConnectionState`].
@@ -598,6 +664,14 @@ impl CommandKind {
                 "Ask where startup is (keyring, database, connection, ...).",
                 EventKind::StartupState,
             ),
+            Self::RetryStartup => (
+                "Run the startup step that failed again; progress follows as startup_state.",
+                EventKind::StartupState,
+            ),
+            Self::GetLog => (
+                "Read this run's newest log lines (no message text, numbers or keys).",
+                EventKind::Log,
+            ),
             Self::GetConnectionState => (
                 "Ask whether an account is offline, connecting, catching up or connected.",
                 EventKind::ConnectionState,
@@ -646,6 +720,11 @@ impl CommandKind {
             Self::Ping => Command::Ping { request_id },
             Self::GetInfo => Command::GetInfo { request_id },
             Self::GetStartupState => Command::GetStartupState { request_id },
+            Self::RetryStartup => Command::RetryStartup { request_id },
+            Self::GetLog => Command::GetLog {
+                request_id,
+                limit: 50,
+            },
             Self::GetConnectionState => Command::GetConnectionState {
                 request_id,
                 account: example_account(),
@@ -753,6 +832,9 @@ mod tests {
         let ev = Event::StartupState {
             request_id: None,
             state: StartupState::Ready,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
         };
         assert_eq!(ev.request_id(), None);
         assert_eq!(ev.kind(), EventKind::StartupState);
@@ -765,6 +847,50 @@ mod tests {
             url: "sgnl://linkdevice".into(),
         };
         assert_eq!(ev.request_id(), None, "progress is not the answer");
+    }
+
+    #[test]
+    fn a_startup_failure_reads_the_same_on_the_wire() {
+        let ev = Event::StartupState {
+            request_id: None,
+            state: StartupState::Keyring,
+            account: Some(AccountId::new_unchecked("acc-1")),
+            elapsed_ms: 60_000,
+            failure: Some(StartupFailure {
+                code: ErrorCode::Timeout,
+                account: Some(AccountId::new_unchecked("acc-1")),
+                reason: "the keyring did not answer within 60 s".into(),
+            }),
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "startup_state",
+                "request_id": null,
+                "state": "keyring",
+                "account": "acc-1",
+                "elapsed_ms": 60000,
+                "failure": {
+                    "code": "timeout",
+                    "account": "acc-1",
+                    "reason": "the keyring did not answer within 60 s",
+                },
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), ev);
+    }
+
+    #[test]
+    fn log_limit_defaults_when_left_out() {
+        let cmd: Command = serde_json::from_str(r#"{"type":"get_log","request_id":1}"#).unwrap();
+        assert_eq!(
+            cmd,
+            Command::GetLog {
+                request_id: RequestId(1),
+                limit: LOG_LINES_DEFAULT,
+            }
+        );
     }
 
     #[test]

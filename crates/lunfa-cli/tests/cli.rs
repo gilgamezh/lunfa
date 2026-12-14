@@ -59,6 +59,21 @@ fn run(args: &[&str], stdin: &str) -> String {
     Run::new().ok(args, stdin)
 }
 
+/// `out` with every `elapsed_ms` value replaced, since timings differ between runs.
+fn without_timings(out: &str) -> String {
+    const KEY: &str = "\"elapsed_ms\":";
+    let mut rest = out;
+    let mut result = String::with_capacity(out.len());
+    while let Some(at) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(at + KEY.len());
+        result.push_str(head);
+        result.push_str("\"[ms]\"");
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    result.push_str(rest);
+    result
+}
+
 #[test]
 fn info() {
     insta::assert_snapshot!(run(&["info", "--backend", "fake"], ""));
@@ -215,8 +230,13 @@ not json
 {"type":"link_device","request_id":8,"device_name":""}
 {"type":"link_device","request_id":9,"device_name":"Lunfa","timeout_secs":0}
 {"type":"list_accounts","request_id":10}
+{"type":"retry_startup","request_id":11}
+{"type":"get_log","request_id":12,"limit":0}
 "#;
-    insta::assert_snapshot!(run(&["session", "--backend", "fake"], input));
+    insta::assert_snapshot!(without_timings(&run(
+        &["session", "--backend", "fake"],
+        input
+    )));
 }
 
 #[test]
@@ -228,13 +248,22 @@ fn demo_lists_chats_and_pages_messages() {
 {"type":"send_text","request_id":5,"account":"demo-1","chat":"chat-ana","text":"   "}
 "#;
     let out = run(&["session", "--backend", "demo"], input);
-    let events: Vec<serde_json::Value> = out
+    let all: Vec<serde_json::Value> = out
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        .filter(|e: &serde_json::Value| !e["request_id"].is_null())
         .collect();
+    // The demo's startup backlog may add to chat-ana before the commands run.
+    let backlog = all
+        .iter()
+        .filter(|e| e["type"] == "message_added" && e["message"]["chat"] == "chat-ana")
+        .count();
+    let events: Vec<&serde_json::Value> =
+        all.iter().filter(|e| !e["request_id"].is_null()).collect();
     assert_eq!(events[0]["chats"].as_array().unwrap().len(), 5);
-    assert_eq!(events[1]["messages"].as_array().unwrap().len(), 300);
+    assert_eq!(
+        events[1]["messages"].as_array().unwrap().len(),
+        300 + backlog
+    );
     assert_eq!(events[1]["has_more"], false);
     assert_eq!(events[2]["code"], "not_found");
     assert_eq!(events[3]["code"], "invalid_command");
@@ -248,23 +277,37 @@ fn presage_chats_and_messages_need_a_linked_account() {
         r#"{"type":"list_chats","request_id":1,"account":"acc-1"}
 {"type":"load_messages","request_id":2,"account":"acc-1","chat":"note-to-self"}"#,
     );
-    for line in out.lines().skip(1) {
-        let answer: serde_json::Value = serde_json::from_str(line).unwrap();
+    let all: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // With no account there is nothing to catch up with: show_cached_ui, then ready,
+    // which may come between the answers.
+    let states: Vec<&str> = all
+        .iter()
+        .filter(|e| e["type"] == "startup_state")
+        .map(|e| e["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["show_cached_ui", "ready"], "{out}");
+    let answers: Vec<&serde_json::Value> =
+        all.iter().filter(|e| !e["request_id"].is_null()).collect();
+    assert_eq!(answers.len(), 2, "{out}");
+    for answer in answers {
         assert_eq!(answer["code"], "not_found", "{answer}");
         assert!(
             answer["message"].as_str().unwrap().contains("not linked"),
             "{answer}"
         );
     }
-    assert_eq!(out.lines().count(), 3, "{out}");
 }
 
 #[test]
 fn session_with_no_input_still_reports_startup() {
-    let out = run(&["session", "--backend", "fake"], "");
+    let out = without_timings(&run(&["session", "--backend", "fake"], ""));
     assert_eq!(
         out,
-        "{\"type\":\"startup_state\",\"request_id\":null,\"state\":\"ready\"}\n"
+        "{\"type\":\"startup_state\",\"request_id\":null,\"state\":\"show_cached_ui\",\"account\":null,\"elapsed_ms\":\"[ms]\",\"failure\":null}\n\
+         {\"type\":\"startup_state\",\"request_id\":null,\"state\":\"ready\",\"account\":null,\"elapsed_ms\":\"[ms]\",\"failure\":null}\n"
     );
 }
 

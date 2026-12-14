@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use crate::api::{AccountSummary, ConnectionState, HistoryImport};
-use crate::backend::{AttachmentBytes, Backend, BackendError, MessagePage, Update};
+use crate::backend::{AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, Update};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
@@ -80,8 +80,11 @@ pub const DROP_OFFLINE_FOR: Duration = Duration::from_secs(3);
 pub const DROP_CONNECTING_FOR: Duration = Duration::from_millis(1_500);
 /// The gap between backlog messages while `catching_up`.
 const BACKLOG_EVERY: Duration = Duration::from_millis(300);
-/// How many messages the live demo's drops deliver as backlog.
-const DEMO_BACKLOG: usize = 3;
+/// How many messages the live demo delivers as backlog, at startup and after each drop.
+pub const DEMO_BACKLOG: usize = 3;
+/// The live demo's startup: `connecting` for this long, then `catching_up` with the
+/// backlog, then `connected`.
+pub const DEMO_CONNECT_FOR: Duration = Duration::from_millis(600);
 const PREVIEW_CHARS: usize = 60;
 const MINUTE_MS: u64 = 60_000;
 
@@ -155,6 +158,25 @@ pub struct FakeBackend {
     fixed_now_ms: Option<u64>,
     /// Accounts whose connection is not `connected`; every other account is.
     connection: RefCell<BTreeMap<AccountId, ConnectionState>>,
+    /// How it catches up at startup ([`Backend::catch_up`]).
+    catch_up: CatchUpScript,
+    /// Whether the demo's startup connection has been scheduled.
+    catch_up_started: Cell<bool>,
+    /// Whether the next startup connection fails (the demo's failed connection).
+    connect_fails: Cell<bool>,
+}
+
+/// How a [`FakeBackend`] catches up at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CatchUpScript {
+    /// Follows its accounts' connections, which start `connected`: drained at once
+    /// unless something drops them.
+    #[default]
+    FollowConnection,
+    /// The live demo: connects when the core first asks, then follows the connection.
+    Demo,
+    /// Connects, then never finishes draining.
+    NeverDrains,
 }
 
 impl FakeBackend {
@@ -194,16 +216,76 @@ impl FakeBackend {
     /// The live demo: believable chats ending now, new messages every few seconds, and
     /// ticks and replies after you send.
     #[must_use]
+    ///
+    /// When the core first asks how far it has caught up (startup), it goes back to
+    /// `connecting` for [`DEMO_CONNECT_FOR`], then catches up with [`DEMO_BACKLOG`]
+    /// messages, then is `connected` (startup reaches `ready`). Used without a core, it
+    /// is simply connected.
     pub fn demo() -> Self {
         let now = wall_clock_ms();
         let fake = Self {
             live: true,
+            catch_up: CatchUpScript::Demo,
             ..Self::seeded(now)
         };
-        fake.schedule_next_incoming();
         let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        fake.schedule_next_incoming();
         fake.schedule(DEMO_DROP_EVERY, Pending::Drop { account });
         fake
+    }
+
+    /// The live demo, whose first connection fails, so that startup stops at `connect`
+    /// with a reason. Retry (`retry_startup`) then goes on as in [`FakeBackend::demo`].
+    #[must_use]
+    pub fn demo_connect_fails_once() -> Self {
+        let fake = Self::demo();
+        fake.connect_fails.set(true);
+        fake
+    }
+
+    /// A fake that connects, then never finishes draining its queue: startup must stay at
+    /// `drain_queue`, neither hang nor report ready.
+    #[must_use]
+    pub fn never_drains() -> Self {
+        Self {
+            catch_up: CatchUpScript::NeverDrains,
+            ..Self::default()
+        }
+    }
+
+    /// The demo's startup connection: `catching_up` after [`DEMO_CONNECT_FOR`], the
+    /// backlog, then `connected`.
+    fn start_demo_connection(&self) {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        // At once, so the core sees `connecting` before the update is pushed.
+        self.connection
+            .borrow_mut()
+            .insert(account.clone(), ConnectionState::Connecting);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Connection {
+                account: account.clone(),
+                state: ConnectionState::Connecting,
+            },
+        );
+        self.schedule_catch_up(&account, DEMO_CONNECT_FOR, DEMO_BACKLOG);
+    }
+
+    /// How far every account has caught up: the least caught-up one counts.
+    fn catch_up_stage(&self) -> CatchUp {
+        let connection = self.connection.borrow();
+        let stage = |state: &ConnectionState| match state {
+            ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
+            ConnectionState::CatchingUp => CatchUp::Draining,
+            ConnectionState::Connected => CatchUp::Drained,
+        };
+        if connection.values().any(|s| stage(s) == CatchUp::Connecting) {
+            CatchUp::Connecting
+        } else if connection.values().any(|s| stage(s) == CatchUp::Draining) {
+            CatchUp::Draining
+        } else {
+            CatchUp::Drained
+        }
     }
 
     /// Simulates a network drop on `account`: pushes `offline` now, `connecting` after
@@ -216,9 +298,17 @@ impl FakeBackend {
             state,
         };
         self.schedule(Duration::ZERO, state(ConnectionState::Offline));
-        let mut at = DROP_OFFLINE_FOR;
-        self.schedule(at, state(ConnectionState::Connecting));
-        at += DROP_CONNECTING_FOR;
+        self.schedule(DROP_OFFLINE_FOR, state(ConnectionState::Connecting));
+        self.schedule_catch_up(account, DROP_OFFLINE_FOR + DROP_CONNECTING_FOR, backlog);
+    }
+
+    /// Schedules `account`'s `catching_up` after `at`, then `backlog` messages that
+    /// "arrived while away", then `connected`.
+    fn schedule_catch_up(&self, account: &AccountId, mut at: Duration, backlog: usize) {
+        let state = |state| Pending::Connection {
+            account: account.clone(),
+            state,
+        };
         self.schedule(at, state(ConnectionState::CatchingUp));
         let chats = self.chats.borrow();
         let candidates: Vec<&FakeChat> = chats
@@ -838,6 +928,46 @@ impl Backend for FakeBackend {
             }
         }
         Ok(media.bytes(variant))
+    }
+
+    async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
+        self.check()?;
+        match self.catch_up {
+            CatchUpScript::NeverDrains => {
+                if seen == Some(CatchUp::Draining) {
+                    std::future::pending::<()>().await;
+                }
+                return Ok(match seen {
+                    None => CatchUp::Connecting,
+                    Some(_) => CatchUp::Draining,
+                });
+            }
+            CatchUpScript::Demo if !self.catch_up_started.get() && seen.is_none() => {
+                if self.connect_fails.replace(false) {
+                    return Err(BackendError::new(
+                        "could not reach Signal (the demo fails its first connection: press Retry)",
+                    ));
+                }
+                self.catch_up_started.set(true);
+                self.start_demo_connection();
+            }
+            CatchUpScript::Demo | CatchUpScript::FollowConnection => {}
+        }
+        // Cancellation safe: the connection only changes when a scheduled happening fires
+        // in `next_update`, which the core polls first; this just waits for that time.
+        loop {
+            let stage = self.catch_up_stage();
+            if Some(stage) != seen {
+                return Ok(stage);
+            }
+            let due = self.queue.borrow().front().map(|(at, _)| *at);
+            match due {
+                Some(at) if at > Instant::now() => tokio::time::sleep_until(at).await,
+                // Due now: let `next_update` fire it first.
+                Some(_) => tokio::task::yield_now().await,
+                None => std::future::pending::<()>().await,
+            }
+        }
     }
 
     async fn next_update(&self) -> Update {

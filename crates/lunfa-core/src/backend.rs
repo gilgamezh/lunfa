@@ -143,6 +143,18 @@ pub enum Update {
     },
 }
 
+/// How far a backend has caught up with Signal since it started: the startup steps
+/// `connect` and `drain_queue` (`SPEC.md`, Startup; #62).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatchUp {
+    /// Opening the connection.
+    Connecting,
+    /// Connected, receiving what was queued while Lunfa was closed.
+    Draining,
+    /// The queue is empty: what arrives now is new.
+    Drained,
+}
+
 /// Everything the core needs from a Signal implementation.
 ///
 /// Implementations may be `!Send`: presage's store is. The core owns its backend on one
@@ -255,6 +267,24 @@ pub trait Backend {
             "the {} backend cannot load attachments yet",
             self.name()
         )))
+    }
+
+    /// Where the backend is in catching up: at once when it differs from `seen` (always
+    /// for `None`), otherwise when it next changes. A backend with no account to connect
+    /// answers [`CatchUp::Drained`]. The core asks until it gets `Drained`, then never
+    /// again, so a reconnect later need not be reported here.
+    ///
+    /// **Must be cancellation safe,** like [`Backend::next_update`]. The default is a
+    /// backend with no network: drained from the start.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] when it cannot catch up without help (the device was unlinked,
+    /// the account does not load). Startup stops at its current step with this reason,
+    /// until the user retries.
+    async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
+        let _ = seen;
+        Ok(CatchUp::Drained)
     }
 
     /// An account's connection to Signal right now. Every change must also come out of

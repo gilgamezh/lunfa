@@ -54,8 +54,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::channel::oneshot;
 use lunfa_core::db::AppDb;
 use lunfa_core::{
-    AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, ConnectionState,
-    Message, MessageId, MessagePage, MessageStatus, Server, Update,
+    AccountId, AccountSummary, Backend, BackendError, CatchUp, ChatId, ChatSummary,
+    ConnectionState, Message, MessageId, MessagePage, MessageStatus, Server, Update,
 };
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
@@ -614,6 +614,33 @@ impl Backend for PresageBackend {
         // it, or a command arriving would lose it (cancellation safety).
         self.queue_mirror(mirror::Job::Update(update.clone()));
         update
+    }
+
+    /// Follows the receive loop's connection state: `connecting` (and `offline` between
+    /// attempts) is connecting, `catching_up` is draining, `connected` is drained. With
+    /// no account linked there is nothing to catch up with: drained. Cancellation safe:
+    /// it only reads a watch.
+    async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
+        let Some(live) = self.live().await? else {
+            return Ok(CatchUp::Drained);
+        };
+        let mut state = live.connection;
+        loop {
+            let now = match *state.borrow_and_update() {
+                ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
+                ConnectionState::CatchingUp => CatchUp::Draining,
+                ConnectionState::Connected => CatchUp::Drained,
+            };
+            if Some(now) != seen {
+                return Ok(now);
+            }
+            if state.changed().await.is_err() {
+                return Err(BackendError::new(
+                    "Lunfa stopped receiving from Signal: this device may have been unlinked. \
+                     Show log has the reason; link again to receive.",
+                ));
+            }
+        }
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {

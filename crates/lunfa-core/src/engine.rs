@@ -9,11 +9,13 @@ use tokio_util::sync::CancellationToken;
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS,
+    LOAD_MESSAGES_MAX, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS,
 };
-use crate::backend::{Backend, BackendError, BackendErrorKind, Update};
+use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::db::AppDb;
 use crate::error::CoreError;
@@ -74,11 +76,24 @@ pub async fn dispatch<B: Backend>(
             backend: backend.name().to_owned(),
             server: backend.server(),
         },
-        // Startup is a single step until presage lands: the backend exists, so we are ready.
-        Command::GetStartupState { request_id } => Event::StartupState {
-            request_id: Some(request_id),
-            state: StartupState::Ready,
-        },
+        // A running core answers these itself, from the startup it runs (keyring and
+        // database included). Alone, dispatch can only say where the backend is.
+        Command::GetStartupState { request_id } | Command::RetryStartup { request_id } => {
+            let mut progress = Progress::new();
+            progress.enter(StartupState::ShowCachedUi);
+            let stage = backend.catch_up(None).await;
+            progress.caught_up(stage);
+            progress.event(Some(request_id))
+        }
+        Command::GetLog { request_id, limit } => {
+            if limit == 0 || limit > LOG_LINES_MAX {
+                return invalid(request_id, format!("limit must be 1 to {LOG_LINES_MAX}"));
+            }
+            Event::Log {
+                request_id,
+                lines: crate::logging::recent_lines(usize::try_from(limit).unwrap_or(usize::MAX)),
+            }
+        }
         Command::GetConnectionState {
             request_id,
             account,
@@ -524,142 +539,252 @@ async fn run<B, F, S>(
         allowed_chats = allow.len(),
         "core started"
     );
-    let mut databases = match &plan {
-        Some(plan) => open_databases(&backend, plan, &events, &cancel).await,
-        None => Vec::new(),
-    };
-    for (account, db) in &databases {
-        backend.attach_app_db(account, db.clone());
-    }
+    let mut startup = Startup::new(plan);
+    startup.open_databases(&backend, &events, &cancel).await;
     if !cancel.is_cancelled() {
-        let mut opened = Opened {
-            plan: plan.as_ref(),
-            databases: &mut databases,
-        };
         run_commands(
             &backend,
             &allow,
+            &mut startup,
             &mut commands,
             &events,
             &cancel,
-            &mut opened,
         )
         .await;
     }
     // Open databases must be closed before the process exits (see `AppDb`).
-    for (_, db) in databases {
+    for (_, db) in startup.databases {
         db.close().await;
     }
     tracing::info!("core stopped");
 }
 
-/// Opens each account's app database, pushing the startup steps as they begin and an
-/// error for each account that fails. Returns the databases that opened, also when
-/// shutdown cuts it short, so they can be closed.
-async fn open_databases<B: Backend, S: SecretStore>(
-    backend: &B,
-    plan: &StartupPlan<S>,
-    events: &mpsc::Sender<Event>,
-    cancel: &CancellationToken,
-) -> Vec<(AccountId, AppDb)> {
-    // Steps are queued without waiting, like progress: the first event goes into an
-    // empty queue, and nothing else is sent before them.
-    let push = |event: Event| {
-        if events.try_send(event).is_err() {
-            tracing::warn!("dropped a startup event: the event queue is full or closed");
+/// Startup as the core runs it (`SPEC.md`, Startup; #29, #62).
+struct Startup<S> {
+    plan: Option<StartupPlan<S>>,
+    progress: Progress,
+    /// The app databases open so far, closed when the core stops.
+    databases: Vec<(AccountId, AppDb)>,
+}
+
+/// Where startup is: the step, since when, and why it stopped if it did.
+///
+/// It goes forward only, except that `keyring` and `open_database` repeat for each
+/// account; `ready` comes once per run. A failure holds it at its step until
+/// [`Progress::retry`].
+#[derive(Debug)]
+struct Progress {
+    state: StartupState,
+    /// The account `state` is about, during the database steps.
+    account: Option<AccountId>,
+    since: Instant,
+    failure: Option<StartupFailure>,
+    /// The backend's catch-up stage last seen; `None` asks for the current one.
+    seen: Option<CatchUp>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            state: StartupState::Starting,
+            account: None,
+            since: Instant::now(),
+            failure: None,
+            seen: None,
         }
-    };
-    let keyring = Event::StartupState {
-        request_id: None,
-        state: StartupState::Keyring,
-    };
-    let accounts = match backend.accounts().await {
-        // Nothing to open: straight to ready.
-        Ok(accounts) if accounts.is_empty() => return Vec::new(),
-        Ok(accounts) => accounts,
-        Err(err) => {
-            // The first event is always a startup state.
-            push(keyring);
-            push(startup_error(
-                ErrorCode::Backend,
-                format!("could not list the accounts: {err}"),
-            ));
-            return Vec::new();
+    }
+
+    fn event(&self, request_id: Option<RequestId>) -> Event {
+        Event::StartupState {
+            request_id,
+            state: self.state,
+            account: self.account.clone(),
+            elapsed_ms: u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX),
+            failure: self.failure.clone(),
         }
-    };
-    push(keyring);
-    let mut last = Some(StartupState::Keyring);
-    let mut databases = Vec::new();
-    for account in accounts {
-        let mut on_step = |state: StartupState| {
-            if last != Some(state) {
-                last = Some(state);
-                push(Event::StartupState {
-                    request_id: None,
-                    state,
-                });
+    }
+
+    /// Moves to `state`, about `account`. Returns whether that is a change.
+    fn enter_for(&mut self, state: StartupState, account: Option<&AccountId>) -> bool {
+        if self.state == state && self.account.as_ref() == account {
+            return false;
+        }
+        self.state = state;
+        self.account = account.cloned();
+        self.since = Instant::now();
+        true
+    }
+
+    /// Moves to `state`, about all of Lunfa. Returns whether that is a change.
+    fn enter(&mut self, state: StartupState) -> bool {
+        self.enter_for(state, None)
+    }
+
+    /// Moves to `state` if it is further on. Returns whether it moved.
+    fn advance(&mut self, state: StartupState) -> bool {
+        state > self.state && self.enter(state)
+    }
+
+    fn fail(&mut self, code: ErrorCode, account: Option<AccountId>, reason: String) {
+        tracing::warn!(
+            state = self.state.as_str(),
+            account = account.as_ref().map(AccountId::as_str),
+            reason,
+            "startup stopped"
+        );
+        self.failure = Some(StartupFailure {
+            code,
+            account,
+            reason,
+        });
+    }
+
+    /// Clears a failure so its step runs again. Returns whether there was one.
+    fn retry(&mut self) -> bool {
+        if self.failure.take().is_none() {
+            return false;
+        }
+        self.since = Instant::now();
+        self.seen = None;
+        true
+    }
+
+    /// Whether startup waits for the backend to catch up.
+    fn waits_on_backend(&self) -> bool {
+        self.failure.is_none()
+            && self.state >= StartupState::ShowCachedUi
+            && self.state < StartupState::Ready
+    }
+
+    /// Takes in the backend's answer to [`Backend::catch_up`]. Returns the event to push,
+    /// if any.
+    fn caught_up(&mut self, stage: Result<CatchUp, BackendError>) -> Option<Event> {
+        match stage {
+            Ok(stage) => {
+                self.seen = Some(stage);
+                let state = match stage {
+                    CatchUp::Connecting => StartupState::Connect,
+                    CatchUp::Draining => StartupState::DrainQueue,
+                    CatchUp::Drained => StartupState::Ready,
+                };
+                // A reconnect before ready (draining, then connecting again) changes
+                // nothing here: the connection state shows it (#63).
+                self.advance(state).then(|| self.event(None))
+            }
+            Err(err) => {
+                // Catching up failed before it started: a connection failure.
+                self.advance(StartupState::Connect);
+                self.fail(ErrorCode::Backend, None, err.message);
+                Some(self.event(None))
+            }
+        }
+    }
+}
+
+impl<S: SecretStore> Startup<S> {
+    fn new(plan: Option<StartupPlan<S>>) -> Self {
+        Self {
+            plan,
+            progress: Progress::new(),
+            databases: Vec::new(),
+        }
+    }
+
+    /// The keyring and database steps for each account whose database is not open yet,
+    /// then `show_cached_ui`. Pushes each step as it begins, and stops at the first
+    /// failure. Without a plan (the fake and demo backends) it goes straight to
+    /// `show_cached_ui`.
+    async fn open_databases<B: Backend>(
+        &mut self,
+        backend: &B,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) {
+        // Steps are queued without waiting, like progress: they are few, and the first
+        // goes into an empty queue.
+        let push = |event: Event| {
+            if events.try_send(event).is_err() {
+                tracing::warn!("dropped a startup event: the event queue is full or closed");
             }
         };
-        let opening = open_app_db(
-            &plan.store,
-            plan.server,
-            &plan.server_dir,
-            &account.id,
-            cancel,
-            &mut on_step,
-        );
-        // `open_app_db` watches `cancel` itself, so that a database half-way open is
-        // finished and closed rather than dropped.
-        match opening.await {
-            Ok(db) => databases.push((account.id.clone(), db)),
-            Err(OpenError::Cancelled) => break,
-            Err(err) => {
-                tracing::warn!(account = %account.id, error = %err, "the app database did not open");
-                let code = match err {
-                    OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
-                    _ => ErrorCode::Backend,
+        if let Some(plan) = &self.plan {
+            let accounts = match backend.accounts().await {
+                Ok(accounts) => accounts,
+                Err(err) => {
+                    self.progress.enter(StartupState::Keyring);
+                    self.progress.fail(
+                        ErrorCode::Backend,
+                        None,
+                        format!("could not list the accounts: {err}"),
+                    );
+                    push(self.progress.event(None));
+                    return;
+                }
+            };
+            for account in accounts {
+                if self.databases.iter().any(|(id, _)| *id == account.id) {
+                    continue;
+                }
+                let progress = &mut self.progress;
+                let id = &account.id;
+                let mut on_step = |state: StartupState| {
+                    if progress.enter_for(state, Some(id)) {
+                        push(progress.event(None));
+                    }
                 };
-                push(startup_error(
-                    code,
-                    format!(
-                        "account {}: the app database did not open: {err}",
-                        account.id
-                    ),
-                ));
+                let opening = open_app_db(
+                    &plan.store,
+                    plan.server,
+                    &plan.server_dir,
+                    &account.id,
+                    cancel,
+                    &mut on_step,
+                );
+                // `open_app_db` watches `cancel` itself, so that a database half-way open
+                // is finished and closed rather than dropped.
+                match opening.await {
+                    Ok(db) => {
+                        backend.attach_app_db(&account.id, db.clone());
+                        self.databases.push((account.id, db));
+                    }
+                    Err(OpenError::Cancelled) => return,
+                    Err(err) => {
+                        let code = match err {
+                            OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
+                            _ => ErrorCode::Backend,
+                        };
+                        self.progress.fail(
+                            code,
+                            Some(account.id),
+                            format!("the app database did not open: {err}"),
+                        );
+                        push(self.progress.event(None));
+                        return;
+                    }
+                }
             }
         }
-    }
-    databases
-}
-
-fn startup_error(code: ErrorCode, message: String) -> Event {
-    Event::Error {
-        request_id: None,
-        code,
-        message,
+        if self.progress.advance(StartupState::ShowCachedUi) {
+            push(self.progress.event(None));
+        }
     }
 }
 
-/// Reports ready, then answers commands and pushes updates until shutdown.
+/// Answers commands, pushes updates and follows the backend's catch-up until shutdown.
 async fn run_commands<B: Backend, S: SecretStore>(
     backend: &B,
     allow: &SendAllowList,
+    startup: &mut Startup<S>,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
-    opened: &mut Opened<'_, S>,
 ) {
-    let ready = Event::StartupState {
-        request_id: None,
-        state: StartupState::Ready,
-    };
-    if !send(events, cancel, ready).await {
-        return;
-    }
-
     loop {
-        // `recv`, `cancelled` and `next_update` are all cancellation safe (the last by
-        // the Backend contract). Commands come before updates.
+        let waits = startup.progress.waits_on_backend();
+        let seen = startup.progress.seen;
+        // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
+        // (the last two by the Backend contract). Commands come first, then updates, so
+        // the backlog is pushed before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -673,20 +798,47 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-        };
-        tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
-        // Progress must not wait on a slow reader inside the command, so it is queued
-        // without waiting; the queue holds EVENT_QUEUE events and progress is rare.
-        let mut progress = |event: Event| {
-            if events.try_send(event).is_err() {
-                tracing::warn!("dropped a progress event: the event queue is full or closed");
+            stage = backend.catch_up(seen), if waits => {
+                if let Some(event) = startup.progress.caught_up(stage)
+                    && !send(events, cancel, event).await
+                {
+                    break;
+                }
+                continue;
             }
         };
-        // A long command (link_device) still stops on shutdown.
-        let event = tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            event = dispatch(backend, allow, command, &mut progress) => event,
+        tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
+        let event = match command {
+            Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
+            Command::RetryStartup { request_id } => {
+                let retried = startup.progress.retry();
+                if !send(events, cancel, startup.progress.event(Some(request_id))).await {
+                    break;
+                }
+                if retried && startup.progress.state < StartupState::ShowCachedUi {
+                    // Not raced against `cancel`: it watches it itself (see above).
+                    startup.open_databases(backend, events, cancel).await;
+                }
+                continue;
+            }
+            command => {
+                // Progress must not wait on a slow reader inside the command, so it is
+                // queued without waiting; the queue holds EVENT_QUEUE events and progress
+                // is rare.
+                let mut progress = |event: Event| {
+                    if events.try_send(event).is_err() {
+                        tracing::warn!(
+                            "dropped a progress event: the event queue is full or closed"
+                        );
+                    }
+                };
+                // A long command (link_device) still stops on shutdown.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    event = dispatch(backend, allow, command, &mut progress) => event,
+                }
+            }
         };
         let linked = match &event {
             Event::Linked { account, .. } => Some(account.id.clone()),
@@ -696,20 +848,12 @@ async fn run_commands<B: Backend, S: SecretStore>(
             break;
         }
         if let Some(account) = linked {
-            opened.open_linked(backend, &account, events, cancel).await;
+            startup.open_linked(backend, &account, events, cancel).await;
         }
     }
 }
 
-/// The app databases the core has open, and how to open more.
-struct Opened<'a, S> {
-    /// How to open an app database; `None` runs without them (tests, the demo).
-    plan: Option<&'a StartupPlan<S>>,
-    /// Every open database, closed at shutdown.
-    databases: &'a mut Vec<(AccountId, AppDb)>,
-}
-
-impl<S: SecretStore> Opened<'_, S> {
+impl<S: SecretStore> Startup<S> {
     /// Opens a just-linked account's app database and hands it to the backend, so
     /// history that arrives with the link (Link & Sync) has somewhere to go. A failure is
     /// pushed as an error with no request id; the account stays linked.
@@ -720,7 +864,7 @@ impl<S: SecretStore> Opened<'_, S> {
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) {
-        let Some(plan) = self.plan else {
+        let Some(plan) = &self.plan else {
             return;
         };
         if self.databases.iter().any(|(open, _)| open == account) {
@@ -753,6 +897,14 @@ impl<S: SecretStore> Opened<'_, S> {
                 }
             }
         }
+    }
+}
+
+fn startup_error(code: ErrorCode, message: String) -> Event {
+    Event::Error {
+        request_id: None,
+        code,
+        message,
     }
 }
 

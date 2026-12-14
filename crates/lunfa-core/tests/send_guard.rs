@@ -191,7 +191,7 @@ fn backends_with_no_server_are_not_guarded() {
 fn the_core_thread_applies_its_list() {
     let allow = SendAllowList::parse("note-to-self").unwrap();
     let (core, mut events) = Core::spawn_with(allow, Recorder::default).unwrap();
-    let _startup = events.blocking_recv().unwrap();
+    wait_until_ready(&mut events);
     let sender = core.sender();
     sender.submit_blocking(send(1, "note-to-self")).unwrap();
     sender.submit_blocking(send(2, "aci:other")).unwrap();
@@ -212,7 +212,7 @@ fn the_core_thread_applies_its_list() {
 #[test]
 fn core_spawn_starts_with_an_empty_list() {
     let (core, mut events) = Core::spawn(Recorder::default).unwrap();
-    let _startup = events.blocking_recv().unwrap();
+    wait_until_ready(&mut events);
     core.sender()
         .submit_blocking(send(1, "note-to-self"))
         .unwrap();
@@ -224,4 +224,15 @@ fn core_spawn_starts_with_an_empty_list() {
         })
     ));
     core.shutdown().unwrap();
+}
+
+/// Reads the startup events up to `ready`, so the answers come next.
+fn wait_until_ready(events: &mut tokio::sync::mpsc::Receiver<Event>) {
+    while !matches!(
+        events.blocking_recv(),
+        Some(Event::StartupState {
+            state: lunfa_core::StartupState::Ready,
+            ..
+        }) | None
+    ) {}
 }

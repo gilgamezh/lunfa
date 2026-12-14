@@ -32,7 +32,8 @@ pub use api::{
 pub use backend::{AttachmentBytes, Backend, BackendError, BackendErrorKind, MessagePage, Update};
 pub use chat::{
     ATTACHMENT_DATA_MAX_BYTES, AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant,
-    ChatId, ChatKind, ChatSummary, InvalidId, Message, MessageId, MessageStatus, THUMBNAIL_MAX_PX,
+    ChatId, ChatKind, ChatSummary, InvalidId, Mention, Message, MessageExtras, MessageId,
+    MessageKind, MessageStatus, Quote, Reaction, THUMBNAIL_MAX_PX,
 };
 pub use engine::{CommandSender, Core, SubmitError, dispatch};
 pub use error::CoreError;

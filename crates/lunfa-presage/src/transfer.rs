@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use futures::AsyncReadExt as _;
 use lunfa_core::BackendError;
+use lunfa_core::db::AppDb;
 use presage::libsignal_service::configuration::{Endpoint, ServiceCredentials};
 use presage::libsignal_service::prelude::PushService;
 use presage::libsignal_service::protocol::Aci;
@@ -32,12 +33,14 @@ use presage::libsignal_service::utils::TryIntoE164 as _;
 use presage::proto::AttachmentPointer;
 use presage::proto::attachment_pointer::AttachmentIdentifier;
 use reqwest::{Method, StatusCode};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::Registered;
-use crate::archive::{self, ArchiveKeys, ArchiveSummary, MAX_ARCHIVE_BYTES};
+use crate::archive::{self, ArchiveError, ArchiveKeys, ArchiveSummary, MAX_ARCHIVE_BYTES};
+use crate::import::{self, ImportReport};
 
 /// The link capability that makes the phone offer history (Signal Desktop's
 /// `LinkedDeviceCapabilities.backup5`).
@@ -56,14 +59,20 @@ const POLL_FAST: Duration = Duration::from_secs(1);
 const POLL_PAUSE: Duration = Duration::from_secs(2);
 /// How long the download may take in all.
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How long a downloaded archive waits for the account's app database to open (the
+/// keyring may be asking the user to unlock it).
+const APP_DB_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Our user agent for these requests (`SPEC.md`, rules toward Signal).
 const USER_AGENT: &str = concat!("lunfa/", env!("CARGO_PKG_VERSION"));
 
 /// What came of asking the phone for message history while linking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryTransfer {
-    /// The archive arrived, authenticated and decrypted, and these are its counts. M0
-    /// imports nothing.
+    /// The archive arrived, authenticated and decrypted, and was imported into the app
+    /// database: the archive's counts, then what the import saved and skipped.
+    Imported(ArchiveSummary, ImportReport),
+    /// The archive arrived and decrypted, but the account's app database never opened
+    /// (the keyring refused, say), so nothing was imported. These are its counts.
     Read(ArchiveSummary),
     /// The phone sent no history key: the user chose not to transfer history, or the
     /// phone cannot.
@@ -152,7 +161,7 @@ impl Pending {
     ///
     /// On a network failure, a refused request, or an archive that fails to decrypt or
     /// parse.
-    pub(crate) async fn run(self) -> HistoryReport {
+    pub(crate) async fn run(self, mut app_db: watch::Receiver<Option<AppDb>>) -> HistoryReport {
         let Self { mut push, aci, key } = self;
         tracing::info!("waiting for the phone to upload the history archive");
         let (cdn, cdn_key) = match wait_for_archive(&push, Instant::now() + UPLOAD_WAIT).await? {
@@ -176,20 +185,44 @@ impl Pending {
             .map_err(|_| BackendError::new("downloading the history archive took too long"))??;
         let keys = ArchiveKeys::derive(&key, &aci, None);
         drop(key);
-        // Decrypting and decompressing a big archive is CPU work: keep it off the core.
-        let summary = tokio::task::spawn_blocking(move || archive::read(encrypted, &keys))
-            .await
-            .map_err(|_| BackendError::new("reading the history archive stopped unexpectedly"))?
-            .map_err(|err| {
-                BackendError::new(format!("could not read the history archive: {err}"))
-            })?;
+        let encrypted_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+        // Decrypting and counting a big archive is CPU work: keep it off the core.
+        let (compressed, mut summary) = tokio::task::spawn_blocking(move || {
+            let compressed = archive::decrypt(encrypted, &keys)?;
+            let summary = archive::summarize(&compressed)?;
+            Ok::<_, ArchiveError>((compressed, summary))
+        })
+        .await
+        .map_err(|_| BackendError::new("reading the history archive stopped unexpectedly"))?
+        .map_err(|err| BackendError::new(format!("could not read the history archive: {err}")))?;
+        summary.encrypted_bytes = encrypted_bytes;
         tracing::info!(
             bytes = summary.encrypted_bytes,
             chats = summary.chats,
             items = summary.items,
             "read the history archive"
         );
-        Ok(HistoryTransfer::Read(summary))
+        // The core opens the new account's database right after linking; it is usually
+        // open long before the phone has uploaded.
+        let db = match tokio::time::timeout(APP_DB_WAIT, app_db.wait_for(Option::is_some)).await {
+            Ok(Ok(db)) => db.clone(),
+            _ => None,
+        };
+        let Some(db) = db else {
+            tracing::warn!("the app database is not open: history read but not imported");
+            return Ok(HistoryTransfer::Read(summary));
+        };
+        // Decompresses again as it imports: the plain archive is never held whole.
+        let report = import::import(&compressed, aci, &db)
+            .await
+            .map_err(|err| BackendError::new(format!("could not import the history: {err}")))?;
+        tracing::info!(
+            chats = report.chats,
+            inserted = report.messages_inserted,
+            merged = report.messages_merged,
+            "imported the history archive"
+        );
+        Ok(HistoryTransfer::Imported(summary, report))
     }
 }
 

@@ -26,25 +26,19 @@
 //!   patch (`SPEC.md`, D2).
 //! - Link & Sync (`src/transfer.rs`, `src/archive.rs`): with
 //!   [`PresageBackend::with_history_transfer`], linking asks the phone for message
-//!   history, then downloads, decrypts and counts the archive. Nothing is imported yet:
-//!   where history lives is open (`research/link-and-sync.md`).
+//!   history, then downloads and decrypts the archive and imports it into the account's
+//!   app database (D5).
 
 mod archive;
 mod convert;
 mod history;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the importer runs at link time from #31's next slice; tested on its own until then"
-    )
-)]
 mod import;
 mod marks;
 mod receive;
 mod transfer;
 
 pub use archive::{ArchiveError, ArchiveSummary};
+pub use import::ImportReport;
 pub use marks::MARKS_FILE;
 pub use transfer::{HistoryReport, HistoryTransfer};
 
@@ -53,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
+use lunfa_core::db::AppDb;
 use lunfa_core::{
     AccountId, AccountSummary, Backend, BackendError, ChatId, ChatSummary, ConnectionState,
     Message, MessageId, MessagePage, MessageStatus, Server, Update,
@@ -111,6 +106,9 @@ pub struct PresageBackend {
     history: Option<std::sync::mpsc::Sender<HistoryReport>>,
     /// The running transfer, stopped if the backend goes away first.
     transfer: RefCell<Option<Transfer>>,
+    /// The account's app database, once the core opens it ([`Backend::attach_app_db`]).
+    /// A watch, so a transfer that started first can wait for it.
+    app_db: watch::Sender<Option<AppDb>>,
 }
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
@@ -174,14 +172,15 @@ impl PresageBackend {
             updates_rx: Mutex::new(updates_rx),
             history: None,
             transfer: RefCell::new(None),
+            app_db: watch::Sender::new(None),
         }
     }
 
     /// Makes [`Backend::link_device`] ask the phone for message history (Link & Sync).
     ///
     /// Once linked, the backend waits for the phone's archive, downloads it, decrypts
-    /// it and reads it on the core's `LocalSet`, then sends one [`HistoryReport`] to
-    /// `report`: counts only, nothing is imported yet (M0). The account is linked
+    /// it and imports it into the account's app database on the core's `LocalSet`, then
+    /// sends one [`HistoryReport`] to `report`: counts only. The account is linked
     /// whatever the transfer's outcome. Keep the core running until the report
     /// arrives: stopping it stops the transfer.
     #[must_use]
@@ -205,8 +204,9 @@ impl PresageBackend {
                 return;
             }
         };
+        let app_db = self.app_db.subscribe();
         let task = tokio::task::spawn_local(async move {
-            send_report(&report, pending.run().await);
+            send_report(&report, pending.run(app_db).await);
         });
         *self.transfer.borrow_mut() = Some(Transfer(task));
     }
@@ -571,6 +571,13 @@ impl Backend for PresageBackend {
             Some(update) => update,
             // Never: this backend holds a sender. Nothing more will come.
             None => std::future::pending().await,
+        }
+    }
+
+    fn attach_app_db(&self, account: &AccountId, db: AppDb) {
+        // One account per server until #27.
+        if Self::account().is_ok_and(|slot| &slot == account) {
+            self.app_db.send_replace(Some(db));
         }
     }
 }

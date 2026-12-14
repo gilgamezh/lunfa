@@ -18,7 +18,7 @@ use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
-use crate::ids::RequestId;
+use crate::ids::{AccountId, RequestId};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 
@@ -523,15 +523,30 @@ async fn run<B, F, S>(
         allowed_chats = allow.len(),
         "core started"
     );
-    let databases = match &plan {
+    let mut databases = match &plan {
         Some(plan) => open_databases(&backend, plan, &events, &cancel).await,
         None => Vec::new(),
     };
+    for (account, db) in &databases {
+        backend.attach_app_db(account, db.clone());
+    }
     if !cancel.is_cancelled() {
-        run_commands(&backend, &allow, &mut commands, &events, &cancel).await;
+        let mut opened = Opened {
+            plan: plan.as_ref(),
+            databases: &mut databases,
+        };
+        run_commands(
+            &backend,
+            &allow,
+            &mut commands,
+            &events,
+            &cancel,
+            &mut opened,
+        )
+        .await;
     }
     // Open databases must be closed before the process exits (see `AppDb`).
-    for db in databases {
+    for (_, db) in databases {
         db.close().await;
     }
     tracing::info!("core stopped");
@@ -545,7 +560,7 @@ async fn open_databases<B: Backend, S: SecretStore>(
     plan: &StartupPlan<S>,
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
-) -> Vec<AppDb> {
+) -> Vec<(AccountId, AppDb)> {
     // Steps are queued without waiting, like progress: the first event goes into an
     // empty queue, and nothing else is sent before them.
     let push = |event: Event| {
@@ -595,7 +610,7 @@ async fn open_databases<B: Backend, S: SecretStore>(
         // `open_app_db` watches `cancel` itself, so that a database half-way open is
         // finished and closed rather than dropped.
         match opening.await {
-            Ok(db) => databases.push(db),
+            Ok(db) => databases.push((account.id.clone(), db)),
             Err(OpenError::Cancelled) => break,
             Err(err) => {
                 tracing::warn!(account = %account.id, error = %err, "the app database did not open");
@@ -625,12 +640,13 @@ fn startup_error(code: ErrorCode, message: String) -> Event {
 }
 
 /// Reports ready, then answers commands and pushes updates until shutdown.
-async fn run_commands<B: Backend>(
+async fn run_commands<B: Backend, S: SecretStore>(
     backend: &B,
     allow: &SendAllowList,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
+    opened: &mut Opened<'_, S>,
 ) {
     let ready = Event::StartupState {
         request_id: None,
@@ -671,8 +687,70 @@ async fn run_commands<B: Backend>(
             () = cancel.cancelled() => break,
             event = dispatch(backend, allow, command, &mut progress) => event,
         };
+        let linked = match &event {
+            Event::Linked { account, .. } => Some(account.id.clone()),
+            _ => None,
+        };
         if !send(events, cancel, event).await {
             break;
+        }
+        if let Some(account) = linked {
+            opened.open_linked(backend, &account, events, cancel).await;
+        }
+    }
+}
+
+/// The app databases the core has open, and how to open more.
+struct Opened<'a, S> {
+    /// How to open an app database; `None` runs without them (tests, the demo).
+    plan: Option<&'a StartupPlan<S>>,
+    /// Every open database, closed at shutdown.
+    databases: &'a mut Vec<(AccountId, AppDb)>,
+}
+
+impl<S: SecretStore> Opened<'_, S> {
+    /// Opens a just-linked account's app database and hands it to the backend, so
+    /// history that arrives with the link (Link & Sync) has somewhere to go. A failure is
+    /// pushed as an error with no request id; the account stays linked.
+    async fn open_linked<B: Backend>(
+        &mut self,
+        backend: &B,
+        account: &AccountId,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) {
+        let Some(plan) = self.plan else {
+            return;
+        };
+        if self.databases.iter().any(|(open, _)| open == account) {
+            return;
+        }
+        // Startup steps were reported at startup; this is not a startup.
+        let mut no_steps = |_| {};
+        let opening = open_app_db(
+            &plan.store,
+            plan.server,
+            &plan.server_dir,
+            account,
+            cancel,
+            &mut no_steps,
+        );
+        match opening.await {
+            Ok(db) => {
+                backend.attach_app_db(account, db.clone());
+                self.databases.push((account.clone(), db));
+            }
+            Err(OpenError::Cancelled) => {}
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "the new account's app database did not open");
+                let event = startup_error(
+                    ErrorCode::Backend,
+                    format!("account {account}: the app database did not open: {err}"),
+                );
+                if events.try_send(event).is_err() {
+                    tracing::warn!("dropped an error event: the event queue is full or closed");
+                }
+            }
         }
     }
 }

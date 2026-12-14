@@ -14,7 +14,7 @@ use lunfa_core::{
     AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
     RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState, registry,
 };
-use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, PresageBackend};
+use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, ImportReport, PresageBackend};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -354,9 +354,17 @@ fn link(
 /// Prints how a history transfer ended: counts only, never content.
 fn print_history(out: &mut impl Write, report: HistoryReport) -> Result<()> {
     match report {
-        Ok(HistoryTransfer::Read(summary)) => {
-            write_summary(out, &summary)?;
+        Ok(HistoryTransfer::Imported(summary, imported)) => {
+            write_summary(out, &summary, "imported")?;
+            write_import(out, &imported)?;
             Ok(())
+        }
+        Ok(HistoryTransfer::Read(summary)) => {
+            write_summary(out, &summary, "nothing imported")?;
+            bail!(
+                "history: the app database did not open, so nothing was imported; the \
+                 account stays linked, and getting the history means linking again"
+            )
         }
         Ok(HistoryTransfer::NotOffered) => {
             writeln!(
@@ -386,20 +394,33 @@ fn print_history(out: &mut impl Write, report: HistoryReport) -> Result<()> {
 }
 
 /// The archive's counts, one kind of count per line.
-fn write_summary(out: &mut impl Write, summary: &ArchiveSummary) -> Result<()> {
-    fn kinds(map: &std::collections::BTreeMap<&'static str, u64>) -> String {
-        if map.is_empty() {
-            return "none".to_owned();
-        }
-        map.iter()
-            .map(|(kind, count)| format!("{kind} {count}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+/// Counts by kind, as `kind n, kind n`, or `none`.
+fn kinds(map: &std::collections::BTreeMap<&'static str, u64>) -> String {
+    if map.is_empty() {
+        return "none".to_owned();
     }
+    map.iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What an import saved and skipped: counts only.
+fn write_import(out: &mut impl Write, imported: &ImportReport) -> Result<()> {
     writeln!(
         out,
-        "history: read the archive ({} bytes, Backups.proto version {}); nothing imported \
-         yet",
+        "imported: {} chats, {} new messages, {} already here, {} reactions",
+        imported.chats, imported.messages_inserted, imported.messages_merged, imported.reactions
+    )?;
+    writeln!(out, "  skipped: {}", kinds(&imported.skipped))?;
+    Ok(())
+}
+
+/// The archive's counts; `outcome` says what became of it.
+fn write_summary(out: &mut impl Write, summary: &ArchiveSummary, outcome: &str) -> Result<()> {
+    writeln!(
+        out,
+        "history: read the archive ({} bytes, Backups.proto version {}); {outcome}",
         summary.encrypted_bytes, summary.version
     )?;
     writeln!(
@@ -741,24 +762,42 @@ mod tests {
             edited: 1,
             orphan_items: 0,
         };
-        let (ok, out) = printed(Ok(HistoryTransfer::Read(summary)));
+        let imported = ImportReport {
+            chats: 2,
+            messages_inserted: 3,
+            messages_merged: 1,
+            reactions: 2,
+            skipped: BTreeMap::from([("disappearing", 1)]),
+        };
+        let (ok, out) = printed(Ok(HistoryTransfer::Imported(summary, imported)));
         assert!(ok);
         assert_eq!(
             out,
-            "history: read the archive (4096 bytes, Backups.proto version 1); nothing \
-             imported yet\n  \
+            "history: read the archive (4096 bytes, Backups.proto version 1); imported\n  \
              chats: 2 (1 with items)\n  \
              messages: 4 (chat items 5, edited 1, without a chat 0)\n  \
              item kinds: standard_message 4, update_message 1\n  \
              directions: incoming 3, outgoing 2\n  \
              recipients: contact 1, self 1\n  \
-             frames: account 1, chat 2, chat_item 5\n"
+             frames: account 1, chat 2, chat_item 5\n\
+             imported: 2 chats, 3 new messages, 1 already here, 2 reactions\n  \
+             skipped: disappearing 1\n"
         );
     }
 
     #[test]
-    fn an_empty_archive_says_none() {
+    fn an_archive_with_no_database_to_go_to_is_a_failure() {
         let (ok, out) = printed(Ok(HistoryTransfer::Read(ArchiveSummary::default())));
+        assert!(!ok);
+        assert!(out.contains("nothing imported"), "{out}");
+    }
+
+    #[test]
+    fn an_empty_archive_says_none() {
+        let (ok, out) = printed(Ok(HistoryTransfer::Imported(
+            ArchiveSummary::default(),
+            ImportReport::default(),
+        )));
         assert!(ok);
         assert!(out.contains("item kinds: none"), "{out}");
     }

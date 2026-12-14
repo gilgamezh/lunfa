@@ -6,6 +6,7 @@
 
 use crate::api::{AccountSummary, ConnectionState};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
+use crate::db::AppDb;
 use crate::ids::AccountId;
 use crate::server::Server;
 
@@ -273,5 +274,13 @@ pub trait Backend {
     /// The default never returns: a backend with nothing to push.
     async fn next_update(&self) -> Update {
         std::future::pending().await
+    }
+
+    /// Hands the backend `account`'s open app database, once the core has opened it: at
+    /// startup, and right after linking. The core still owns it and closes it at
+    /// shutdown; a clone shares the same connection. The default ignores it: a backend
+    /// that keeps nothing on disk.
+    fn attach_app_db(&self, account: &AccountId, db: AppDb) {
+        let _ = (account, db);
     }
 }

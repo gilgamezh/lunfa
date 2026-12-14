@@ -27,6 +27,49 @@ Rectangle {
     signal loadOlderRequested()
     signal loadLatestRequested()
     signal draftEdited(string text, int cursor)
+    // Where the view is scrolled to (#41): the message at its bottom edge and how far
+    // below that edge its bottom is; "" when at the bottom.
+    signal scrollAnchorChanged(string key, real offset)
+
+    // Back to where this chat was left: row `index` (newest is 0) with its bottom `offset`
+    // pixels below the view's bottom edge (hub.rs, scrollRestore). After the rows are in.
+    function restoreScroll(index, offset) {
+        timeline.pendingRestore = { index: index, offset: offset }
+        timeline.stick = false
+        Qt.callLater(timeline.applyRestore)
+    }
+
+    // Reports the place a moment after scrolling stops.
+    Timer {
+        id: anchorTimer
+        interval: 250
+        onTriggered: {
+            if (!pane.open || timeline.count === 0)
+                return
+            if (timeline.atYEnd && pane.atLatest) {
+                pane.scrollAnchorChanged("", 0)
+                return
+            }
+            const bottom = timeline.contentY + timeline.height - 1
+            const index = timeline.indexAt(timeline.width / 2, bottom)
+            const item = index >= 0 ? timeline.itemAtIndex(index) : null
+            if (item === null)
+                return
+            pane.scrollAnchorChanged(item.key, item.y + item.height - (timeline.contentY + timeline.height))
+        }
+    }
+
+    // Where a screenshot check scrolled to: the key of the message at the bottom edge.
+    function bottomKey() {
+        const index = timeline.indexAt(timeline.width / 2, timeline.contentY + timeline.height - 1)
+        const item = index >= 0 ? timeline.itemAtIndex(index) : null
+        return item === null ? "" : item.key
+    }
+    // Screenshot checks: scroll so row `index` is in view.
+    function scrollToRow(index) {
+        timeline.stick = false
+        timeline.positionViewAtIndex(index, ListView.Center)
+    }
 
     // Shows the open chat's saved draft (hub.rs, draftRestored).
     function restoreDraft(text, cursor) { composer.restore(text, cursor) }
@@ -171,6 +214,7 @@ Rectangle {
         onContentYChanged: {
             stick = atYEnd
             Qt.callLater(maybeLoadOlder)
+            anchorTimer.restart()
         }
         // Deferred: a scroll can change contentHeight (new delegates) before contentY's
         // handler has cleared `stick`.
@@ -181,7 +225,27 @@ Rectangle {
         onContentHeightChanged: Qt.callLater(keepAtBottom)
         // The composer growing a line, or the error bar showing, makes the view shorter.
         onHeightChanged: Qt.callLater(keepAtBottom)
-        onCountChanged: Qt.callLater(maybeLoadOlder)
+        onCountChanged: {
+            Qt.callLater(maybeLoadOlder)
+            Qt.callLater(applyRestore)
+        }
+
+        // A place to go back to (restoreScroll), applied once its row is in the model:
+        // the hub's signal can arrive before the rows do.
+        property var pendingRestore: null
+        function applyRestore() {
+            const place = pendingRestore
+            if (place === null || place.index >= count)
+                return
+            pendingRestore = null
+            stick = false
+            positionViewAtIndex(place.index, ListView.Contain)
+            const item = itemAtIndex(place.index)
+            if (item === null)
+                return
+            contentY = item.y + item.height - height - place.offset
+            returnToBounds()
+        }
         onAtYEndChanged: {
             if (atYEnd && !pane.atLatest)
                 pane.loadLatestRequested()
@@ -340,6 +404,7 @@ Rectangle {
         errorTimer.stop()
         errorBar.message = ""
         timeline.stick = true
+        timeline.pendingRestore = null
         composer.clear()
         if (pane.open)
             composer.focusField()

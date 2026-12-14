@@ -492,7 +492,8 @@ impl Timeline {
             .collect()
     }
 
-    fn position(&self, id: &MessageId) -> Option<usize> {
+    /// The row of message `id`, if it is in the window.
+    pub(crate) fn position(&self, id: &MessageId) -> Option<usize> {
         self.entries.iter().position(|e| &e.message.id == id)
     }
 

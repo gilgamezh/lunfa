@@ -47,8 +47,13 @@ pub(crate) const ACTIONS: &[Action] = &[
         keys: &["Ctrl+Shift+Tab", "Ctrl+Backtab"],
     },
     Action {
+        id: "search",
+        label: "Search chats (or just start typing)",
+        keys: &["Ctrl+F", "Ctrl+K"],
+    },
+    Action {
         id: "close",
-        label: "Close one layer: this list, an error, then the chat",
+        label: "Close one layer: this list, an error, the search, then the chat",
         keys: &["Esc"],
     },
     Action {

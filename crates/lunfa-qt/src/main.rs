@@ -77,6 +77,13 @@ struct Args {
     /// With --screenshot: open the keyboard cheat sheet for the picture (`make smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
+    /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
+    /// unless the chat opens where it was left (`make smoke`, #41).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_scroll_check: bool,
+    /// With --screenshot: type this into the chat search first (`make smoke`, #41).
+    #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
+    screenshot_search: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -391,6 +398,9 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
     app.set_initial_property("screenshotShortcuts", &args.screenshot_shortcuts);
+    app.set_initial_property("screenshotScrollCheck", &args.screenshot_scroll_check);
+    let search = args.screenshot_search.as_deref().unwrap_or_default();
+    app.set_initial_property("screenshotSearch", &QString::from(search));
     load_main_qml(&mut app)?;
 
     let code = app.run();

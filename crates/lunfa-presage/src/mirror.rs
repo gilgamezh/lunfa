@@ -66,14 +66,34 @@ pub(crate) async fn run(
         }
         Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
     }
+    // Group messages that came before their group's chat row (the receive path pushes
+    // the message first), saved once the row arrives.
+    let mut waiting: Vec<Message> = Vec::new();
     while let Some(job) = jobs.recv().await {
-        let saved = match &job {
+        let saved = match job {
             Job::Update(
                 Update::MessageAdded { message, .. } | Update::MessageUpdated { message, .. },
             )
-            | Job::Sent(message) => self::message(&db, live.store(), live.me, message).await,
+            | Job::Sent(message) => {
+                match self::message(&db, live.store(), live.me, &message).await {
+                    Ok(false) => {
+                        waiting.push(message);
+                        Ok(())
+                    }
+                    other => other.map(|_| ()),
+                }
+            }
             Job::Update(Update::ChatUpdated { chat, .. }) => {
-                self::chat(&db, &live.marks, chat).await
+                let saved = self::chat(&db, &live.marks, &chat).await;
+                let (ready, still): (Vec<_>, Vec<_>) =
+                    waiting.drain(..).partition(|m| m.chat == chat.id);
+                waiting = still;
+                for message in ready {
+                    if let Err(err) = save_message(&db, live.me, &message).await {
+                        tracing::warn!(error = %err, "could not save a message to the app database");
+                    }
+                }
+                saved
             }
         };
         if let Err(err) = saved {
@@ -142,7 +162,8 @@ pub(crate) async fn backfill(
 
 /// Saves a message the backend just produced (received, or sent from here). Its author
 /// is read from its id ([`convert::message_id`]). Its chat is saved first, so the
-/// database never holds a message without one.
+/// database never holds a message without one. Returns false, saving nothing, for a
+/// group message whose group isn't saved yet: the caller keeps it for the chat row.
 ///
 /// # Errors
 ///
@@ -152,9 +173,9 @@ pub(crate) async fn message(
     store: &SqliteStore,
     me: Aci,
     message: &Message,
-) -> Result<(), BackendError> {
+) -> Result<bool, BackendError> {
     let Some(target) = convert::parse_chat(&message.chat) else {
-        return Ok(());
+        return Ok(true);
     };
     let chat = match target {
         convert::Target::NoteToSelf => Chat::NoteToSelf,
@@ -163,14 +184,15 @@ pub(crate) async fn message(
         // update that follows every received message saves the group first.
         convert::Target::Group(_) => {
             if !chat_saved(db, message).await {
-                return Ok(());
+                return Ok(false);
             }
             save_message(db, me, message).await?;
-            return Ok(());
+            return Ok(true);
         }
     };
     save_chat(db, store, &chat).await?;
-    save_message(db, me, message).await
+    save_message(db, me, message).await?;
+    Ok(true)
 }
 
 /// Saves a chat-list row the backend just produced: its title, and its read mark.

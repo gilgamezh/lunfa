@@ -349,10 +349,10 @@ impl FakeBackend {
         for (n, progress) in (0_u64..).zip(steps) {
             self.schedule(
                 HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX),
-                Pending::Ready(Update::HistoryImport {
+                Pending::Ready(Box::new(Update::HistoryImport {
                     account: account.clone(),
                     progress,
-                }),
+                })),
             );
         }
     }

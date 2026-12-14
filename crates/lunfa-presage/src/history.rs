@@ -234,7 +234,7 @@ pub(crate) async fn newest_texts(
 pub(crate) struct Names(HashMap<ServiceId, String>);
 
 impl Names {
-    async fn of(&mut self, store: &SqliteStore, person: &ServiceId) -> String {
+    pub(crate) async fn of(&mut self, store: &SqliteStore, person: &ServiceId) -> String {
         if let Some(name) = self.0.get(person) {
             return name.clone();
         }

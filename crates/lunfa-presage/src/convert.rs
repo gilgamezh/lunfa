@@ -224,6 +224,12 @@ pub(crate) fn message_time(id: &MessageId) -> Option<u64> {
     time.parse().ok()
 }
 
+/// The author in a message id made by [`message_id`].
+pub(crate) fn message_author(id: &MessageId) -> Option<ServiceId> {
+    let (_time, author) = id.as_str().split_once(':')?;
+    ServiceId::parse_from_service_id_string(author)
+}
+
 /// The key presage's store files a content under: its envelope timestamp, in ms.
 pub(crate) fn store_time(content: &Content) -> Option<u64> {
     u64::try_from(content.metadata.client_timestamp.timestamp_millis()).ok()

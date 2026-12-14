@@ -1,0 +1,506 @@
+//! Keeps the app database in step with what the presage backend sees (M1, #30): texts
+//! already in presage's store, texts as they arrive, our sends and read marks. Once the
+//! database holds everything, the chat list and timeline read from it alone.
+//!
+//! - **Backfill** ([`backfill`]) copies presage's store into the database, newest first,
+//!   The first run copies everything (a marker file records that it finished); later
+//!   runs stop in each chat at the first page that was all there already.
+//! - **Live** ([`message`], [`chat`], [`read_mark`]) saves each update as the backend
+//!   produces it.
+//!
+//! Every write merges ([`AppDb::save_message`]), so running any of these twice is
+//! harmless, and a failure is logged, never shown: presage's store still has the data,
+//! and the next backfill copies what was missed.
+
+use lunfa_core::db::{AppDb, NewChat, NewMessage, RecipientId, Saved};
+use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus, Update};
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage_store_sqlite::SqliteStore;
+use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
+
+use crate::Handle;
+use crate::convert::{self, Chat, Text};
+use crate::history;
+use crate::marks::Marks;
+
+/// Work for the mirror task, queued by the backend without waiting.
+#[derive(Debug)]
+pub(crate) enum Job {
+    /// An update the backend pushed to the core.
+    Update(Update),
+    /// A message we just sent (it reaches the core as a command's answer, not an update).
+    Sent(Message),
+}
+
+/// The mirror task: copies presage's store (all of it until `marker` exists, then only
+/// what's new), then saves each queued job in order. Failures are logged: presage's
+/// store keeps the data, and the next startup's backfill copies what was missed.
+pub(crate) async fn run(
+    live: Handle,
+    db: AppDb,
+    marker: PathBuf,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+) {
+    let full = !marker.exists();
+    match backfill(
+        live.store(),
+        &live.store_path,
+        live.me,
+        &live.marks,
+        &db,
+        full,
+    )
+    .await
+    {
+        Ok(done) => {
+            tracing::info!(
+                chats = done.chats,
+                inserted = done.inserted,
+                full,
+                "app database caught up with presage's store"
+            );
+            if full && let Err(err) = std::fs::write(&marker, b"") {
+                tracing::warn!(error = %err, "could not record the finished backfill");
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
+    }
+    while let Some(job) = jobs.recv().await {
+        let saved = match &job {
+            Job::Update(
+                Update::MessageAdded { message, .. } | Update::MessageUpdated { message, .. },
+            )
+            | Job::Sent(message) => self::message(&db, live.store(), live.me, message).await,
+            Job::Update(Update::ChatUpdated { chat, .. }) => {
+                self::chat(&db, &live.marks, chat).await
+            }
+        };
+        if let Err(err) = saved {
+            tracing::warn!(error = %err, "could not save an update to the app database");
+        }
+    }
+}
+
+/// Texts read from presage's store per step of the backfill.
+const BACKFILL_PAGE: usize = 200;
+
+/// What a backfill copied. Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Backfilled {
+    pub(crate) chats: u64,
+    pub(crate) inserted: u64,
+}
+
+/// Copies presage's store into `db`, newest first. With `full`, every message; without,
+/// each chat stops at the first page the database already had. Read marks come from
+/// `marks`.
+///
+/// # Errors
+///
+/// [`BackendError`] if presage's store or the database cannot be read or written. What
+/// was copied before stays.
+pub(crate) async fn backfill(
+    store: &SqliteStore,
+    store_path: &Path,
+    me: Aci,
+    marks: &Marks,
+    db: &AppDb,
+    full: bool,
+) -> Result<Backfilled, BackendError> {
+    let mut done = Backfilled::default();
+    let mut names = history::Names::default();
+    for thread in history::threads(store_path).await? {
+        let chat = convert::chat_of_thread(&thread, me);
+        let Some(chat_id) = chat.id() else { continue };
+        save_chat(db, store, &chat).await?;
+        done.chats = done.chats.saturating_add(1);
+        let mut before = None;
+        loop {
+            let (texts, has_more) =
+                history::texts_before(store, &thread, me, before, BACKFILL_PAGE).await?;
+            let mut inserted = 0_u64;
+            for text in texts.iter().rev() {
+                if save_text(db, store, &mut names, text).await? == Some(Saved::Inserted) {
+                    inserted = inserted.saturating_add(1);
+                }
+            }
+            done.inserted = done.inserted.saturating_add(inserted);
+            // A page that was all there already: older ones are too.
+            if !has_more || (inserted == 0 && !full) {
+                break;
+            }
+            before = texts.first().map(|t| t.sent_at_ms);
+        }
+        let mark = marks.get(&chat_id).await?;
+        if mark > 0 {
+            db.mark_read(&chat_id, mark).await.map_err(db_failed)?;
+        }
+    }
+    Ok(done)
+}
+
+/// Saves a message the backend just produced (received, or sent from here). Its author
+/// is read from its id ([`convert::message_id`]). Its chat is saved first, so the
+/// database never holds a message without one.
+///
+/// # Errors
+///
+/// [`BackendError`] if the database refuses the write.
+pub(crate) async fn message(
+    db: &AppDb,
+    store: &SqliteStore,
+    me: Aci,
+    message: &Message,
+) -> Result<(), BackendError> {
+    let Some(target) = convert::parse_chat(&message.chat) else {
+        return Ok(());
+    };
+    let chat = match target {
+        convert::Target::NoteToSelf => Chat::NoteToSelf,
+        convert::Target::Direct(person) => Chat::Direct(person),
+        // Group chats need the master key, which the id doesn't carry; the chat-list
+        // update that follows every received message saves the group first.
+        convert::Target::Group(_) => {
+            if !chat_saved(db, message).await {
+                return Ok(());
+            }
+            save_message(db, me, message).await?;
+            return Ok(());
+        }
+    };
+    save_chat(db, store, &chat).await?;
+    save_message(db, me, message).await
+}
+
+/// Saves a chat-list row the backend just produced: its title, and its read mark.
+///
+/// # Errors
+///
+/// [`BackendError`] if the database or the marks cannot be read or written.
+pub(crate) async fn chat(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), BackendError> {
+    db.save_chat(&NewChat {
+        id: row.id.clone(),
+        kind: row.kind,
+        title: row.title.clone(),
+    })
+    .await
+    .map_err(db_failed)?;
+    read_mark(db, marks, row).await
+}
+
+/// Moves a chat's read mark in the database up to the backend's.
+async fn read_mark(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), BackendError> {
+    let mark = marks.get(&row.id).await?;
+    if mark > 0 {
+        db.mark_read(&row.id, mark).await.map_err(db_failed)?;
+    }
+    Ok(())
+}
+
+async fn save_chat(db: &AppDb, store: &SqliteStore, chat: &Chat) -> Result<(), BackendError> {
+    let Some(id) = chat.id() else { return Ok(()) };
+    db.save_chat(&NewChat {
+        id,
+        kind: chat.kind(),
+        title: history::chat_title(store, chat).await,
+    })
+    .await
+    .map_err(db_failed)
+}
+
+/// Whether a message's chat is in the database already.
+async fn chat_saved(db: &AppDb, message: &Message) -> bool {
+    db.messages(&message.chat, None, 1).await.is_ok()
+}
+
+async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), BackendError> {
+    let author = if message.from_me {
+        Some(ServiceId::from(me))
+    } else {
+        convert::message_author(&message.id)
+    };
+    let Some(author) = author else {
+        tracing::warn!("skipped saving a message whose author is not in its id (a bug)");
+        return Ok(());
+    };
+    let Some(author_id) = recipient_id(author) else {
+        return Ok(());
+    };
+    if let Some(name) = &message.sender_name {
+        db.save_recipient(&author_id, name)
+            .await
+            .map_err(db_failed)?;
+    }
+    let saved = db
+        .save_message(&NewMessage {
+            id: message.id.clone(),
+            chat: message.chat.clone(),
+            author: author_id,
+            from_me: message.from_me,
+            sent_at_ms: message.sent_at_ms,
+            received_at_ms: now_or(message.sent_at_ms),
+            body: Some(message.text.clone()).filter(|t| !t.is_empty()),
+            status: message.status.filter(|_| message.from_me),
+            attachments: Vec::new(),
+        })
+        .await
+        .map_err(db_failed)?;
+    // A newer status for a message already there (a receipt).
+    if saved == Saved::Merged
+        && let Some(status) = message.status.filter(|_| message.from_me)
+    {
+        db.set_status(&message.id, status)
+            .await
+            .map_err(db_failed)?;
+    }
+    Ok(())
+}
+
+/// Saves a text read from presage's store. `None` if its ids can't be built (a bug).
+async fn save_text(
+    db: &AppDb,
+    store: &SqliteStore,
+    names: &mut history::Names,
+    text: &Text,
+) -> Result<Option<Saved>, BackendError> {
+    let (Some(id), Some(chat), Some(author)) =
+        (text.id(), text.chat.id(), recipient_id(text.author))
+    else {
+        return Ok(None);
+    };
+    if !text.from_me {
+        let name = names.of(store, &text.author).await;
+        db.save_recipient(&author, &name).await.map_err(db_failed)?;
+    }
+    let saved = db
+        .save_message(&NewMessage {
+            id,
+            chat,
+            author,
+            from_me: text.from_me,
+            sent_at_ms: text.sent_at_ms,
+            // presage's store doesn't keep when it arrived.
+            received_at_ms: text.sent_at_ms,
+            body: Some(text.body.clone()).filter(|b| !b.is_empty()),
+            // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
+            status: text.from_me.then_some(MessageStatus::Sent),
+            attachments: Vec::new(),
+        })
+        .await
+        .map_err(db_failed)?;
+    Ok(Some(saved))
+}
+
+/// The app database's id for a person: the same text as their chat id.
+fn recipient_id(id: ServiceId) -> Option<RecipientId> {
+    let chat = Chat::Direct(id).id()?;
+    RecipientId::try_from(chat.as_str()).ok()
+}
+
+fn now_or(fallback: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(fallback)
+}
+
+fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
+    BackendError::new(format!("could not save to the app database: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use lunfa_core::{ChatId, MessageId};
+    use presage::libsignal_service::content::ContentBody;
+    use presage::store::{ContentsStore as _, Thread};
+
+    use super::*;
+    use crate::PresageBackend;
+    use crate::convert::tests::{ME, THEM, aci, content, content_to, data};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        store: SqliteStore,
+        marks: Marks,
+        db: AppDb,
+    }
+
+    async fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presage.sqlite");
+        let store = PresageBackend::open_store(&path).await.unwrap();
+        let marks = Marks::open(&dir.path().join("marks.sqlite")).await.unwrap();
+        let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        Fixture {
+            _dir: dir,
+            path,
+            store,
+            marks,
+            db,
+        }
+    }
+
+    fn them_chat() -> ChatId {
+        Chat::Direct(aci(THEM).into()).id().unwrap()
+    }
+
+    async fn save_texts(store: &SqliteStore, times: std::ops::RangeInclusive<u64>) {
+        let them = Thread::Contact(aci(THEM).into());
+        for i in times {
+            let c = if i % 3 == 0 {
+                content_to(aci(ME), aci(THEM), ContentBody::DataMessage(data("out", i)))
+            } else {
+                content(aci(THEM), ContentBody::DataMessage(data("in", i)))
+            };
+            store.save_message(&them, c).await.unwrap();
+        }
+    }
+
+    async fn all(db: &AppDb) -> Vec<Message> {
+        db.messages(&them_chat(), None, 1000)
+            .await
+            .unwrap()
+            .messages
+    }
+
+    #[tokio::test]
+    async fn backfill_copies_everything_then_only_what_is_new() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=450).await;
+        f.marks.raise(&them_chat(), 400).await.unwrap();
+
+        let done = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, true)
+            .await
+            .unwrap();
+        assert_eq!((done.chats, done.inserted), (1, 450));
+        let messages = all(&f.db).await;
+        assert_eq!(messages.len(), 450);
+        assert!(
+            messages
+                .windows(2)
+                .all(|w| w[0].sent_at_ms < w[1].sent_at_ms)
+        );
+        let ours = messages.iter().find(|m| m.from_me).unwrap();
+        assert_eq!(ours.status, Some(MessageStatus::Sent));
+        let theirs = messages.iter().find(|m| !m.from_me).unwrap();
+        assert!(theirs.sender_name.is_some());
+        let chats = f.db.chats().await.unwrap();
+        // 401..=450 from them: 50 minus the 17 of ours (every third).
+        assert_eq!(chats.first().unwrap().unread_count, 33);
+
+        // Nothing new: an incremental run reads one page and stops.
+        let again = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, false)
+            .await
+            .unwrap();
+        assert_eq!(again.inserted, 0);
+
+        save_texts(&f.store, 451..=453).await;
+        let newer = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, false)
+            .await
+            .unwrap();
+        assert_eq!(newer.inserted, 3);
+        assert_eq!(all(&f.db).await.len(), 453);
+        f.db.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_first_copy_is_finished_by_a_full_run() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=450).await;
+        // Only the newest page made it before the process stopped.
+        let (newest, _) = history::texts_before(
+            &f.store,
+            &Thread::Contact(aci(THEM).into()),
+            aci(ME),
+            None,
+            200,
+        )
+        .await
+        .unwrap();
+        let mut names = history::Names::default();
+        save_chat(&f.db, &f.store, &Chat::Direct(aci(THEM).into()))
+            .await
+            .unwrap();
+        for text in &newest {
+            save_text(&f.db, &f.store, &mut names, text).await.unwrap();
+        }
+        // No marker yet, so the next run is full and copies the rest.
+        let done = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, true)
+            .await
+            .unwrap();
+        assert_eq!(done.inserted, 250);
+        assert_eq!(all(&f.db).await.len(), 450);
+        f.db.close().await;
+    }
+
+    #[tokio::test]
+    async fn live_messages_their_chat_and_receipts_are_saved() {
+        let f = fixture().await;
+        let them: ServiceId = aci(THEM).into();
+        let received = Message {
+            id: convert::message_id(1000, &them).unwrap(),
+            chat: them_chat(),
+            from_me: false,
+            sender_name: Some("Ana".into()),
+            text: "hola".into(),
+            sent_at_ms: 1000,
+            status: None,
+            attachments: Vec::new(),
+        };
+        // The chat is not saved yet: the message brings it.
+        message(&f.db, &f.store, aci(ME), &received).await.unwrap();
+        let sent = Message {
+            id: convert::message_id(2000, &aci(ME).into()).unwrap(),
+            from_me: true,
+            sender_name: None,
+            text: "dale".into(),
+            sent_at_ms: 2000,
+            status: Some(MessageStatus::Sent),
+            ..received.clone()
+        };
+        message(&f.db, &f.store, aci(ME), &sent).await.unwrap();
+        let delivered = Message {
+            status: Some(MessageStatus::Delivered),
+            ..sent.clone()
+        };
+        message(&f.db, &f.store, aci(ME), &delivered).await.unwrap();
+
+        let got = all(&f.db).await;
+        let rows: Vec<_> = got
+            .iter()
+            .map(|m| (m.text.as_str(), m.sender_name.as_deref(), m.status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("hola", Some("Ana"), None),
+                ("dale", None, Some(MessageStatus::Delivered)),
+            ]
+        );
+
+        // A chat-list update brings the read mark along.
+        f.marks.raise(&them_chat(), 1000).await.unwrap();
+        let row = f.db.chats().await.unwrap().remove(0);
+        assert_eq!(row.unread_count, 1);
+        chat(&f.db, &f.marks, &row).await.unwrap();
+        assert_eq!(f.db.chats().await.unwrap().remove(0).unread_count, 0);
+        f.db.close().await;
+    }
+
+    #[test]
+    fn the_author_comes_back_out_of_a_message_id() {
+        let them: ServiceId = aci(THEM).into();
+        let id = convert::message_id(42, &them).unwrap();
+        assert_eq!(convert::message_author(&id), Some(them));
+        assert_eq!(
+            convert::message_author(&MessageId::try_from("42:nobody").unwrap()),
+            None
+        );
+    }
+}

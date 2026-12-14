@@ -4,7 +4,7 @@
 // An Item over the window rather than a Popup: popups draw in the window's overlay, which
 // screenshots of `page` don't include.
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Fusion
 
 Item {
     id: sheet

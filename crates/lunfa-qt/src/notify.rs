@@ -332,6 +332,7 @@ mod tests {
             sent_at_ms: 1,
             status: None,
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         }
     }
 

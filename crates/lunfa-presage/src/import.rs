@@ -25,7 +25,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use lunfa_core::db::{AppDb, DbError, NewAttachment, NewChat, NewMessage, RecipientId, Saved};
+use lunfa_core::db::{
+    AppDb, DbError, NewAttachment, NewChat, NewExtras, NewMessage, RecipientId, Saved,
+};
 use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
 use prost::Message as _;
@@ -268,6 +270,8 @@ impl Importer<'_> {
                 body,
                 status,
                 attachments,
+                // Archive quotes, reactions and edits aren't imported yet: plain messages.
+                extras: NewExtras::default(),
             })
             .await?;
         match saved {

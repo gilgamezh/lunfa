@@ -1,4 +1,5 @@
 module Lunfa
+AccountRail 1.0 AccountRail.qml
 AttachmentAlbum 1.0 AttachmentAlbum.qml
 AttachmentRow 1.0 AttachmentRow.qml
 Avatar 1.0 Avatar.qml

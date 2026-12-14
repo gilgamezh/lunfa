@@ -74,9 +74,20 @@ ApplicationWindow {
         id: page
         anchors.fill: parent
 
+        // Two or more linked accounts: a rail to switch between them (#43).
+        AccountRail {
+            id: accountRail
+            readonly property var parsed: JSON.parse(window.hub.accountList)
+            visible: parsed.length > 1
+            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+            width: visible ? 64 : 0
+            accounts: parsed
+            onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
+        }
+
         ChatListPane {
             id: chatList
-            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+            anchors { left: accountRail.right; top: parent.top; bottom: parent.bottom }
             width: Theme.listWidth
             model: window.chats
             currentChatId: window.hub.currentChatId

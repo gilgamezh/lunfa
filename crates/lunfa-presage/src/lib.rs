@@ -238,6 +238,20 @@ impl PresageBackend {
         *self.mirror.borrow_mut() = Some((jobs_tx, Transfer(task)));
     }
 
+    /// The app database, once it holds everything presage's store does: attached, and
+    /// one full copy finished ([`BACKFILL_MARKER`]). Until then the chat list and
+    /// timeline read presage's store, so nothing disappears while the first copy runs.
+    fn readable_db(&self, account: &AccountId) -> Option<AppDb> {
+        let slot = Self::account().ok()?;
+        if &slot != account {
+            return None;
+        }
+        let db = self.app_db.borrow().clone()?;
+        let marker =
+            lunfa_core::storage::account_dir(&self.server_dir, &slot).join(BACKFILL_MARKER);
+        marker.exists().then_some(db)
+    }
+
     /// Hands a job to the mirror task, if it runs. Never waits.
     fn queue_mirror(&self, job: mirror::Job) {
         if let Some((jobs, _)) = self.mirror.borrow().as_ref() {
@@ -433,6 +447,9 @@ impl Backend for PresageBackend {
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        if let Some(db) = self.readable_db(account) {
+            return db.chats().await.map_err(read_failed);
+        }
         let live = self.linked(account).await?;
         let newest = history::newest_texts(live.store(), &live.store_path, live.me).await?;
         let mut rows = Vec::with_capacity(newest.len());
@@ -452,6 +469,9 @@ impl Backend for PresageBackend {
         before: Option<&MessageId>,
         limit: u32,
     ) -> Result<MessagePage, BackendError> {
+        if let Some(db) = self.readable_db(account) {
+            return db.messages(chat, before, limit).await.map_err(read_failed);
+        }
         let live = self.linked(account).await?;
         let (_, thread) = live.resolve(chat).await?;
         let before_time = match before {
@@ -559,7 +579,18 @@ impl Backend for PresageBackend {
     ) -> Result<(), BackendError> {
         let live = self.linked(account).await?;
         let (target, thread) = live.resolve(chat).await?;
-        let time = live.check_message(&thread, chat, up_to).await?;
+        let time = match self.readable_db(account) {
+            // The chat shows the app database's messages, imported ones included, which
+            // presage's store may not have.
+            Some(db) => {
+                Box::pin(db.messages(chat, Some(up_to), 1))
+                    .await
+                    .map_err(read_failed)?;
+                convert::message_time(up_to)
+                    .ok_or_else(|| BackendError::not_found(format!("no message {up_to}")))?
+            }
+            None => live.check_message(&thread, chat, up_to).await?,
+        };
         let before = live.marks.raise(chat, time).await?;
         if time > before {
             let read = history::incoming_between(
@@ -746,6 +777,16 @@ impl Handle {
 }
 
 /// Sends a transfer report; nobody waiting for it is not an error.
+/// A failed read from the app database, as the core reports it.
+fn read_failed(err: lunfa_core::db::DbError) -> BackendError {
+    match err {
+        lunfa_core::db::DbError::NotFound(what) => {
+            BackendError::not_found(format!("no such {what}"))
+        }
+        other => BackendError::new(format!("could not read the app database: {other}")),
+    }
+}
+
 fn send_report(report: &std::sync::mpsc::Sender<HistoryReport>, outcome: HistoryReport) {
     if report.send(outcome).is_err() {
         tracing::info!("a history transfer ended with nobody waiting for its report");
@@ -776,6 +817,61 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, future)
+    }
+
+    #[test]
+    fn chats_and_messages_come_from_the_app_db_once_it_holds_everything() {
+        use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat, NewMessage, RecipientId};
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            let account = PresageBackend::account().unwrap();
+            let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+                .await
+                .unwrap();
+            let chat = ChatId::try_from("note-to-self").unwrap();
+            db.save_chat(&NewChat {
+                id: chat.clone(),
+                kind: lunfa_core::ChatKind::NoteToSelf,
+                title: "Note to Self".into(),
+            })
+            .await
+            .unwrap();
+            db.save_message(&NewMessage {
+                id: MessageId::try_from("5:me").unwrap(),
+                chat: chat.clone(),
+                author: RecipientId::try_from("aci:me").unwrap(),
+                from_me: true,
+                sent_at_ms: 5,
+                received_at_ms: 5,
+                body: Some("yerba".into()),
+                status: Some(MessageStatus::Sent),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+            b.attach_app_db(&account, db.clone());
+
+            // The first full copy hasn't finished: presage's store answers (no account).
+            assert!(Box::pin(b.chats(&account)).await.is_err());
+
+            std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+            let chats = Box::pin(b.chats(&account)).await.unwrap();
+            assert_eq!(chats.len(), 1);
+            assert_eq!(chats[0].last_message_preview.as_deref(), Some("yerba"));
+            let page = Box::pin(b.messages(&account, &chat, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(page.messages[0].text, "yerba");
+
+            let unknown = ChatId::try_from("aci:nobody").unwrap();
+            let err = Box::pin(b.messages(&account, &unknown, None, 10))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+            db.close().await;
+        });
     }
 
     #[test]

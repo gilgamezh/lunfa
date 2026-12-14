@@ -32,6 +32,14 @@
 mod archive;
 mod convert;
 mod history;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the importer runs at link time from #31's next slice; tested on its own until then"
+    )
+)]
+mod import;
 mod marks;
 mod receive;
 mod transfer;

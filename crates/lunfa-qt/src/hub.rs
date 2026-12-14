@@ -2331,6 +2331,7 @@ mod tests {
         let mut rig = rig(FakeBackend::new, None);
         let accounts = vec![AccountSummary {
             id: AccountId::try_from("acc-1").unwrap(),
+            name: None,
         }];
         rig.hub.apply_events(vec![Event::Accounts {
             request_id: RequestId(1),
@@ -2366,7 +2367,10 @@ mod tests {
         // By hand, before the core's own events: the account is known, `ready` is not.
         rig.hub.apply_events(vec![Event::Accounts {
             request_id: RequestId(999),
-            accounts: vec![AccountSummary { id: Rig::account() }],
+            accounts: vec![AccountSummary {
+                id: Rig::account(),
+                name: None,
+            }],
         }]);
         rig.arrive(from("n-1", "chat-martin", "Martín", "backlog"));
         assert_eq!(rig.take_notes(), Vec::new(), "still draining");

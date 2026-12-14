@@ -208,6 +208,7 @@ fn accounts_come_back_in_order() {
         .into_iter()
         .map(|id| AccountSummary {
             id: AccountId::try_from(id).unwrap(),
+            name: None,
         })
         .collect();
     let expected = accounts.clone();
@@ -336,6 +337,7 @@ mod startup {
     fn accounts() -> Vec<AccountSummary> {
         vec![AccountSummary {
             id: AccountId::try_from("acc-1").unwrap(),
+            name: None,
         }]
     }
 

@@ -40,6 +40,8 @@ use crate::server::Server;
 pub const FAKE_LINK_URL: &str = "sgnl://linkdevice?uuid=fake&pub_key=fake";
 /// The demo account.
 pub const DEMO_ACCOUNT: &str = "demo-1";
+/// The demo account's display name ([`AccountSummary::name`]).
+pub const DEMO_ACCOUNT_NAME: &str = "Demo";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
 /// A demo message the command examples use: the first of Ana's.
@@ -270,7 +272,10 @@ impl FakeBackend {
         let account = AccountId::new_unchecked(DEMO_ACCOUNT);
         let chats = demo_chats(&account, now_ms);
         Self {
-            accounts: RefCell::new(vec![AccountSummary { id: account }]),
+            accounts: RefCell::new(vec![AccountSummary {
+                id: account,
+                name: Some(DEMO_ACCOUNT_NAME.to_owned()),
+            }]),
             chats: RefCell::new(chats),
             ..Self::default()
         }
@@ -591,7 +596,8 @@ impl Backend for FakeBackend {
         let slot = format!("fake-{}", accounts.len().saturating_add(1));
         let id = AccountId::try_from(slot)
             .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
-        let account = AccountSummary { id };
+        let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
+        let account = AccountSummary { id, name };
         accounts.push(account.clone());
         Ok(account)
     }

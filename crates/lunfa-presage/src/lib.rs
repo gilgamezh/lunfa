@@ -329,7 +329,10 @@ impl Backend for PresageBackend {
         }
         let store = Self::open_store(&path).await?;
         if store.is_registered().await {
-            Ok(vec![AccountSummary { id: account }])
+            Ok(vec![AccountSummary {
+                id: account,
+                name: None,
+            }])
         } else {
             Ok(Vec::new())
         }
@@ -385,7 +388,10 @@ impl Backend for PresageBackend {
                 if let Some(report) = &self.history {
                     self.start_transfer(&manager, report.clone());
                 }
-                Ok(AccountSummary { id: account })
+                Ok(AccountSummary {
+                    id: account,
+                    name: None,
+                })
             }
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
         }

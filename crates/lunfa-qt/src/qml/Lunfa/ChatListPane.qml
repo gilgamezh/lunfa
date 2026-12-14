@@ -145,6 +145,16 @@ Rectangle {
         }
     }
 
+    // A shown chat other than `chatId`, or "" (screenshot runs use it to switch chats).
+    function otherChatId(chatId) {
+        for (let i = 0; i < list.count; ++i) {
+            const item = list.itemAtIndex(i)
+            if (item !== null && item.key !== chatId)
+                return item.key
+        }
+        return ""
+    }
+
     ListView {
         id: list
         anchors { left: parent.left; right: parent.right; top: header.bottom; bottom: parent.bottom }

@@ -58,6 +58,9 @@ enum Task {
 
 /// The chat `smoke --demo` opens: the one with 300 messages.
 const DEMO_SMOKE_CHAT: &str = "chat-ana";
+/// The demo chat with attachments (#33), and a picture in it to open in the viewer.
+const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
+const DEMO_PICTURE: &str = "chat-sofia-0000/sofia-sunset";
 
 /// Crates that mean "Qt" or "the binding".
 const QT_CRATES: &[&str] = &[
@@ -336,7 +339,24 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         "--screenshot-failed-send",
         FAILED_SEND_TEXT,
     ]);
-    run_app(&root, &exe, &failed, &args, native)
+    run_app(&root, &exe, &failed, &args, native)?;
+    // The attachments (#33): pictures, a file and a voice note. The demo answers one
+    // load at a time, 400 ms each the first time, so give them time.
+    let attachments = sibling_shot(&shot, "attachments");
+    let attachment_args = [
+        "--backend",
+        "demo",
+        "--open-chat",
+        DEMO_ATTACHMENT_CHAT,
+        "--screenshot-delay-ms",
+        "3000",
+    ];
+    run_app(&root, &exe, &attachments, &attachment_args, native)?;
+    // And one picture in the viewer: the app fails unless the whole picture shows.
+    let viewer = sibling_shot(&shot, "viewer");
+    let mut args = attachment_args.to_vec();
+    args.extend(["--screenshot-open-picture", DEMO_PICTURE]);
+    run_app(&root, &exe, &viewer, &args, native)
 }
 
 /// What the failed-send smoke run types.
@@ -344,10 +364,15 @@ const FAILED_SEND_TEXT: &str = "This one will not go out";
 
 /// `lunfa-demo.png` → `lunfa-demo-failed-send.png`, next to it.
 fn failed_send_shot(shot: &Path) -> PathBuf {
+    sibling_shot(shot, "failed-send")
+}
+
+/// `lunfa-demo.png` → `lunfa-demo-<what>.png`, next to it.
+fn sibling_shot(shot: &Path, what: &str) -> PathBuf {
     let stem = shot
         .file_stem()
         .map_or_else(|| "lunfa".into(), |s| s.to_string_lossy().into_owned());
-    shot.with_file_name(format!("{stem}-failed-send.png"))
+    shot.with_file_name(format!("{stem}-{what}.png"))
 }
 
 /// Runs the app once with `--screenshot shot` and `extra` arguments, and fails on any QML

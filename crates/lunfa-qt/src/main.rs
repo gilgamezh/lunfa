@@ -14,6 +14,7 @@ mod hub;
 mod models;
 mod notify;
 mod settings;
+mod shortcuts;
 mod startup;
 mod timeline;
 mod tray;
@@ -71,6 +72,9 @@ struct Args {
     /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`make smoke`, #33).
     #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_open_picture: Option<String>,
+    /// With --screenshot: open the keyboard cheat sheet for the picture (`make smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_shortcuts: bool,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -283,6 +287,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         .as_deref()
         .map(settings::load)
         .unwrap_or_default();
+    let settings_path_for_shortcuts = settings_path.clone();
 
     let hub = Rc::new(RefCell::new(UiHub::new(
         core.sender(),
@@ -291,6 +296,12 @@ fn run(args: &Args) -> Result<ExitCode> {
         args.open_chat.clone(),
         prefs,
     )));
+    let overrides = settings_path_for_shortcuts
+        .as_deref()
+        .map(settings::load_shortcuts)
+        .unwrap_or_default();
+    hub.borrow_mut()
+        .set_shortcuts(&shortcuts::Shortcuts::with_overrides(&overrides));
     UiHub::attach_qobject(&hub);
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();
@@ -337,6 +348,7 @@ fn run(args: &Args) -> Result<ExitCode> {
     };
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
+    app.set_initial_property("screenshotShortcuts", &args.screenshot_shortcuts);
     load_main_qml(&mut app)?;
 
     let code = app.run();

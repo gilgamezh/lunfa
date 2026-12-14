@@ -151,6 +151,11 @@ impl ChatList {
         self.entries.iter().map(|(c, _)| c).find(|c| &c.id == id)
     }
 
+    /// The chats' ids, in list order.
+    pub(crate) fn ids(&self) -> Vec<ChatId> {
+        self.entries.iter().map(|(c, _)| c.id.clone()).collect()
+    }
+
     /// How many chats there are.
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

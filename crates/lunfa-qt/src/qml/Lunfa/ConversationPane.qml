@@ -26,6 +26,19 @@ Rectangle {
 
     signal loadOlderRequested()
     signal loadLatestRequested()
+    signal draftEdited(string text, int cursor)
+
+    // Shows the open chat's saved draft (hub.rs, draftRestored).
+    function restoreDraft(text, cursor) { composer.restore(text, cursor) }
+
+    // Esc: closes the error bar if it shows. Returns whether it did.
+    function closeError() {
+        if (!errorBar.shown)
+            return false
+        errorTimer.stop()
+        errorBar.message = ""
+        return true
+    }
 
     // Attachments (#33). Message bubbles reach these through their `media` property.
     // function(messageKey, attachmentKey) -> data: URL of the thumbnail, or "" while it
@@ -311,6 +324,7 @@ Rectangle {
         visible: pane.open
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: pane.open ? implicitHeight : 0
+        onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         // After a send, show the bottom, where the message appears.
         send: function (text) {
             const taken = pane.send(text)

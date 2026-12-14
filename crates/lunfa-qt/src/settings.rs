@@ -1,6 +1,7 @@
 //! The window's own preferences, kept in `<data root>/ui-settings.json`.
 //!
-//! Only the notification settings ([`Prefs`]) for now. Nothing in it is secret, and it's the same
+//! The notification settings ([`Prefs`]) and shortcut overrides (`shortcuts.rs`, read
+//! only: the person edits the file). Nothing in it is secret, and it's the same
 //! for every server and account, so it sits at the data root, beside the per-server
 //! directories (`lunfa_core::storage`). Once the app database exists (#28), settings move
 //! there.
@@ -9,6 +10,7 @@
 //! own ([`Saver`]): slots run on the Qt thread and must not do I/O
 //! (research/qt-bridges-best-practices.md §5).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -34,6 +36,19 @@ struct UiSettings {
     notification_sound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     badge_count: Option<String>,
+    /// Shortcut overrides: action id → keys ("" turns one off).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shortcuts: BTreeMap<String, String>,
+}
+
+/// The shortcut overrides saved in `path`; none when the file is missing or invalid (the
+/// notification settings' [`load`] logs why).
+pub(crate) fn load_shortcuts(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
+        .map(|settings| settings.shortcuts)
+        .unwrap_or_default()
 }
 
 /// The notification settings saved in `path`; what's missing takes its default. A file
@@ -180,6 +195,28 @@ mod tests {
         assert!(text.contains("\"badge_count\": \"chats\""), "{text}");
         assert!(text.contains("\"notification_sound\": true"), "{text}");
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn shortcut_overrides_are_read_and_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert!(load_shortcuts(&path).is_empty(), "no file yet");
+        std::fs::write(
+            &path,
+            r#"{"shortcuts": {"next_chat": "Ctrl+J", "close": ""}}"#,
+        )
+        .unwrap();
+        save(&path, NAME_ONLY).unwrap();
+        let shortcuts = load_shortcuts(&path);
+        assert_eq!(
+            shortcuts.get("next_chat").map(String::as_str),
+            Some("Ctrl+J")
+        );
+        assert_eq!(shortcuts.get("close").map(String::as_str), Some(""));
+        assert_eq!(load(&path), NAME_ONLY);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_shortcuts(&path).is_empty());
     }
 
     #[test]

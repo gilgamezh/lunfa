@@ -17,6 +17,7 @@ pub mod fake;
 pub mod guard;
 pub mod ids;
 pub mod logging;
+pub mod passphrase;
 pub mod secrets;
 pub mod server;
 pub mod session;

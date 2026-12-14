@@ -85,7 +85,9 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
 - **The key** is a random 256-bit value, kept in the OS keyring: Secret Service or the
   Secret portal on Linux, Keychain on macOS, Credential Manager on Windows.
 - **No keyring?** Ask for a passphrase. Argon2id turns it into a key that wraps the
-  database key, and the same passphrase doubles as Telegram-style app lock.
+  database key, and the same passphrase doubles as Telegram-style app lock. Argon2id
+  v1.3, 64 MiB, 3 passes, 1 lane, 16-byte salt; AES-256-GCM wraps the key into
+  `key.wrapped` (format in `lunfa-core/src/passphrase.rs`).
 - **Attachments** are encrypted on disk and never written out as plaintext temp files.
 - **Receiving:** save the decrypted message and the new encryption state in one
   transaction, then acknowledge the message to the server. Reactions, edits and deletes

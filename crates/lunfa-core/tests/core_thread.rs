@@ -420,4 +420,46 @@ mod startup {
         assert_eq!(states(&events).last(), Some(&StartupState::Ready));
         core.shutdown().unwrap();
     }
+
+    #[test]
+    fn linking_opens_the_new_account_s_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = StartupPlan {
+            server: Server::Staging,
+            server_dir: dir.path().to_owned(),
+            store: MemorySecretStore::new(),
+        };
+        let (core, mut events) =
+            Core::spawn_with_startup(SendAllowList::default(), Some(plan), || {
+                FakeBackend::with_accounts(accounts())
+            })
+            .unwrap();
+        let sender = core.sender();
+        sender
+            .submit_blocking(Command::LinkDevice {
+                request_id: RequestId(1),
+                device_name: "test".into(),
+                timeout_secs: 5,
+            })
+            .unwrap();
+        // Commands run in order: the ping is answered after the new database opened.
+        sender
+            .submit_blocking(Command::Ping {
+                request_id: RequestId(2),
+            })
+            .unwrap();
+        let mut linked = None;
+        loop {
+            match events.blocking_recv().unwrap() {
+                Event::Linked { account, .. } => linked = Some(account.id),
+                Event::Pong { .. } => break,
+                Event::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        let account = linked.unwrap();
+        assert_eq!(account.as_str(), "fake-2");
+        assert!(dir.path().join("fake-2").join(APP_DB_FILE).exists());
+        core.shutdown().unwrap();
+    }
 }

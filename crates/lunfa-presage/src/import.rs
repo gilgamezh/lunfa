@@ -52,17 +52,17 @@ pub(crate) enum ImportError {
 
 /// What an import did. Only counts: nothing here names a person or quotes a message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ImportReport {
+pub struct ImportReport {
     /// Chats saved (new or updated).
-    pub(crate) chats: u64,
+    pub chats: u64,
     /// Messages that were new.
-    pub(crate) messages_inserted: u64,
+    pub messages_inserted: u64,
     /// Messages that were already there (only their gaps were filled).
-    pub(crate) messages_merged: u64,
+    pub messages_merged: u64,
     /// Reactions saved.
-    pub(crate) reactions: u64,
+    pub reactions: u64,
     /// Chat items not imported, by why (`disappearing`, `view_once`, `update`, …).
-    pub(crate) skipped: BTreeMap<&'static str, u64>,
+    pub skipped: BTreeMap<&'static str, u64>,
 }
 
 impl ImportReport {

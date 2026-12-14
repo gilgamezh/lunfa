@@ -177,8 +177,9 @@ impl ArchiveSummary {
     }
 }
 
-/// Authenticates, decrypts and reads an archive downloaded from the transit CDN.
-/// CPU-bound for big archives: run it off the async runtime.
+/// Authenticates, decrypts and reads an archive downloaded from the transit CDN: what
+/// the transfer does before importing, in one call for the tests.
+#[cfg(test)]
 pub(crate) fn read(encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<ArchiveSummary, ArchiveError> {
     let encrypted_bytes = u64::try_from(encrypted.len()).map_err(|_| ArchiveError::TooLarge)?;
     let compressed = decrypt(encrypted, keys)?;

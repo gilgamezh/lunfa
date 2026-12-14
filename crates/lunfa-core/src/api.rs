@@ -252,6 +252,19 @@ pub enum Event {
         /// The current state.
         state: ConnectionState,
     },
+    /// Pushed: how importing a newly linked account's message history is going. Only
+    /// after [`Event::Linked`], and only for a link where the phone was asked for its
+    /// history (Signal's "Transfer message history"). The states come in order:
+    /// `waiting_for_phone`, `downloading` (repeated as bytes arrive), `importing`
+    /// (repeated as messages are saved), then exactly one end state: `done`, `no_history`
+    /// or `failed`. The account works meanwhile: new messages arrive and show as usual.
+    /// Imported chats are not pushed one by one: on `done`, list the chats again.
+    HistoryImport {
+        /// Which account.
+        account: AccountId,
+        /// Where the import is.
+        progress: HistoryImport,
+    },
     /// Answer to [`Command::ListAccounts`].
     Accounts {
         /// From the command.
@@ -389,7 +402,8 @@ impl Event {
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
-            | Self::ChatUpdated { .. } => None,
+            | Self::ChatUpdated { .. }
+            | Self::HistoryImport { .. } => None,
         }
     }
 
@@ -455,6 +469,62 @@ impl ConnectionState {
     pub fn as_str(self) -> &'static str {
         self.into()
     }
+}
+
+/// Where a history import is, in [`Event::HistoryImport`]. On the wire an object whose
+/// `state` says which, with the state's fields beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HistoryImport {
+    /// Linked; the phone is packing its history. This can take minutes on a phone with a
+    /// lot of it, and the phone shows its own progress.
+    WaitingForPhone,
+    /// Downloading the encrypted history archive.
+    Downloading {
+        /// Bytes received so far.
+        received_bytes: u64,
+        /// The archive's size, when Signal's CDN says it.
+        total_bytes: Option<u64>,
+    },
+    /// Saving messages into the account's database.
+    Importing {
+        /// Messages saved so far.
+        messages: u64,
+    },
+    /// Finished. Some messages are skipped on purpose (disappearing, view-once, SMS);
+    /// `skipped` counts them.
+    Done {
+        /// Chats imported.
+        chats: u64,
+        /// Messages imported (new or merged into ones already here).
+        messages: u64,
+        /// Items left out on purpose or unreadable.
+        skipped: u64,
+    },
+    /// The phone linked without sending history (the user chose not to transfer).
+    NoHistory,
+    /// Stopped. Messages already saved stay; the account works without the rest.
+    Failed {
+        /// Why.
+        reason: HistoryImportFailure,
+    },
+}
+
+/// Why a history import stopped, in [`HistoryImport::Failed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum HistoryImportFailure {
+    /// The phone didn't send the archive in time.
+    PhoneTimedOut,
+    /// The phone asked to link again instead.
+    PhoneRelinked,
+    /// The archive could not be downloaded.
+    Download,
+    /// The archive could not be decrypted or read.
+    Archive,
+    /// The archive was read but the account's database was not open to save it.
+    NotSaved,
 }
 
 /// One linked account, as listed by [`Command::ListAccounts`].

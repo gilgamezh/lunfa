@@ -938,6 +938,8 @@ impl UiHub {
             }
             // The connection bar and notification gating are the UI's part of #63.
             Event::ConnectionState { .. } => {}
+            // Drawn by the history banner (UI, next).
+            Event::HistoryImport { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

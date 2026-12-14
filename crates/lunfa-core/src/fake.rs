@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use crate::api::{AccountSummary, ConnectionState};
+use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::backend::{AttachmentBytes, Backend, BackendError, MessagePage, Update};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
@@ -70,6 +70,8 @@ const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
 const DELIVERED_AFTER: Duration = Duration::from_millis(700);
 const READ_AFTER: Duration = Duration::from_millis(1_800);
 const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+/// The pause between the demo's history import states after a link.
+const HISTORY_STEP: Duration = Duration::from_secs(1);
 /// How often the live demo drops its connection and reconnects.
 pub const DEMO_DROP_EVERY: Duration = Duration::from_secs(120);
 /// How long a simulated drop stays `offline` before `connecting`.
@@ -322,6 +324,44 @@ impl FakeBackend {
     }
 
     /// Picks a chat with people in it and schedules a message from one of them.
+    /// The demo's history import after a link: every state the UI must draw, a second
+    /// apart. The numbers are for show; the new account has no chats.
+    fn schedule_history_import(&self, account: &AccountId) {
+        const MB: u64 = 1024 * 1024;
+        let total = Some(3 * MB);
+        let steps = [
+            HistoryImport::WaitingForPhone,
+            HistoryImport::Downloading {
+                received_bytes: 0,
+                total_bytes: total,
+            },
+            HistoryImport::Downloading {
+                received_bytes: 3 * MB / 2,
+                total_bytes: total,
+            },
+            HistoryImport::Downloading {
+                received_bytes: 3 * MB,
+                total_bytes: total,
+            },
+            HistoryImport::Importing { messages: 0 },
+            HistoryImport::Importing { messages: 1200 },
+            HistoryImport::Done {
+                chats: 12,
+                messages: 2400,
+                skipped: 7,
+            },
+        ];
+        for (n, progress) in (0_u64..).zip(steps) {
+            self.schedule(
+                HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX),
+                Pending::Ready(Box::new(Update::HistoryImport {
+                    account: account.clone(),
+                    progress,
+                })),
+            );
+        }
+    }
+
     fn schedule_next_incoming(&self) {
         let n = self.next_counter();
         let chats = self.chats.borrow();
@@ -599,6 +639,10 @@ impl Backend for FakeBackend {
         let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
         let account = AccountSummary { id, name };
         accounts.push(account.clone());
+        drop(accounts);
+        if self.live {
+            self.schedule_history_import(&account.id);
+        }
         Ok(account)
     }
 
@@ -1440,6 +1484,7 @@ mod tests {
                     "added".to_owned()
                 }
                 Update::ConnectionState { .. } => "connection".to_owned(),
+                Update::HistoryImport { .. } => "history".to_owned(),
             });
         }
         assert_eq!(

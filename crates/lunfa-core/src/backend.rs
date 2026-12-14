@@ -134,6 +134,11 @@ pub enum Update {
         /// Where it is now.
         progress: HistoryImport,
     },
+    /// An account's summary changed, for example its owner's profile name became known.
+    AccountUpdated {
+        /// The account as it is now.
+        account: AccountSummary,
+    },
     /// An account's connection changed (dropped, reconnecting, caught up).
     ConnectionState {
         /// Whose.

@@ -375,10 +375,24 @@ impl PresageBackend {
         ));
         // Our own profile name, for the account list: fetched once per run and kept in
         // presage's store, where `accounts` reads it. Not awaited: no network on startup.
+        // When the name is new or changed, push it so the account list shows it live.
         let mut profile = handle.manager.clone();
+        let updates = self.updates_tx.clone();
+        let id = account.clone();
         tokio::task::spawn_local(async move {
+            let before = own_name(profile.store()).await;
             if let Err(err) = Box::pin(profile.retrieve_profile()).await {
                 tracing::info!(error = %err, "could not fetch our own profile name");
+                return;
+            }
+            let name = own_name(profile.store()).await;
+            if name.is_some() && name != before {
+                // Fails only when the backend is gone: nobody left to tell.
+                let _ = updates
+                    .send(Update::AccountUpdated {
+                        account: AccountSummary { id, name },
+                    })
+                    .await;
             }
         });
         tracing::info!(%account, server = %self.server, "receiving");
@@ -783,7 +797,9 @@ impl Backend for PresageBackend {
                 self.queue_mirror(&account, mirror::Job::Update(update.clone()));
             }
             // Nothing the app database keeps (an import writes it itself).
-            Update::ConnectionState { .. } | Update::HistoryImport { .. } => {}
+            Update::ConnectionState { .. }
+            | Update::HistoryImport { .. }
+            | Update::AccountUpdated { .. } => {}
         }
         update
     }

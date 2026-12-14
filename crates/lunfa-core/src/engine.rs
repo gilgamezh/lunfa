@@ -305,6 +305,7 @@ fn pushed(update: Update) -> Event {
         Update::MessageUpdated { account, message } => Event::MessageUpdated { account, message },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },
+        Update::AccountUpdated { account } => Event::AccountUpdated { account },
         Update::ConnectionState { account, state } => Event::ConnectionState {
             request_id: None,
             account,

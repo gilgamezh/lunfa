@@ -386,6 +386,57 @@ mod tests {
     }
 
     #[test]
+    fn connection_changes_are_pushed_once_and_stop_when_nobody_listens() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let account = AccountId::try_from("1").unwrap();
+                let (updates, mut rx) = mpsc::channel(8);
+                let (state, seen) = watch::channel(ConnectionState::Offline);
+                let report = Reporter {
+                    account: &account,
+                    updates: &updates,
+                    state: &state,
+                };
+                for next in [
+                    ConnectionState::Connecting,
+                    ConnectionState::Connecting,
+                    ConnectionState::CatchingUp,
+                    ConnectionState::Connected,
+                    ConnectionState::Connected,
+                    ConnectionState::Offline,
+                ] {
+                    assert!(report.set(next).await);
+                    assert_eq!(*seen.borrow(), next, "the command answers the latest");
+                }
+                let mut pushed = Vec::new();
+                while let Ok(update) = rx.try_recv() {
+                    let Update::ConnectionState { state, .. } = update else {
+                        panic!("only connection updates: {update:?}");
+                    };
+                    pushed.push(state);
+                }
+                assert_eq!(
+                    pushed,
+                    [
+                        ConnectionState::Connecting,
+                        ConnectionState::CatchingUp,
+                        ConnectionState::Connected,
+                        ConnectionState::Offline
+                    ],
+                    "repeats push nothing"
+                );
+                drop(rx);
+                assert!(
+                    !report.set(ConnectionState::Offline).await,
+                    "unchanged, but gone"
+                );
+                assert!(!report.set(ConnectionState::Connecting).await);
+            });
+    }
+
+    #[test]
     fn backoff_doubles_up_to_a_minute() {
         let mut wait = BACKOFF.0;
         let mut seen = vec![wait.as_secs()];

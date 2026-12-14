@@ -396,6 +396,10 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),
     // The group chat that has every kind of message (#32).
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
+    // A chat opens where it was left: the app fails if the place isn't restored (#41).
+    ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
+    // Type-to-search in the chat list (#41).
+    ("search", DEMO_SMOKE_CHAT, "1500", &["--screenshot-search", "mar"]),
     // The keyboard cheat sheet (#41).
     ("shortcuts", DEMO_SMOKE_CHAT, "1500", &["--screenshot-shortcuts"]),
     // The startup screen and the connection line, each held in one state (#29).

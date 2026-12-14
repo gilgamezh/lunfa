@@ -79,6 +79,17 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             state: StartupState::Ready,
         },
+        Command::GetConnectionState {
+            request_id,
+            account,
+        } => match backend.connection_state(&account).await {
+            Ok(state) => Event::ConnectionState {
+                request_id: Some(request_id),
+                account,
+                state,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::ListAccounts { request_id } => match backend.accounts().await {
             Ok(accounts) => Event::Accounts {
                 request_id,
@@ -275,6 +286,11 @@ fn pushed(update: Update) -> Event {
         Update::MessageAdded { account, message } => Event::MessageAdded { account, message },
         Update::MessageUpdated { account, message } => Event::MessageUpdated { account, message },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
+        Update::ConnectionState { account, state } => Event::ConnectionState {
+            request_id: None,
+            account,
+            state,
+        },
     }
 }
 

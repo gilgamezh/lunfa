@@ -12,16 +12,21 @@
 //! [`DEMO_FETCH_DELAY`], so the placeholder shows, and the panorama's first fetch fails
 //! (try again), so the failed state can be seen too. The square picture comes with no
 //! pixel size, as a sender may send it, so the UI can size the box from the thumbnail.
+//!
+//! Connection drops (#63): [`FakeBackend::simulate_drop`] takes an account offline, then
+//! reconnects it and delivers a short backlog while `catching_up`, then goes back to
+//! `connected`. The live demo does this by itself every [`DEMO_DROP_EVERY`], so the UI
+//! can show the offline and catching-up states without pulling a cable.
 
 mod media;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use crate::api::AccountSummary;
+use crate::api::{AccountSummary, ConnectionState};
 use crate::backend::{AttachmentBytes, Backend, BackendError, MessagePage, Update};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
@@ -62,6 +67,16 @@ const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
 const DELIVERED_AFTER: Duration = Duration::from_millis(700);
 const READ_AFTER: Duration = Duration::from_millis(1_800);
 const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+/// How often the live demo drops its connection and reconnects.
+pub const DEMO_DROP_EVERY: Duration = Duration::from_secs(120);
+/// How long a simulated drop stays `offline` before `connecting`.
+pub const DROP_OFFLINE_FOR: Duration = Duration::from_secs(3);
+/// How long a simulated reconnect stays `connecting` before `catching_up`.
+pub const DROP_CONNECTING_FOR: Duration = Duration::from_millis(1_500);
+/// The gap between backlog messages while `catching_up`.
+const BACKLOG_EVERY: Duration = Duration::from_millis(300);
+/// How many messages the live demo's drops deliver as backlog.
+const DEMO_BACKLOG: usize = 3;
 const PREVIEW_CHARS: usize = 60;
 const MINUTE_MS: u64 = 60_000;
 
@@ -95,6 +110,20 @@ enum Pending {
         sender: &'static str,
         text: String,
     },
+    /// A message queued while we were offline arrives during catch-up.
+    Backlog {
+        chat: ChatId,
+        sender: &'static str,
+        text: String,
+        sent_at_ms: u64,
+    },
+    /// An account's connection moves on.
+    Connection {
+        account: AccountId,
+        state: ConnectionState,
+    },
+    /// The live demo drops its connection.
+    Drop { account: AccountId },
     /// One of our messages moves on.
     Status {
         chat: ChatId,
@@ -119,6 +148,8 @@ pub struct FakeBackend {
     counter: Cell<u64>,
     /// For the static demo: the fixed "now".
     fixed_now_ms: Option<u64>,
+    /// Accounts whose connection is not `connected`; every other account is.
+    connection: RefCell<BTreeMap<AccountId, ConnectionState>>,
 }
 
 impl FakeBackend {
@@ -165,7 +196,63 @@ impl FakeBackend {
             ..Self::seeded(now)
         };
         fake.schedule_next_incoming();
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        fake.schedule(DEMO_DROP_EVERY, Pending::Drop { account });
         fake
+    }
+
+    /// Simulates a network drop on `account`: pushes `offline` now, `connecting` after
+    /// [`DROP_OFFLINE_FOR`], `catching_up` after [`DROP_CONNECTING_FOR`] more, then
+    /// `backlog` messages that "arrived while away", then `connected`. Messages that would
+    /// arrive live while the account is not connected wait for the next round.
+    pub fn simulate_drop(&self, account: &AccountId, backlog: usize) {
+        let state = |state| Pending::Connection {
+            account: account.clone(),
+            state,
+        };
+        self.schedule(Duration::ZERO, state(ConnectionState::Offline));
+        let mut at = DROP_OFFLINE_FOR;
+        self.schedule(at, state(ConnectionState::Connecting));
+        at += DROP_CONNECTING_FOR;
+        self.schedule(at, state(ConnectionState::CatchingUp));
+        let chats = self.chats.borrow();
+        let candidates: Vec<&FakeChat> = chats
+            .iter()
+            .filter(|c| &c.account == account && !c.people.is_empty())
+            .collect();
+        let mut backlog_items = Vec::new();
+        let away_since = self.now_ms();
+        for i in 0..backlog {
+            let n = self.next_counter();
+            let (Some(chat), Some(text)) = (pick(&candidates, n), pick(LIVE_LINES, n)) else {
+                break;
+            };
+            let Some(sender) = pick(&chat.people, n / 3) else {
+                continue;
+            };
+            backlog_items.push(Pending::Backlog {
+                chat: chat.summary.id.clone(),
+                sender,
+                text: (*text).to_owned(),
+                // Sent while we were offline, oldest first.
+                sent_at_ms: away_since + u64::try_from(i).unwrap_or(0) * 500,
+            });
+        }
+        drop(chats);
+        for item in backlog_items {
+            at += BACKLOG_EVERY;
+            self.schedule(at, item);
+        }
+        at += BACKLOG_EVERY;
+        self.schedule(at, state(ConnectionState::Connected));
+    }
+
+    fn connection_of(&self, account: &AccountId) -> ConnectionState {
+        self.connection
+            .borrow()
+            .get(account)
+            .copied()
+            .unwrap_or(ConnectionState::Connected)
     }
 
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
@@ -313,36 +400,50 @@ impl FakeBackend {
         match pending {
             Pending::Ready(update) => vec![update],
             Pending::Incoming { chat, sender, text } => {
-                let message = Message {
-                    id: self.new_message_id(),
-                    chat: chat.clone(),
-                    from_me: false,
-                    sender_name: Some(sender.to_owned()),
-                    text,
-                    sent_at_ms: self.now_ms(),
-                    status: None,
-                    attachments: Vec::new(),
+                let connected = self
+                    .chats
+                    .borrow()
+                    .iter()
+                    .find(|c| c.summary.id == chat)
+                    .is_some_and(|c| self.connection_of(&c.account) == ConnectionState::Connected);
+                // Nothing arrives live while the connection is down.
+                let updates = if connected {
+                    self.arrive(&chat, sender, text, self.now_ms())
+                } else {
+                    Vec::new()
                 };
-                let mut chats = self.chats.borrow_mut();
-                let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
-                    return Vec::new();
-                };
-                c.messages.push(message.clone());
-                c.summary.unread_count = c.summary.unread_count.saturating_add(1);
-                touch(&mut c.summary, &message);
-                let account = c.account.clone();
-                let row = c.summary.clone();
-                drop(chats);
                 if self.live {
                     self.schedule_next_incoming();
                 }
-                vec![
-                    Update::MessageAdded {
-                        account: account.clone(),
-                        message,
-                    },
-                    Update::ChatUpdated { account, chat: row },
-                ]
+                updates
+            }
+            Pending::Backlog {
+                chat,
+                sender,
+                text,
+                sent_at_ms,
+            } => self.arrive(&chat, sender, text, sent_at_ms),
+            Pending::Connection { account, state } => {
+                let mut connection = self.connection.borrow_mut();
+                if state == ConnectionState::Connected {
+                    connection.remove(&account);
+                } else {
+                    connection.insert(account.clone(), state);
+                }
+                drop(connection);
+                if self.live && state == ConnectionState::Connected {
+                    self.schedule(
+                        DEMO_DROP_EVERY,
+                        Pending::Drop {
+                            account: account.clone(),
+                        },
+                    );
+                }
+                vec![Update::ConnectionState { account, state }]
+            }
+            Pending::Drop { account } => {
+                self.simulate_drop(&account, DEMO_BACKLOG);
+                Vec::new()
             }
             Pending::Status {
                 chat,
@@ -364,6 +465,45 @@ impl FakeBackend {
                 }]
             }
         }
+    }
+}
+
+impl FakeBackend {
+    /// Adds a message from `sender` to `chat` and returns its updates.
+    fn arrive(
+        &self,
+        chat: &ChatId,
+        sender: &'static str,
+        text: String,
+        sent_at_ms: u64,
+    ) -> Vec<Update> {
+        let message = Message {
+            id: self.new_message_id(),
+            chat: chat.clone(),
+            from_me: false,
+            sender_name: Some(sender.to_owned()),
+            text,
+            sent_at_ms,
+            status: None,
+            attachments: Vec::new(),
+        };
+        let mut chats = self.chats.borrow_mut();
+        let Some(c) = chats.iter_mut().find(|c| &c.summary.id == chat) else {
+            return Vec::new();
+        };
+        c.messages.push(message.clone());
+        c.summary.unread_count = c.summary.unread_count.saturating_add(1);
+        touch(&mut c.summary, &message);
+        let account = c.account.clone();
+        let row = c.summary.clone();
+        drop(chats);
+        vec![
+            Update::MessageAdded {
+                account: account.clone(),
+                message,
+            },
+            Update::ChatUpdated { account, chat: row },
+        ]
     }
 }
 
@@ -428,6 +568,11 @@ impl Backend for FakeBackend {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
         self.check()?;
         Ok(self.accounts.borrow().clone())
+    }
+
+    async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
+        self.check_account(account)?;
+        Ok(self.connection_of(account))
     }
 
     async fn link_device(
@@ -1174,6 +1319,7 @@ mod tests {
                     assert!(!message.from_me);
                     "added".to_owned()
                 }
+                Update::ConnectionState { .. } => "connection".to_owned(),
             });
         }
         assert_eq!(

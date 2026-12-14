@@ -4,7 +4,7 @@
 //! implements it with no network, for tests and for building the UI on demo data. Only
 //! `lunfa-presage` knows presage, so the core builds and tests without libsignal.
 
-use crate::api::AccountSummary;
+use crate::api::{AccountSummary, ConnectionState};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::ids::AccountId;
 use crate::server::Server;
@@ -126,6 +126,13 @@ pub enum Update {
         /// The row as it is now.
         chat: ChatSummary,
     },
+    /// An account's connection changed (dropped, reconnecting, caught up).
+    ConnectionState {
+        /// Whose.
+        account: AccountId,
+        /// The state now.
+        state: ConnectionState,
+    },
 }
 
 /// Everything the core needs from a Signal implementation.
@@ -238,6 +245,22 @@ pub trait Backend {
         let _ = (account, chat, message, attachment, variant);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot load attachments yet",
+            self.name()
+        )))
+    }
+
+    /// An account's connection to Signal right now. Every change must also come out of
+    /// [`Backend::next_update`] as [`Update::ConnectionState`], so the UI never has to
+    /// poll.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account. The default answers
+    /// [`BackendErrorKind::Unsupported`], for test backends that have no connection.
+    async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
+        let _ = account;
+        Err(BackendError::unsupported(format!(
+            "the {} backend does not report its connection",
             self.name()
         )))
     }

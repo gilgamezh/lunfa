@@ -4,7 +4,7 @@
 //! implements it with no network, for tests and for building the UI on demo data. Only
 //! `lunfa-presage` knows presage, so the core builds and tests without libsignal.
 
-use crate::api::{AccountSummary, ConnectionState};
+use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::ids::AccountId;
 use crate::server::Server;
@@ -125,6 +125,13 @@ pub enum Update {
         account: AccountId,
         /// The row as it is now.
         chat: ChatSummary,
+    },
+    /// A history import moved on; see [`Event::HistoryImport`](crate::Event::HistoryImport).
+    HistoryImport {
+        /// Whose.
+        account: AccountId,
+        /// Where it is now.
+        progress: HistoryImport,
     },
     /// An account's connection changed (dropped, reconnecting, caught up).
     ConnectionState {

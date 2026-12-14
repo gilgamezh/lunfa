@@ -4,12 +4,10 @@
 //! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
-//!   the chat list and message delegates are drawn too, then again with a send that fails
-//!   (`*-failed-send.png`), checking that the error covers no message (#60), with the
-//!   startup screen and connection line held in one state (`*-startup-*.png`, #29), with
-//!   the keyboard cheat sheet open (`*-shortcuts.png`, #41), and in the group chat with
-//!   every kind of message (`*-message-kinds.png`, #32). `--exe PATH` runs a given binary
-//!   (a bundled app) instead of building one; `--native` uses the real window system.
+//!   the chat list and message delegates are drawn too, then once per row of `DEMO_RUNS`
+//!   (`*-<name>.png`): a failed send, attachments, the startup screen and more. `--exe
+//!   PATH` runs a given binary (a bundled app) instead of building one; `--native` uses
+//!   the real window system.
 //!   Every screenshot also fails on a black square of 16x16 px or more: nothing in the
 //!   design is black, but a control the style couldn't draw is (#113).
 
@@ -335,80 +333,45 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         "1500",
     ];
     run_app(&root, &exe, &shot, &demo_args, native)?;
-    // Then a send that fails: the app checks that the error shows and covers no message,
-    // at the smallest and a large window size (#60), and saves a second screenshot.
-    let failed = failed_send_shot(&shot);
-    let mut args = demo_args.to_vec();
-    args.extend([
-        "--demo-fail-sends",
-        "--screenshot-failed-send",
-        FAILED_SEND_TEXT,
-    ]);
-    run_app(&root, &exe, &failed, &args, native)?;
-    // The attachments (#33): pictures, a file and a voice note. The demo answers one
-    // load at a time, 400 ms each the first time, so give them time.
-    let attachments = named_shot(&shot, "attachments");
-    let attachment_args = [
-        "--backend",
-        "demo",
-        "--open-chat",
-        DEMO_ATTACHMENT_CHAT,
-        "--screenshot-delay-ms",
-        "3000",
-    ];
-    run_app(&root, &exe, &attachments, &attachment_args, native)?;
-    // And one picture in the viewer: the app fails unless the whole picture shows.
-    let viewer = named_shot(&shot, "viewer");
-    let mut args = attachment_args.to_vec();
-    args.extend(["--screenshot-open-picture", DEMO_PICTURE]);
-    run_app(&root, &exe, &viewer, &args, native)?;
-    // Then the startup screen and the connection line, each held in one state (#29).
-    for preview in STARTUP_PREVIEWS {
-        let mut args = demo_args.to_vec();
-        args.extend(["--preview-startup", preview]);
-        run_app(
-            &root,
-            &exe,
-            &named_shot(&shot, &format!("startup-{preview}")),
-            &args,
-            native,
-        )?;
+    // Then once per row of DEMO_RUNS, each saving `<shot>-<name>.png`.
+    for &(name, chat, delay_ms, extra) in DEMO_RUNS {
+        let mut args = vec!["--backend", "demo", "--open-chat", chat];
+        args.extend(["--screenshot-delay-ms", delay_ms]);
+        args.extend(extra);
+        run_app(&root, &exe, &named_shot(&shot, name), &args, native)?;
     }
-    // And the keyboard cheat sheet (#41).
-    let mut args = demo_args.to_vec();
-    args.push("--screenshot-shortcuts");
-    run_app(&root, &exe, &named_shot(&shot, "shortcuts"), &args, native)?;
-    // Then the group chat that has every kind of message (#32).
-    let args = [
-        "--backend",
-        "demo",
-        "--open-chat",
-        DEMO_KINDS_CHAT,
-        "--screenshot-delay-ms",
-        "1500",
-    ];
-    run_app(
-        &root,
-        &exe,
-        &named_shot(&shot, "message-kinds"),
-        &args,
-        native,
-    )
+    Ok(())
 }
 
 /// The demo chat with one of each kind of message (#32).
 const DEMO_KINDS_CHAT: &str = "group-asado";
 
-/// The `--preview-startup` states the demo smoke run draws (lunfa-qt's `StartupPreview`).
-const STARTUP_PREVIEWS: [&str; 3] = ["keyring", "connect", "failed"];
+/// The extra `smoke --demo` runs: the screenshot's name, the chat to open, the delay before
+/// the shot (ms) and the app's own arguments. Each run's app checks what it shows and fails
+/// on its own.
+///
+/// **One row per line, sorted by name** (a test checks it), so UI PRs that each add a run
+/// add it in different places and don't conflict.
+#[rustfmt::skip]
+const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
+    // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
+    ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
+    // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
+    ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
+    // The group chat that has every kind of message (#32).
+    ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
+    // The keyboard cheat sheet (#41).
+    ("shortcuts", DEMO_SMOKE_CHAT, "1500", &["--screenshot-shortcuts"]),
+    // The startup screen and the connection line, each held in one state (#29).
+    ("startup-connect", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "connect"]),
+    ("startup-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "failed"]),
+    ("startup-keyring", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring"]),
+    // One picture in the viewer: the app fails unless the whole picture shows (#33).
+    ("viewer", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-open-picture", DEMO_PICTURE]),
+];
 
 /// What the failed-send smoke run types.
 const FAILED_SEND_TEXT: &str = "This one will not go out";
-
-/// `lunfa-demo.png` → `lunfa-demo-failed-send.png`, next to it.
-fn failed_send_shot(shot: &Path) -> PathBuf {
-    named_shot(shot, "failed-send")
-}
 
 /// `lunfa-demo.png` and `name` → `lunfa-demo-<name>.png`, next to it.
 fn named_shot(shot: &Path, name: &str) -> PathBuf {
@@ -669,10 +632,26 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_send_shot_sits_next_to_the_first() {
+    fn a_named_shot_sits_next_to_the_first() {
         assert_eq!(
-            failed_send_shot(Path::new("target/screenshots/lunfa-demo-macos-15.png")),
+            named_shot(
+                Path::new("target/screenshots/lunfa-demo-macos-15.png"),
+                "failed-send"
+            ),
             Path::new("target/screenshots/lunfa-demo-macos-15-failed-send.png")
+        );
+    }
+
+    /// Sorted, unique rows keep parallel PRs that add a smoke run from conflicting.
+    #[test]
+    fn demo_runs_are_sorted_by_name() {
+        let names: Vec<&str> = DEMO_RUNS.iter().map(|run| run.0).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            names, sorted,
+            "keep DEMO_RUNS sorted by name, one row per name"
         );
     }
 

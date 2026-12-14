@@ -59,6 +59,9 @@ enum Task {
 
 /// The chat `smoke --demo` opens: the one with 300 messages.
 const DEMO_SMOKE_CHAT: &str = "chat-ana";
+/// The demo chat with attachments (#33), and a picture in it to open in the viewer.
+const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
+const DEMO_PICTURE: &str = "chat-sofia-0000/sofia-sunset";
 
 /// Crates that mean "Qt" or "the binding".
 const QT_CRATES: &[&str] = &[
@@ -338,6 +341,23 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         FAILED_SEND_TEXT,
     ]);
     run_app(&root, &exe, &failed, &args, native)?;
+    // The attachments (#33): pictures, a file and a voice note. The demo answers one
+    // load at a time, 400 ms each the first time, so give them time.
+    let attachments = named_shot(&shot, "attachments");
+    let attachment_args = [
+        "--backend",
+        "demo",
+        "--open-chat",
+        DEMO_ATTACHMENT_CHAT,
+        "--screenshot-delay-ms",
+        "3000",
+    ];
+    run_app(&root, &exe, &attachments, &attachment_args, native)?;
+    // And one picture in the viewer: the app fails unless the whole picture shows.
+    let viewer = named_shot(&shot, "viewer");
+    let mut args = attachment_args.to_vec();
+    args.extend(["--screenshot-open-picture", DEMO_PICTURE]);
+    run_app(&root, &exe, &viewer, &args, native)?;
     // Then the startup screen and the connection line, each held in one state (#29).
     for preview in STARTUP_PREVIEWS {
         let mut args = demo_args.to_vec();

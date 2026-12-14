@@ -1,5 +1,10 @@
-//! Repo checks that CI and agents run: `cargo xtask <task>`.
+//! Lunfa's developer tasks: `cargo xtask <task>`, or the short aliases in
+//! `.cargo/config.toml` (`cargo ci`, `cargo smoke`, ...). `cargo xtask` lists them.
 //!
+//! - `ci`: everything the Linux CI checks job runs, plus cargo-deny, in CI's order.
+//! - `test`: all tests with nextest, then the doctests (nextest doesn't run them).
+//! - `doc`: the API docs, with rustdoc warnings as errors.
+//! - `msrv`: checks that lunfa-core and lunfa-cli build on the workspace's `rust-version`.
 //! - `layers`: the architecture rules from CLAUDE.md, checked on the real dependency graph.
 //! - `docs [--check]`: writes (or checks) `docs/commands.md` from the command registry.
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
@@ -25,8 +30,22 @@ use anyhow::{Context, Result, bail};
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, PackageId};
 use clap::{Parser, Subcommand};
 
+/// The aliases in `.cargo/config.toml`, shown under `cargo xtask --help`.
+const ALIASES: &str = "\
+Aliases (.cargo/config.toml):
+  cargo lunfa         Run the desktop app
+  cargo lunfa-dev     Run the app with QML loaded from disk (edit QML without rebuilding)
+  cargo lunfa-demo    Same, on demo data (no network): the UI team's loop
+  cargo cli ARGS      Run lunfa-cli, e.g. `cargo cli info`
+  cargo session       Interactive JSON-lines session (docs/commands.md)
+  cargo lint          Clippy, warnings are errors
+  cargo smoke         Both smoke runs (presage, then demo); screenshots in target/screenshots/
+  cargo ci            Same as `cargo xtask ci`
+
+Plain cargo: `cargo build`, `cargo test`, `cargo fmt --all`, `cargo deny check`, `cargo clean`.";
+
 #[derive(Debug, Parser)]
-#[command(name = "xtask")]
+#[command(name = "xtask", arg_required_else_help = true, after_help = ALIASES)]
 struct Cli {
     #[command(subcommand)]
     task: Task,
@@ -34,6 +53,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
+    /// Everything the Linux CI checks job runs, plus cargo-deny: fmt, clippy, tests, API
+    /// docs, cargo-deny, layers, docs/commands.md, both smoke runs. Stops at the first
+    /// failure.
+    Ci,
+    /// All tests with nextest, then the doctests.
+    Test,
+    /// Build the API docs, warnings are errors.
+    Doc,
+    /// Check that lunfa-core and lunfa-cli build on the minimum Rust version (the
+    /// workspace's `rust-version`; install it with rustup first).
+    Msrv,
     /// Check the layer rules: no Qt or Signal crates in lunfa-core, only lunfa-qt uses the
     /// binding, only lunfa-presage uses presage.
     Layers,
@@ -46,13 +76,17 @@ enum Task {
     /// Build and run the app offscreen; fail on QML warnings or a missing screenshot.
     Smoke {
         /// Where to save the screenshot.
-        #[arg(long, default_value = "target/screenshots/lunfa.png")]
+        #[arg(long, default_value = DEFAULT_SHOT)]
         screenshot: PathBuf,
         /// Run on demo data (`--backend demo`) with a chat open, instead of presage on an
         /// empty staging directory. A second run sends a message that fails and saves
         /// `<name>-failed-send.png` next to the screenshot.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "both")]
         demo: bool,
+        /// Run twice: on presage, then on demo data, saving `<name>-demo.png` next to the
+        /// screenshot (what `cargo smoke` does).
+        #[arg(long)]
+        both: bool,
         /// Run this binary (for example inside a bundled app) instead of building one.
         #[arg(long, value_name = "PATH")]
         exe: Option<PathBuf>,
@@ -108,14 +142,25 @@ const BACKEND_CRATE: &str = "lunfa-presage";
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.task {
+        Task::Ci => ci(),
+        Task::Test => test(),
+        Task::Doc => doc(),
+        Task::Msrv => msrv(),
         Task::Layers => layers(),
         Task::Docs { check } => docs(check),
         Task::Smoke {
             screenshot,
             demo,
+            both,
             exe,
             native,
-        } => smoke(&screenshot, demo, exe.as_deref(), native),
+        } => {
+            if both {
+                smoke_both(&screenshot, exe.as_deref(), native)
+            } else {
+                smoke(&screenshot, demo, exe.as_deref(), native)
+            }
+        }
         Task::KeyringMatrix { exe } => keyring_matrix(exe),
     };
     match result {
@@ -156,6 +201,131 @@ fn workspace_root() -> Result<PathBuf> {
         .exec()
         .context("cargo metadata failed")?;
     Ok(meta.workspace_root.into_std_path_buf())
+}
+
+// ---------------------------------------------------------------- ci, test, doc, msrv
+
+/// The default screenshot path, as in `smoke`'s `--screenshot`.
+const DEFAULT_SHOT: &str = "target/screenshots/lunfa.png";
+
+fn ci() -> Result<()> {
+    run_cargo(&["fmt", "--all", "--check"], &[])?;
+    run_cargo(
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--locked",
+        ],
+        &[],
+    )?;
+    test()?;
+    doc()?;
+    need_tool("deny", "cargo-deny")?;
+    run_cargo(&["deny", "--locked", "check"], &[])?;
+    layers()?;
+    docs(true)?;
+    smoke_both(Path::new(DEFAULT_SHOT), None, false)?;
+    say("ci: ok");
+    Ok(())
+}
+
+fn test() -> Result<()> {
+    need_tool("nextest", "cargo-nextest")?;
+    run_cargo(
+        &[
+            "nextest",
+            "run",
+            "--workspace",
+            "--locked",
+            "--no-tests=fail",
+        ],
+        &[],
+    )?;
+    run_cargo(&["test", "--workspace", "--locked", "--doc"], &[])
+}
+
+fn doc() -> Result<()> {
+    run_cargo(
+        &["doc", "--workspace", "--no-deps", "--locked"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    )
+}
+
+fn msrv() -> Result<()> {
+    let meta = MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .context("cargo metadata failed")?;
+    let version = meta
+        .packages
+        .iter()
+        .find(|p| p.name.as_str() == "lunfa-core")
+        .and_then(|p| p.rust_version.as_ref())
+        .context("lunfa-core declares no rust-version")?
+        .to_string();
+    say(&format!(
+        "msrv: checking lunfa-core and lunfa-cli on Rust {version}"
+    ));
+    // Through rustup: the `cargo` this task runs under is the pinned toolchain's own
+    // binary, which can't switch toolchains.
+    let status = Command::new("rustup")
+        .args(["run", &version, "cargo", "check", "--locked"])
+        .args(["--package", "lunfa-core", "--package", "lunfa-cli"])
+        .current_dir(&meta.workspace_root)
+        .envs(check_env())
+        .status()
+        .context("could not run rustup")?;
+    if !status.success() {
+        bail!(
+            "the MSRV check failed. If Rust {version} is missing, install it with: \
+             rustup toolchain install {version} --profile minimal"
+        );
+    }
+    Ok(())
+}
+
+/// What the checks need unless the caller set it: warnings fail the build, and snapshot
+/// tests never rewrite their snapshots.
+fn check_env() -> Vec<(&'static str, &'static str)> {
+    [("CARGO_BUILD_WARNINGS", "deny"), ("INSTA_UPDATE", "no")]
+        .into_iter()
+        .filter(|(key, _)| std::env::var_os(key).is_none())
+        .collect()
+}
+
+/// Runs `cargo <args>` at the workspace root with [`check_env`] and `extra_env`.
+fn run_cargo(args: &[&str], extra_env: &[(&str, &str)]) -> Result<()> {
+    say(&format!("+ cargo {}", args.join(" ")));
+    let status = Command::new(env_cargo())
+        .args(args)
+        .current_dir(workspace_root()?)
+        .envs(check_env())
+        .envs(extra_env.iter().copied())
+        .status()
+        .with_context(|| format!("could not run cargo {}", args.join(" ")))?;
+    if !status.success() {
+        bail!("`cargo {}` failed", args.join(" "));
+    }
+    Ok(())
+}
+
+/// Fails with an install hint unless `cargo <sub>` (from `package`) is installed.
+fn need_tool(sub: &str, package: &str) -> Result<()> {
+    let found = Command::new(env_cargo())
+        .args([sub, "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !found {
+        bail!(
+            "{package} is missing. Install it with your package manager (Arch: \
+             sudo pacman -S {package}) or: cargo install --locked {package}"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- layers
@@ -419,6 +589,18 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
 
 /// What the failed-send smoke run types.
 const FAILED_SEND_TEXT: &str = "This one will not go out";
+
+/// The two runs of `cargo smoke`: presage, then demo data into `<name>-demo.png`.
+fn smoke_both(screenshot: &Path, exe: Option<&Path>, native: bool) -> Result<()> {
+    smoke(screenshot, false, exe, native)?;
+    smoke(&named_shot(screenshot, "demo"), true, exe, native)?;
+    say(&format!(
+        "screenshots: {} and {} (with the demo run's extra shots next to them)",
+        screenshot.display(),
+        named_shot(screenshot, "demo").display()
+    ));
+    Ok(())
+}
 
 /// `lunfa-demo.png` and `name` → `lunfa-demo-<name>.png`, next to it.
 fn named_shot(shot: &Path, name: &str) -> PathBuf {

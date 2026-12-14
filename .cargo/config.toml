@@ -1,5 +1,20 @@
+# Lunfa's developer commands. `cargo xtask` lists the tasks and these aliases; the tasks
+# live in xtask/src/main.rs. Aliases can't take the names of cargo's own commands (build,
+# run, test, doc, ...), hence `cargo lunfa` to run the app and `cargo xtask test`.
 [alias]
 xtask = "run --quiet --package xtask --"
+# The desktop app. lunfa-dev loads QML from disk, so QML edits need no rebuild (run it from
+# the repo root: the path is relative). The env setting doesn't trigger a rebuild.
+lunfa = "run --locked --package lunfa-qt --bin lunfa --"
+lunfa-dev = ["run", "--locked", "--package", "lunfa-qt", "--bin", "lunfa", "--config", "env.LUNFA_QML_DIR='crates/lunfa-qt/src/qml'", "--"]
+lunfa-demo = "lunfa-dev --backend demo"
+# lunfa-cli: `cargo cli info`, and `echo '{"type":"ping","request_id":1}' | cargo session`.
+cli = "run --quiet --locked --package lunfa-cli --"
+session = "cli session"
+# Checks. `build.warnings` is CARGO_BUILD_WARNINGS=deny (not -D warnings: that breaks caches).
+lint = ["clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--config", "build.warnings='deny'"]
+smoke = "xtask smoke --both"
+ci = "xtask ci"
 
 # MSVC warns LNK4099 ("PDB not found") for every object of the OpenSSL that
 # libsqlite3-sys vendors on Windows (lunfa-presage/Cargo.toml): openssl-src builds it

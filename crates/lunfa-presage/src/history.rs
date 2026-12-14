@@ -261,6 +261,7 @@ pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) 
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
         attachments: Vec::new(),
+        extras: lunfa_core::MessageExtras::default(),
     })
 }
 

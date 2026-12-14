@@ -99,6 +99,7 @@ fn our_recent_message_gets_the_new_text() {
     assert_eq!(message.id, mine.id);
     assert_eq!(message.text, "hola de nuevo");
     assert_eq!(message.sent_at_ms, mine.sent_at_ms);
+    assert!(message.extras.edited_at_ms.is_some(), "marked edited");
 
     let stored = find(&backend, |m| m.id == mine.id);
     assert_eq!(stored.text, "hola de nuevo");

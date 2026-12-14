@@ -949,24 +949,25 @@ impl Backend for FakeBackend {
             ));
         }
         text.clone_into(&mut m.text);
+        m.extras.edited_at_ms = Some(now);
         let edited = m.clone();
         if Some(index) == last {
             touch(&mut c.summary, &edited);
             self.schedule(
                 Duration::ZERO,
-                Pending::Ready(Update::ChatUpdated {
+                Pending::Ready(Box::new(Update::ChatUpdated {
                     account: account.clone(),
                     chat: c.summary.clone(),
-                }),
+                })),
             );
         }
         drop(chats);
         self.schedule(
             Duration::ZERO,
-            Pending::Ready(Update::MessageUpdated {
+            Pending::Ready(Box::new(Update::MessageUpdated {
                 account: account.clone(),
                 message: edited.clone(),
-            }),
+            })),
         );
         Ok(edited)
     }

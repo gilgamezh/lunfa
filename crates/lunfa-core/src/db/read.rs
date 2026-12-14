@@ -175,6 +175,7 @@ fn message(row: &SqliteRow, chat: &ChatId) -> Result<Message, DbError> {
         sent_at_ms: to_u64(row.try_get("sent_at_ms")?, "messages.sent_at_ms")?,
         status,
         attachments: Vec::new(),
+        extras: crate::chat::MessageExtras::default(),
     })
 }
 

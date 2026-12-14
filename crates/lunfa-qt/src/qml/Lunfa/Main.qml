@@ -18,6 +18,9 @@ ApplicationWindow {
     // check that the error shows and covers no message, at the smallest and a large window
     // size (make smoke, #60).
     required property string screenshotFailedSend
+    // `lunfa --screenshot-open-picture <message>/<attachment>`: open that picture in the
+    // viewer first, and fail unless the whole picture shows (make smoke, #33).
+    required property string screenshotOpenPicture
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
@@ -83,6 +86,7 @@ ApplicationWindow {
             notificationsEnabled: window.hub.notificationsEnabled
             notificationPrivacy: window.hub.notificationPrivacy
             drawAttention: window.hub.drawAttention
+            connection: window.hub.connection
             onChatActivated: (chatId) => window.hub.openChat(chatId)
             onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
@@ -105,13 +109,65 @@ ApplicationWindow {
             send: function (text) { return window.hub.sendText(text) }
             onLoadOlderRequested: window.hub.loadOlder()
             onLoadLatestRequested: window.hub.loadLatest()
+            thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
+            problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
+            onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
+            onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
         }
+
+        PictureViewer {
+            id: viewer
+            anchors.fill: parent
+            z: 10
+            open: window.hub.viewerOpen
+            source: window.hub.viewerSource
+            preview: window.hub.viewerPreview
+            problem: window.hub.viewerProblem
+            pictureWidth: window.hub.viewerWidth
+            pictureHeight: window.hub.viewerHeight
+            placeholder: window.hub.viewerColor
+            onCloseRequested: window.hub.closeViewer()
+            onOpenChanged: if (open) forceActiveFocus()
+        }
+
+        // Covers the window while there is nothing to show yet, or startup failed. A fast
+        // start never shows it: it waits a moment first, unless something failed.
+        StartupScreen {
+            id: startupScreen
+            anchors.fill: parent
+            visible: window.hub.startupBlocking && (startupDelay.elapsed || window.hub.startupErrors.length > 0)
+            step: window.hub.startupStep
+            stepMs: window.hub.startupStepMs
+            errors: window.hub.startupErrors
+            failed: window.hub.startupFailed
+            onContinueRequested: window.hub.continueStartup()
+        }
+    }
+
+    Timer {
+        id: startupDelay
+        property bool elapsed: false
+        interval: 400
+        running: window.hub.startupBlocking && !elapsed
+        onTriggered: elapsed = true
+    }
+
+    // The step under way's time counts up while the screen shows.
+    Timer {
+        interval: 100
+        repeat: true
+        running: startupScreen.visible && !window.hub.startupFailed
+        onTriggered: window.hub.tickStartup()
     }
 
     Connections {
         target: window.hub
         // The conversation pane shows it above the composer, never over a message (#60).
         function onErrorOccurred(requestId, message) { conversation.showError(message) }
+        // A thumbnail arrived or failed: the tile showing it takes it.
+        function onAttachmentLoaded(message, attachment, url, problem) {
+            conversation.attachmentLoaded(message, attachment, url, problem)
+        }
         // A notification was clicked.
         function onRaiseRequested() { window.bringToFront() }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or
@@ -185,6 +241,10 @@ ApplicationWindow {
             if (window.screenshotFailedSend.length > 0) {
                 window.hub.sendText(window.screenshotFailedSend)
                 screenshotChecks.start()
+            } else if (window.screenshotOpenPicture.length > 0) {
+                const parts = window.screenshotOpenPicture.split("/")
+                window.hub.openPicture(parts[0], parts[1] || "")
+                pictureCheck.start()
             } else {
                 window.takeScreenshot()
             }
@@ -225,6 +285,25 @@ ApplicationWindow {
             window.width = sizes[step][0]
             window.height = sizes[step][1]
             step += 1
+        }
+    }
+
+    // Screenshot runs with a picture open: wait for the whole picture, then take the shot.
+    Timer {
+        id: pictureCheck
+        property int tries: 0
+        interval: 200
+        repeat: true
+        onTriggered: {
+            if (viewer.loaded) {
+                stop()
+                window.takeScreenshot()
+            } else if (++tries > 50 || viewer.problem.length > 0 || !viewer.open) {
+                stop()
+                console.error("the picture viewer did not show the picture: "
+                              + (viewer.problem.length > 0 ? viewer.problem : "not loaded"))
+                Qt.exit(1)
+            }
         }
     }
 

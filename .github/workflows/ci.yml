@@ -9,6 +9,13 @@
 #   `paths-ignore` would skip `CI passed` too and leave the required check pending.)
 # - Only main saves the Rust caches. PRs restore main's, so the 10 GB cache limit isn't
 #   spent on one copy per branch and main's caches aren't evicted.
+# - macOS and Windows (the `app` jobs) don't run on pull requests (14/12/2026): with ~20
+#   agent PRs open, the 5 concurrent macOS runners GitHub gives a free account queued
+#   macOS jobs for 10+ minutes and held every PR's `CI passed`. Linux checks everything
+#   on each PR push (fmt, clippy, tests, Linux smoke); macOS and Windows run on main after
+#   each merge, on a merge queue if the repo ever gets one, on "Run workflow", and on a
+#   PR that carries the `all-os` label (from its next push on). A UI PR that needs
+#   Windows or macOS screenshots for review adds the label.
 # - The ruleset on main requires only `CI passed`, the last job. Skipped jobs can't be
 #   required by name: a skipped matrix job reports as `app (${{ matrix.os }})`, never as
 #   `app (macos-15)`, so the required check would stay pending.
@@ -18,6 +25,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Only fires if the repo has a merge queue (organisation repos); harmless otherwise.
+  merge_group:
   schedule:
     - cron: "17 5 * * *" # daily: catch new RustSec advisories
   workflow_dispatch:
@@ -55,10 +64,12 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         # A PR checks out its merge commit: HEAD^1 is the base it merges into.
         run: |
           case $EVENT in
             pull_request) range=(HEAD^1 HEAD) ;;
+            merge_group) range=("$QUEUE_BASE" HEAD) ;;
             push) range=("$BEFORE" HEAD) ;;
             *) range=() ;; # schedule, manual run: everything
           esac
@@ -76,14 +87,33 @@ jobs:
         # rust-toolchain.toml pins it; without this step rustup installs it lazily on the
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
-      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+      - id: qt1
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
           cache: true
+      - name: Retry Qt install, from download.qt.io
+        if: steps.qt1.outcome == 'failure'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+          # aqt picks a random mirror; the retry uses Qt's own server.
+          extra: --base https://download.qt.io/
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools1
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest,protoc
+      - name: Retry tool install
+        if: steps.tools1.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest,protoc
       - run: make fmt-check
@@ -139,7 +169,15 @@ jobs:
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
       - run: rustup toolchain install 1.95.0 --profile minimal
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools2
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: protoc # presage's Signal crates compile .proto files
+      - name: Retry tool install
+        if: steps.tools2.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc # presage's Signal crates compile .proto files
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -150,7 +188,11 @@ jobs:
   qt:
     name: app (${{ matrix.os }})
     needs: changes
-    if: github.event_name != 'schedule' && needs.changes.outputs.app == 'true'
+    # Not on PRs unless labelled `all-os`: see "Cost rules" at the top.
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'all-os'))
     strategy:
       fail-fast: false
       matrix:
@@ -163,17 +205,39 @@ jobs:
         # rust-toolchain.toml pins it; without this step rustup installs it lazily on the
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
-      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+      - id: qt2
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
           # The macOS control style draws its spinner from a WebP image: without the
           # image-format plugins QML fails to load it. Bundles must ship them too.
           modules: qtimageformats
           cache: true
+      - name: Retry Qt install, from download.qt.io
+        if: steps.qt2.outcome == 'failure'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          # The macOS control style draws its spinner from a WebP image: without the
+          # image-format plugins QML fails to load it. Bundles must ship them too.
+          modules: qtimageformats
+          cache: true
+          # aqt picks a random mirror; the retry uses Qt's own server.
+          extra: --base https://download.qt.io/
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools3
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: protoc # presage's Signal crates compile .proto files
+      - name: Retry tool install
+        if: steps.tools3.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc # presage's Signal crates compile .proto files
       - name: Point the dynamic linker at this Qt (macOS)

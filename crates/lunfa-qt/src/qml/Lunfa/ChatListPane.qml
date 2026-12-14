@@ -17,6 +17,26 @@ Rectangle {
     // What notifications say: "name_and_message", "name_only" or "nothing".
     property string notificationPrivacy: "name_and_message"
     property bool drawAttention: false
+    // "", "connecting" or "catching_up" (hub.rs, connection).
+    property string connection: ""
+    // Shown only once it has lasted a moment, so a quick connect stays calm (SPEC.md,
+    // The Telegram feel).
+    property string shownConnection: ""
+    onConnectionChanged: {
+        if (pane.connection.length === 0) {
+            connectionDelay.stop()
+            pane.shownConnection = ""
+        } else if (pane.shownConnection.length > 0) {
+            pane.shownConnection = pane.connection
+        } else {
+            connectionDelay.restart()
+        }
+    }
+    Timer {
+        id: connectionDelay
+        interval: 1000
+        onTriggered: pane.shownConnection = pane.connection
+    }
 
     signal chatActivated(string chatId)
     signal notificationsEnabledPicked(bool enabled)
@@ -34,12 +54,24 @@ Rectangle {
             anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
             spacing: 8
 
+            BusyIndicator {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: pane.shownConnection.length > 0
+                running: visible
+                width: 18; height: 18
+            }
+
+            // While connecting, the header says so instead of the app's name, as
+            // Telegram Desktop does.
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Lunfa"
-                color: Theme.text
-                font.pixelSize: 18
+                text: pane.shownConnection === "connecting" ? qsTr("Connecting…")
+                    : pane.shownConnection === "catching_up" ? qsTr("Updating…")
+                    : "Lunfa"
+                color: pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
+                font.pixelSize: pane.shownConnection.length > 0 ? 15 : 18
                 font.weight: Font.DemiBold
+                Accessible.role: Accessible.StaticText
             }
 
             // Staging is Signal's test environment: say so loudly, so a test account is

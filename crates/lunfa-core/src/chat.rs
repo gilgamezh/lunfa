@@ -164,6 +164,117 @@ pub struct Message {
     /// type later).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSummary>,
+    /// Everything beyond text and attachments (#32): what kind of message it is,
+    /// reactions, the quoted message, edits, deletes and mentions. On the wire its fields
+    /// sit beside the others, and each is left out when empty, so a plain text message
+    /// looks as it did before.
+    #[serde(flatten)]
+    pub extras: MessageExtras,
+}
+
+/// What a [`Message`] carries beyond its text and attachments (#32). The default is a
+/// plain message with none of it.
+///
+/// Reactions, edits and deletes change a message that already exists: they arrive as
+/// [`Event::MessageUpdated`](crate::Event::MessageUpdated) with the whole message as it is
+/// now, never as events of their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageExtras {
+    /// What to draw. For anything but [`MessageKind::Text`] the core writes `text` itself,
+    /// in plain words, such as "Ana added Martín" or "Missed voice call".
+    #[serde(default, skip_serializing_if = "MessageKind::is_text")]
+    pub kind: MessageKind,
+    /// One per person, oldest first. A new reaction from the same person replaces theirs;
+    /// a removed one disappears.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
+    /// The message this one replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Quote>,
+    /// Set once the sender edited it: when the newest edit was sent. `text` is already the
+    /// newest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<u64>,
+    /// The sender deleted it for everyone. `text`, the attachments, the quote and the
+    /// mentions are emptied; draw "This message was deleted".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// The @mentions in `text`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
+}
+
+/// What kind of message a [`Message`] is, so the timeline knows how to draw it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    /// A normal message: text, attachments, or both.
+    #[default]
+    Text,
+    /// A sticker: one image attachment, drawn without a bubble. `text` is its emoji, if
+    /// any.
+    Sticker,
+    /// A change to a group (members, title, photo, settings), drawn as a centred line.
+    GroupUpdate,
+    /// A voice or video call, answered or missed, drawn as a centred line.
+    Call,
+    /// A reply to a story. `quote` names the story, without a message id (stories are not
+    /// in the timeline).
+    StoryReply,
+}
+
+impl MessageKind {
+    /// True for [`MessageKind::Text`], the default.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+}
+
+/// Someone's reaction to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// The emoji.
+    pub emoji: String,
+    /// True for our own reaction (from any of our devices).
+    pub from_me: bool,
+    /// Who reacted, for showing in a list; `None` for us.
+    pub sender_name: Option<String>,
+    /// When they reacted.
+    pub sent_at_ms: u64,
+}
+
+/// The message a reply quotes, as the reply carries it: the quoted text may be gone, or
+/// may never have been on this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    /// The quoted message in the same chat, to jump to it; `None` when it is not on this
+    /// device (older than our history, or a story).
+    pub message: Option<MessageId>,
+    /// True when we wrote the quoted message.
+    pub from_me: bool,
+    /// Who wrote it; `None` for us.
+    pub sender_name: Option<String>,
+    /// Its text as the reply quotes it, possibly shortened. Empty for an attachment only.
+    pub text: String,
+    /// True when the quoted message had attachments.
+    pub has_attachments: bool,
+}
+
+/// An @mention inside a message's text.
+///
+/// The range counts **UTF-16 code units**, as Signal and QML strings both do, so the UI
+/// can style `text.substring(start, start + length)` directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mention {
+    /// Where the mention starts in `text`, in UTF-16 code units.
+    pub start: u32,
+    /// How long the mention's placeholder is, in UTF-16 code units.
+    pub length: u32,
+    /// Who is mentioned, as the UI should show it (without the @).
+    pub name: String,
+    /// True when it mentions us: highlight it, and it may notify in a muted chat.
+    pub is_me: bool,
 }
 
 /// Whether an attachment's bytes are on this device yet.
@@ -276,10 +387,21 @@ mod tests {
             sent_at_ms: 1,
             status: Some(MessageStatus::Delivered),
             attachments: Vec::new(),
+            extras: MessageExtras::default(),
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["status"], "delivered");
         assert!(json.get("attachments").is_none(), "left out when empty");
+        for extra in [
+            "kind",
+            "reactions",
+            "quote",
+            "edited_at_ms",
+            "deleted",
+            "mentions",
+        ] {
+            assert!(json.get(extra).is_none(), "{extra} left out when empty");
+        }
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
     }
 
@@ -304,6 +426,7 @@ mod tests {
                 voice_note: false,
                 state: AttachmentState::NotDownloaded,
             }],
+            extras: MessageExtras::default(),
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["attachments"][0]["state"], "not_downloaded");
@@ -312,5 +435,61 @@ mod tests {
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
         let variant: AttachmentVariant = serde_json::from_str(r#""thumbnail""#).unwrap();
         assert_eq!(variant, AttachmentVariant::Thumbnail);
+    }
+
+    #[test]
+    fn extras_sit_beside_the_other_fields_and_round_trip() {
+        let msg = Message {
+            id: MessageId::try_from("m2").unwrap(),
+            chat: ChatId::try_from("chat-1").unwrap(),
+            from_me: false,
+            sender_name: Some("Ana".into()),
+            text: "\u{FFFC} mirá esto".into(),
+            sent_at_ms: 10,
+            status: None,
+            attachments: Vec::new(),
+            extras: MessageExtras {
+                kind: MessageKind::Text,
+                reactions: vec![Reaction {
+                    emoji: "❤️".into(),
+                    from_me: true,
+                    sender_name: None,
+                    sent_at_ms: 12,
+                }],
+                quote: Some(Quote {
+                    message: Some(MessageId::try_from("m1").unwrap()),
+                    from_me: true,
+                    sender_name: None,
+                    text: "hola".into(),
+                    has_attachments: false,
+                }),
+                edited_at_ms: Some(11),
+                deleted: false,
+                mentions: vec![Mention {
+                    start: 0,
+                    length: 1,
+                    name: "Martín".into(),
+                    is_me: false,
+                }],
+            },
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert!(json.get("extras").is_none(), "flattened");
+        assert!(json.get("kind").is_none(), "text is the default");
+        assert_eq!(json["reactions"][0]["emoji"], "❤️");
+        assert_eq!(json["quote"]["message"], "m1");
+        assert_eq!(json["edited_at_ms"], 11);
+        assert!(json.get("deleted").is_none());
+        assert_eq!(json["mentions"][0]["name"], "Martín");
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
+
+        let call: Message = serde_json::from_value(serde_json::json!({
+            "id": "m3", "chat": "chat-1", "from_me": false, "sender_name": null,
+            "text": "Missed voice call", "sent_at_ms": 1, "status": null,
+            "kind": "call", "deleted": true,
+        }))
+        .unwrap();
+        assert_eq!(call.extras.kind, MessageKind::Call);
+        assert!(call.extras.deleted);
     }
 }

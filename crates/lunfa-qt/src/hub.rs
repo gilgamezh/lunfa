@@ -113,6 +113,8 @@ pub(crate) struct UiHub {
     account: Option<AccountId>,
     /// Every linked account, in the core's order.
     account_ids: Vec<AccountId>,
+    /// The accounts' profile names, for those the core knows (#109).
+    account_names: HashMap<AccountId, String>,
     /// The shown account's chats.
     chats: ChatList,
     /// The other accounts' chats, kept current for their unread counts and notifications.
@@ -244,6 +246,7 @@ impl UiHub {
             pending: HashMap::new(),
             account: None,
             account_ids: Vec::new(),
+            account_names: HashMap::new(),
             chats: ChatList::default(),
             others: HashMap::new(),
             timeline: Timeline::default(),
@@ -1150,6 +1153,11 @@ impl UiHub {
                     n => n.to_string(),
                 };
                 update!(self.accounts = text, accounts_changed);
+                self.account_names = accounts
+                    .iter()
+                    .filter_map(|a| Some((a.id.clone(), a.name.clone()?)))
+                    .filter(|(_, name)| !name.trim().is_empty())
+                    .collect();
                 self.accounts_listed(accounts.into_iter().map(|a| a.id).collect());
             }
             Event::Chats {
@@ -1433,14 +1441,22 @@ impl UiHub {
         self.sync_history();
     }
 
-    /// "Account 2", when more than one is linked. Until the core gives accounts a name
-    /// (#27), their place in the list is all there is.
+    /// The account's profile name ("Club"), when more than one is linked; "Account 2"
+    /// (its place in the list) while the core doesn't know the name.
     fn account_label(&self, account: &AccountId) -> Option<String> {
         if self.account_ids.len() < 2 {
             return None;
         }
         let at = self.account_ids.iter().position(|a| a == account)?;
-        Some(format!("Account {}", at.saturating_add(1)))
+        Some(self.account_name_or_place(account, at))
+    }
+
+    /// The account's profile name, or "Account N" for the one at `at` in the list.
+    fn account_name_or_place(&self, account: &AccountId, at: usize) -> String {
+        self.account_names
+            .get(account)
+            .cloned()
+            .unwrap_or_else(|| format!("Account {}", at.saturating_add(1)))
     }
 
     /// Notifies about `message` unless it is ours or its chat is on screen. Before the
@@ -1778,11 +1794,23 @@ impl UiHub {
                 } else {
                     self.others.get(id).map_or(0, ChatList::unread_total)
                 };
-                let n = i.saturating_add(1);
+                let label = if many {
+                    self.account_name_or_place(id, i)
+                } else {
+                    self.account_names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| String::from("Account"))
+                };
+                // The name's initials, or the account's place in the list.
+                let initials = match self.account_names.get(id) {
+                    Some(name) => format::initials(name),
+                    None => i.saturating_add(1).to_string(),
+                };
                 serde_json::json!({
                     "id": id.as_str(),
-                    "label": if many { format!("Account {n}") } else { String::from("Account") },
-                    "initials": n.to_string(),
+                    "label": label,
+                    "initials": initials,
                     "unread": unread,
                     "current": current,
                 })
@@ -3547,7 +3575,8 @@ mod tests {
         let list = account_list(&rig);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["current"], true, "the first is shown");
-        assert_eq!(list[1]["label"], "Account 2");
+        assert_eq!(list[1]["label"], "Club", "the profile name (#109)");
+        assert_eq!(list[1]["initials"], "C");
         assert_eq!(list[1]["unread"], 8);
         let first: i64 = rig
             .models
@@ -3605,7 +3634,7 @@ mod tests {
         let [NotifyOp::Show(toast)] = notes.as_slice() else {
             panic!("one notification, got {notes:?}");
         };
-        assert_eq!(toast.title, "Lucas · Account 2");
+        assert_eq!(toast.title, "Lucas · Club");
         assert_eq!(toast.body, "¿Y?");
         assert_eq!(
             rig.models.chat_titles(),

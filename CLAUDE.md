@@ -12,7 +12,7 @@ Until 05/12/2026 the code name was "signaal". It was dropped because it means "s
 
 **Status (07/12/2026):** M0 is nearly done on staging: link, send and receive text,
 chats and history, mark read, and a Link & Sync spike. **The tasks and the plan are
-GitHub issues** (https://github.com/gilgamezh/lunfa/issues, by milestone and label;
+GitHub issues** (https://github.com/rosarigasinos/lunfa/issues, by milestone and label;
 how to use them is in `AGENTS.md`, "Teams"). **Rules for any agent are in `AGENTS.md`**;
 this file adds the Claude-specific parts.
 
@@ -210,8 +210,11 @@ to see QML warnings (the smoke check does).
 
 ## Git and conventions
 
-- Remote: the GitHub repo `gilgamezh/lunfa`, **public since 06/12/2026** (not
-  announced yet). Work on a branch and push it; Nico merges to `main`.
+- Remote: the GitHub repo `rosarigasinos/lunfa`, **public since 06/12/2026** (not
+  announced yet). It moved from `gilgamezh/lunfa` to the `rosarigasinos` organisation
+  on 14/12/2026 to get a merge queue; the old URL redirects. Work on a branch and push
+  it; Nico puts PRs in the merge queue, which merges them to `main`. Don't merge `main`
+  into your branch just to stay current (see `AGENTS.md`).
 - **Stage by path, never `git add -A`.**
 - **Commits:** one logical change each, with an imperative subject. End with the
   attribution lines the session provides.

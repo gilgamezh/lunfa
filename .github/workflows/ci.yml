@@ -12,10 +12,13 @@
 # - macOS and Windows (the `app` jobs) don't run on pull requests (14/12/2026): with ~20
 #   agent PRs open, the 5 concurrent macOS runners GitHub gives a free account queued
 #   macOS jobs for 10+ minutes and held every PR's `CI passed`. Linux checks everything
-#   on each PR push (fmt, clippy, tests, Linux smoke); macOS and Windows run on main after
-#   each merge, on a merge queue if the repo ever gets one, on "Run workflow", and on a
-#   PR that carries the `all-os` label (from its next push on). A UI PR that needs
-#   Windows or macOS screenshots for review adds the label.
+#   on each PR push (fmt, clippy, tests, Linux smoke); macOS and Windows run in the merge
+#   queue (on each queued PR, on top of main and the PRs ahead of it), on main after each
+#   merge, on "Run workflow", and on a PR that carries the `all-os` label (from its next
+#   push on). A UI PR that needs Windows or macOS screenshots for review adds the label.
+# - Main has a merge queue (14/12/2026, after the move to the `rosarigasinos` org): main
+#   only moves to a commit that passed CI, on all three OSes when the app's code changed.
+#   The ruleset caps it at 3 queue builds at once, so it can't use up the 5 macOS runners.
 # - The ruleset on main requires only `CI passed`, the last job. Skipped jobs can't be
 #   required by name: a skipped matrix job reports as `app (${{ matrix.os }})`, never as
 #   `app (macos-15)`, so the required check would stay pending.
@@ -25,7 +28,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Only fires if the repo has a merge queue (organisation repos); harmless otherwise.
+  # The merge queue on main (see "Cost rules" at the top).
   merge_group:
   schedule:
     - cron: "17 5 * * *" # daily: catch new RustSec advisories

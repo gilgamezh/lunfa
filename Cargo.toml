@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.95.0" # presage uses if-let guards (stable in 1.95); sqlx 0.9 needs 1.94. Raise deliberately
 license = "AGPL-3.0-only"
 publish = false
-repository = "https://github.com/gilgamezh/lunfa"
+repository = "https://github.com/rosarigasinos/lunfa"
 
 [workspace.dependencies]
 lunfa-core = { path = "crates/lunfa-core" }

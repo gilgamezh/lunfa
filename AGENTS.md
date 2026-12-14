@@ -66,7 +66,7 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
 - **The UI builds on demo data:** `make run-demo` (`--backend demo`) shows believable
   chats, messages that arrive on their own, and ticks and replies after a send. When
   presage catches up, the same screens show real data.
-- **Tasks are GitHub issues** on `gilgamezh/lunfa` (since 07/12/2026; the old
+- **Tasks are GitHub issues** on `rosarigasinos/lunfa` (since 07/12/2026; the old
   `.tasks/` files are history).
   - **Labels:** `core` or `ui` says which team owns it. `api-request`: the UI asks
     the core for a command or event (#23 explains how). `decision`: Nico decides.
@@ -83,8 +83,13 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
   - Issues are public: no phone numbers, real names, keys or message text in them.
 - **Stay in your crates.** Shared files (root `Cargo.toml`, `Cargo.lock`, `Makefile`, CI,
   docs) change in small separate commits, and you mention them in your PR.
-- **One task, one PR,** rebased on `main`. UI PRs include screenshots (`make smoke`, or
+- **One task, one PR,** branched from `main`. UI PRs include screenshots (`make smoke`, or
   the running app) and, when the design is open, two or three variants for Nico.
+- **Main has a merge queue** (14/12/2026). Nico queues a PR; the queue tests it on top
+  of main and the PRs ahead of it, on Linux, macOS and Windows, and main moves only if
+  that passes. So don't merge or rebase `main` into your branch just to stay current.
+  Do it only when GitHub shows a conflict, or when you need something that landed
+  since. A PR thrown out of the queue says why on the PR: fix it and tell Nico.
 
 ## Scope
 

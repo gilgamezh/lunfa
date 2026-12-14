@@ -12,6 +12,7 @@
 use lunfa_core::{ChatId, Message, MessageId, MessageStatus};
 use qtbridge::QModelItem;
 
+use crate::attachments;
 use crate::format::{self, Clock};
 use crate::models::ModelOp;
 
@@ -46,6 +47,8 @@ pub(crate) struct MessageRow {
     pub(crate) grouped: bool,
     /// Colour for the sender's name, an index into QML's `Theme.tints`.
     pub(crate) tint: i32,
+    /// The attachments as JSON (`attachments::describe`), or empty when there are none.
+    pub(crate) attachments: String,
 }
 
 fn status_name(status: Option<MessageStatus>) -> &'static str {
@@ -92,6 +95,7 @@ fn decorate(
             String::new()
         },
         grouped: !new_day && author_continues && close,
+        attachments: attachments::describe(&message.attachments),
     }
 }
 
@@ -142,6 +146,14 @@ impl Timeline {
     /// Whether the newest message is in the window.
     pub(crate) fn at_latest(&self) -> bool {
         self.at_latest
+    }
+
+    /// A loaded message of the open chat.
+    pub(crate) fn find(&self, id: &MessageId) -> Option<&Message> {
+        self.entries
+            .iter()
+            .map(|e| &e.message)
+            .find(|m| &m.id == id)
     }
 
     /// The oldest loaded message: the `before` for the next older page.
@@ -388,6 +400,7 @@ pub(crate) mod tests {
             sent_at_ms: at,
             status: sender.is_none().then_some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         }
     }
 
@@ -648,6 +661,24 @@ pub(crate) mod tests {
         assert!(
             timeline.newest_stored().is_none(),
             "the newest are not loaded"
+        );
+    }
+
+    #[test]
+    fn an_attachment_state_change_redraws_its_row() {
+        let (mut t, mut model) = opened(false);
+        let mut m = msg("m0", Some("Ana"), NOW);
+        m.attachments = vec![crate::attachments::tests::picture("p", Some(4), Some(3))];
+        play(&mut model, t.show_latest(&CLOCK, vec![m.clone()], false));
+        assert!(model[0].attachments.contains("not_downloaded"));
+        assert!(t.find(&m.id).is_some());
+        if let Some(a) = m.attachments.first_mut() {
+            a.state = lunfa_core::AttachmentState::Ready;
+        }
+        let ops = t.update(&CLOCK, m);
+        assert!(
+            matches!(ops.as_slice(), [ModelOp::Set(0, r)] if r.attachments.contains("\"ready\"")),
+            "{ops:?}"
         );
     }
 }

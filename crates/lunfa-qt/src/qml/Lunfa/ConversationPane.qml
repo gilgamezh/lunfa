@@ -27,6 +27,19 @@ Rectangle {
     signal loadOlderRequested()
     signal loadLatestRequested()
 
+    // Attachments (#33). Message bubbles reach these through their `media` property.
+    // function(messageKey, attachmentKey) -> data: URL of the thumbnail, or "" while it
+    // loads (asking starts the load).
+    property var thumbnail: function (messageKey, attachmentKey) { return "" }
+    // function(messageKey, attachmentKey) -> why it couldn't be loaded, or "".
+    property var problem: function (messageKey, attachmentKey) { return "" }
+    signal retryRequested(string messageKey, string attachmentKey)
+    signal pictureOpened(string messageKey, string attachmentKey)
+    // Main.qml forwards the hub's signal here. Handlers only take the values.
+    signal attachmentLoaded(string message, string attachment, string url, string problem)
+    function retry(messageKey, attachmentKey) { pane.retryRequested(messageKey, attachmentKey) }
+    function openPicture(messageKey, attachmentKey) { pane.pictureOpened(messageKey, attachmentKey) }
+
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,
     // when it was at the bottom, stays there.
@@ -135,6 +148,7 @@ Rectangle {
         delegate: MessageDelegate {
             width: timeline.width
             sideMargin: timeline.sideMargin
+            media: pane
         }
 
         // Stay at the bottom while new messages come in, if we were there. Inserts and

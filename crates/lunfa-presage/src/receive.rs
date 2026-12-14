@@ -282,7 +282,7 @@ async fn push_text(
         }
     };
     let chat = history::chat_row(store, &text.chat, &text, unread).await;
-    let message = history::message(store, &mut history::Names::default(), text).await;
+    let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {
         return true;
     };

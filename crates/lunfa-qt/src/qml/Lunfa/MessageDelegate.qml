@@ -15,6 +15,10 @@ Item {
     required property string day
     required property bool grouped
     required property int tint
+    // JSON from attachments.rs (`describe`), or empty.
+    required property string attachments
+    // ConversationPane: loads thumbnails and opens pictures.
+    property var media: null
 
     // Space left and right of the messages (ListView sets the delegate's x itself).
     property real sideMargin: 16
@@ -22,6 +26,18 @@ Item {
 
     readonly property real topGap: grouped ? 2 : 6
     readonly property real maxBubble: Math.min(Theme.bubbleMaxWidth, viewWidth * 0.72)
+
+    readonly property var parsed: attachments.length > 0 ? JSON.parse(attachments) : null
+    readonly property var album: parsed && parsed.album ? parsed.album : null
+    readonly property var files: parsed ? parsed.files : []
+    readonly property bool hasText: text.length > 0
+    // Only pictures: the time sits on the picture.
+    readonly property bool mediaOnly: album !== null && !hasText && files.length === 0
+    // Space between a picture and the bubble's edge.
+    readonly property real mediaInset: 3
+    // How wide a voice note or file row asks to be.
+    readonly property real fileRowWidth: 240
+    readonly property real albumWidth: album !== null ? Math.min(album.width, maxBubble - 2 * mediaInset) : 0
 
     implicitHeight: column.implicitHeight + topGap
 
@@ -65,21 +81,26 @@ Item {
                 id: bubble
 
                 x: message.mine ? parent.width - width : 0
-                width: Math.min(message.maxBubble, Math.max(body.implicitWidth, nameText.visible ? nameText.implicitWidth : 0, meta.implicitWidth) + 2 * Theme.bubblePadding)
-                height: content.implicitHeight + 2 * Theme.bubblePadding
+                width: message.album !== null
+                    ? message.albumWidth + 2 * message.mediaInset
+                    : Math.min(message.maxBubble, Math.max(message.hasText ? body.implicitWidth : 0,
+                                                           nameText.visible ? nameText.implicitWidth : 0,
+                                                           message.files.length > 0 ? message.fileRowWidth : 0,
+                                                           meta.implicitWidth) + 2 * Theme.bubblePadding)
+                height: content.implicitHeight + content.y + (message.mediaOnly ? message.mediaInset : Theme.bubblePadding)
                 radius: Theme.bubbleRadius
                 color: message.mine ? Theme.bubbleMine : Theme.bubbleTheirs
 
-
                 Column {
                     id: content
-                    x: Theme.bubblePadding
-                    y: Theme.bubblePadding
-                    width: bubble.width - 2 * Theme.bubblePadding
-                    spacing: 2
+                    // Pictures sit close to the bubble's edge; text keeps its padding.
+                    y: message.album !== null && !nameText.visible ? message.mediaInset : Theme.bubblePadding
+                    width: bubble.width
+                    spacing: 4
 
                     Text {
                         id: nameText
+                        x: Theme.bubblePadding
                         visible: message.show_sender
                         text: message.sender
                         color: Theme.tint(message.tint)
@@ -87,13 +108,65 @@ Item {
                         font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
-                        width: Math.min(implicitWidth, content.width)
+                        width: Math.min(implicitWidth, bubble.width - 2 * Theme.bubblePadding)
+                    }
+
+                    AttachmentAlbum {
+                        id: albumView
+                        visible: message.album !== null
+                        x: message.mediaInset
+                        width: message.albumWidth
+                        height: message.album !== null ? Math.round(message.albumWidth * message.album.ratio) : 0
+                        info: message.album
+                        messageKey: message.key
+                        media: message.media
+
+                        // Time and ticks on the picture when there is nothing under it.
+                        Rectangle {
+                            z: 1
+                            visible: message.mediaOnly
+                            anchors { right: parent.right; bottom: parent.bottom; margins: 6 }
+                            width: overlayMeta.implicitWidth + 12
+                            height: overlayMeta.implicitHeight + 4
+                            radius: height / 2
+                            color: "#80000000"
+
+                            MessageMeta {
+                                id: overlayMeta
+                                anchors.centerIn: parent
+                                time: message.time
+                                status: message.status
+                                mine: message.mine
+                                onPicture: true
+                            }
+                        }
+                    }
+
+                    Column {
+                        id: fileColumn
+                        visible: message.files.length > 0
+                        x: Theme.bubblePadding
+                        width: bubble.width - 2 * Theme.bubblePadding
+                        spacing: 4
+
+                        Repeater {
+                            model: message.files
+
+                            AttachmentRow {
+                                required property var modelData
+                                info: modelData
+                                mine: message.mine
+                                width: fileColumn.width
+                            }
+                        }
                     }
 
                     // Message text is always plain text: never rich text from strangers.
                     Text {
                         id: body
-                        width: content.width
+                        visible: message.hasText
+                        x: Theme.bubblePadding
+                        width: bubble.width - 2 * Theme.bubblePadding
                         text: message.text
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
@@ -103,35 +176,13 @@ Item {
                     }
 
                     // Time and ticks
-                    Row {
+                    MessageMeta {
                         id: meta
-                        anchors.right: parent.right
-                        spacing: 4
-
-                        Text {
-                            text: message.time
-                            color: Theme.secondary
-                            font.pixelSize: Theme.fontSmall - 1
-                        }
-
-                        Text {
-                            visible: message.mine && message.status.length > 0
-                            text: {
-                                switch (message.status) {
-                                case "sending": return "◷"
-                                case "sent": return "✓"
-                                case "delivered":
-                                case "read": return "✓✓"
-                                case "failed": return qsTr("! Not sent")
-                                default: return ""
-                                }
-                            }
-                            color: message.status === "read" ? Theme.accent
-                                 : message.status === "failed" ? Theme.danger
-                                 : Theme.secondary
-                            font.pixelSize: Theme.fontSmall - 1
-                            font.weight: Font.DemiBold
-                        }
+                        visible: !message.mediaOnly
+                        x: bubble.width - Theme.bubblePadding - implicitWidth
+                        time: message.time
+                        status: message.status
+                        mine: message.mine
                     }
                 }
             }

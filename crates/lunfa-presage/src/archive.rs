@@ -188,7 +188,7 @@ pub(crate) fn read(encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<ArchiveSumm
 }
 
 /// Strips the optional header, checks the HMAC and decrypts. Returns the gzip stream.
-fn decrypt(mut encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<Vec<u8>, ArchiveError> {
+pub(crate) fn decrypt(mut encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<Vec<u8>, ArchiveError> {
     if u64::try_from(encrypted.len()).map_or(true, |len| len > MAX_ARCHIVE_BYTES) {
         return Err(ArchiveError::TooLarge);
     }
@@ -229,29 +229,57 @@ fn header_len(bytes: &[u8]) -> Result<usize, ArchiveError> {
 }
 
 /// Decompresses a decrypted archive and counts its frames.
-///
-/// Reads one gzip member and stops: phones pad the compressed stream with zeros before
-/// encrypting it (libsignal's `src/padding.rs`), and those must be ignored.
 pub(crate) fn summarize(compressed: &[u8]) -> Result<ArchiveSummary, ArchiveError> {
-    let gunzip = flate2::read::GzDecoder::new(compressed);
-    let mut reader = BufReader::new(Limited {
-        inner: gunzip,
-        left: MAX_PLAIN_BYTES,
-        read: 0,
-    });
-    let info = next_frame(&mut reader)?.ok_or(ArchiveError::Frames("no BackupInfo"))?;
-    let info = proto::BackupInfo::decode(info.as_slice())
-        .map_err(|_| ArchiveError::Frames("BackupInfo does not decode"))?;
+    let mut frames = FrameReader::new(compressed)?;
     let mut counter = Counter::default();
-    while let Some(frame) = next_frame(&mut reader)? {
+    while let Some(frame) = frames.next_frame()? {
         let frame = proto::Frame::decode(frame.as_slice())
             .map_err(|_| ArchiveError::Frames("a frame does not decode"))?;
         counter.frame(frame);
     }
     let mut summary = counter.finish();
-    summary.version = info.version;
-    summary.plain_bytes = reader.get_ref().read;
+    summary.version = frames.version;
+    summary.plain_bytes = frames.plain_bytes();
     Ok(summary)
+}
+
+/// The frames of a decrypted archive, one at a time, decompressed as they are read.
+///
+/// Reads one gzip member and stops: phones pad the compressed stream with zeros before
+/// encrypting it (libsignal's `src/padding.rs`), and those must be ignored.
+pub(crate) struct FrameReader<'a> {
+    reader: BufReader<Limited<flate2::read::GzDecoder<&'a [u8]>>>,
+    /// The `Backups.proto` version the phone wrote (from `BackupInfo`).
+    pub(crate) version: u64,
+}
+
+impl<'a> FrameReader<'a> {
+    /// Reads the `BackupInfo` frame and stops before the first `Frame`.
+    pub(crate) fn new(compressed: &'a [u8]) -> Result<Self, ArchiveError> {
+        let gunzip = flate2::read::GzDecoder::new(compressed);
+        let mut reader = BufReader::new(Limited {
+            inner: gunzip,
+            left: MAX_PLAIN_BYTES,
+            read: 0,
+        });
+        let info = next_frame(&mut reader)?.ok_or(ArchiveError::Frames("no BackupInfo"))?;
+        let info = proto::BackupInfo::decode(info.as_slice())
+            .map_err(|_| ArchiveError::Frames("BackupInfo does not decode"))?;
+        Ok(Self {
+            reader,
+            version: info.version,
+        })
+    }
+
+    /// The next encoded `Frame`, or `None` at the end.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        next_frame(&mut self.reader)
+    }
+
+    /// Decompressed bytes read so far.
+    pub(crate) fn plain_bytes(&self) -> u64 {
+        self.reader.get_ref().read
+    }
 }
 
 /// The next varint-delimited frame, or `None` at the end of the stream.

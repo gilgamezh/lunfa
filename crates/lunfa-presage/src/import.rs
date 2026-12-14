@@ -1,0 +1,678 @@
+//! Link & Sync import (#31): turns a decrypted archive's frames into chats, messages,
+//! attachments, reactions and read marks in the app database (D5, #26).
+//!
+//! Frames are read one at a time ([`FrameReader`]), so the decompressed archive is never
+//! held whole. Each message goes through [`AppDb::save_message`], which merges rather
+//! than duplicates: running an import twice, or after the same messages arrived live,
+//! changes nothing (`SPEC.md`, "Merge, never duplicate").
+//!
+//! Ids are the ones the presage backend gives the same chats and messages live
+//! ([`Chat::id`], [`convert::message_id`]), so imported and live history are one.
+//!
+//! What this first slice imports, and what it leaves out on purpose:
+//!
+//! - **Imported:** one-to-one chats, groups and Note to Self; text messages with their
+//!   attachments' descriptions; reactions; delivery status of our messages; read state.
+//! - **Skipped, and counted:** disappearing messages (their timers are enforced in #38,
+//!   and a message must not outlive its timer), view-once media, stickers, chat updates,
+//!   deleted messages, payments, polls and the rest of `ChatItem.item`.
+//! - **Attachments** are described (type, size, dimensions, blurhash) but not yet
+//!   downloadable: the archive's `FilePointer` is not Signal's `AttachmentPointer`, and
+//!   fetching imported media is #32 and #61.
+//! - **Nothing identifying is kept from contacts but a display name.** Phone numbers in
+//!   the archive are never read (`Contact.e164` is not decoded).
+
+use std::collections::{BTreeMap, HashMap};
+
+use lunfa_core::db::{AppDb, DbError, NewAttachment, NewChat, NewMessage, RecipientId, Saved};
+use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageStatus};
+use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
+use prost::Message as _;
+
+use crate::archive::{ArchiveError, FrameReader};
+use crate::convert::{self, Chat};
+
+/// The title of an imported group without one.
+const UNNAMED_GROUP: &str = "Unnamed group";
+/// The name of a contact the archive gives no name for. Never their number.
+const UNKNOWN_CONTACT: &str = "Unknown";
+/// The title of Note to Self.
+const NOTE_TO_SELF_TITLE: &str = "Note to Self";
+
+/// Why an import stopped. Saved chats and messages stay: importing again fills the rest.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ImportError {
+    /// The archive could not be read.
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    /// The app database refused a write.
+    #[error("could not save imported history: {0}")]
+    Db(#[from] DbError),
+}
+
+/// What an import did. Only counts: nothing here names a person or quotes a message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ImportReport {
+    /// Chats saved (new or updated).
+    pub(crate) chats: u64,
+    /// Messages that were new.
+    pub(crate) messages_inserted: u64,
+    /// Messages that were already there (only their gaps were filled).
+    pub(crate) messages_merged: u64,
+    /// Reactions saved.
+    pub(crate) reactions: u64,
+    /// Chat items not imported, by why (`disappearing`, `view_once`, `update`, …).
+    pub(crate) skipped: BTreeMap<&'static str, u64>,
+}
+
+impl ImportReport {
+    fn skip(&mut self, why: &'static str) {
+        let count = self.skipped.entry(why).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Who an archive recipient id stands for.
+#[derive(Debug, Clone)]
+enum Who {
+    /// This account.
+    Me,
+    /// Someone else, with the name to show.
+    Person(ServiceId, String),
+    /// A group, by master key, with its title.
+    Group([u8; 32], String),
+    /// Something this importer does not import (distribution lists, call links, …).
+    Other,
+}
+
+/// Imports a decrypted, still compressed archive into `db`. `me` is this account's ACI.
+///
+/// # Errors
+///
+/// [`ImportError::Archive`] if the frames can't be read, [`ImportError::Db`] if a write
+/// fails. What was saved before the error stays.
+pub(crate) async fn import(
+    compressed: &[u8],
+    me: Aci,
+    db: &AppDb,
+) -> Result<ImportReport, ImportError> {
+    let mut frames = FrameReader::new(compressed)?;
+    let mut importer = Importer {
+        me,
+        db,
+        recipients: HashMap::new(),
+        chats: HashMap::new(),
+        read_up_to: HashMap::new(),
+        report: ImportReport::default(),
+    };
+    while let Some(frame) = frames.next_frame()? {
+        let frame = proto::Frame::decode(frame.as_slice())
+            .map_err(|_| ArchiveError::Frames("a frame does not decode"))?;
+        importer.frame(frame).await?;
+    }
+    for (chat, up_to) in &importer.read_up_to {
+        db.mark_read(chat, *up_to).await?;
+    }
+    Ok(importer.report)
+}
+
+struct Importer<'a> {
+    me: Aci,
+    db: &'a AppDb,
+    recipients: HashMap<u64, Who>,
+    /// Archive chat id to the chat, and our id for it.
+    chats: HashMap<u64, (Chat, ChatId)>,
+    /// The newest read message from others, per chat.
+    read_up_to: HashMap<ChatId, u64>,
+    report: ImportReport,
+}
+
+impl Importer<'_> {
+    async fn frame(&mut self, frame: proto::Frame) -> Result<(), ImportError> {
+        use proto::frame::Item;
+        match frame.item {
+            Some(Item::Recipient(recipient)) => self.recipient(recipient).await,
+            Some(Item::Chat(chat)) => self.chat(&chat).await,
+            Some(Item::ChatItem(item)) => self.item(item).await,
+            // Account settings, sticker packs, calls and the rest: not imported.
+            _ => Ok(()),
+        }
+    }
+
+    async fn recipient(&mut self, recipient: proto::Recipient) -> Result<(), ImportError> {
+        use proto::recipient::Destination;
+        let who = match recipient.destination {
+            Some(Destination::SelfRecipient(_)) => Who::Me,
+            Some(Destination::Contact(contact)) => match service_id(&contact) {
+                Some(id) => Who::Person(id, contact_name(&contact)),
+                None => Who::Other,
+            },
+            Some(Destination::Group(group)) => match <[u8; 32]>::try_from(group.master_key) {
+                Ok(key) => Who::Group(key, group_title(group.snapshot.as_ref())),
+                Err(_) => Who::Other,
+            },
+            None => Who::Other,
+        };
+        if let Who::Person(id, name) = &who
+            && let Some(recipient_id) = recipient_id(*id)
+        {
+            self.db.save_recipient(&recipient_id, name).await?;
+        }
+        self.recipients.insert(recipient.id, who);
+        Ok(())
+    }
+
+    async fn chat(&mut self, chat: &proto::Chat) -> Result<(), ImportError> {
+        let (target, title) = match self.recipients.get(&chat.recipient_id) {
+            Some(Who::Me) => (Chat::NoteToSelf, NOTE_TO_SELF_TITLE.to_owned()),
+            Some(Who::Person(id, name)) => (Chat::Direct(*id), name.clone()),
+            Some(Who::Group(key, title)) => (Chat::Group(*key), title.clone()),
+            Some(Who::Other) | None => return Ok(()),
+        };
+        let Some(id) = target.id() else {
+            return Ok(());
+        };
+        let kind: ChatKind = target.kind();
+        self.db
+            .save_chat(&NewChat {
+                id: id.clone(),
+                kind,
+                title,
+            })
+            .await?;
+        self.report.chats = self.report.chats.saturating_add(1);
+        self.chats.insert(chat.id, (target, id));
+        Ok(())
+    }
+
+    async fn item(&mut self, item: proto::ChatItem) -> Result<(), ImportError> {
+        use proto::chat_item::{Direction, Item};
+        let Some((_, chat)) = self.chats.get(&item.chat_id).cloned() else {
+            self.report.skip("no_chat");
+            return Ok(());
+        };
+        let message = match item.item {
+            Some(Item::StandardMessage(message)) => message,
+            other => {
+                self.report.skip(match other {
+                    Some(Item::ViewOnceMessage(_)) => "view_once",
+                    Some(Item::UpdateMessage(_)) => "update",
+                    Some(Item::StickerMessage(_)) => "sticker",
+                    Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => "deleted",
+                    _ => "other",
+                });
+                return Ok(());
+            }
+        };
+        if item.expires_in_ms.is_some_and(|ms| ms > 0) {
+            self.report.skip("disappearing");
+            return Ok(());
+        }
+        let (author, from_me) = match (self.recipients.get(&item.author_id), &item.direction) {
+            (Some(Who::Me), Some(Direction::Outgoing(_))) => (ServiceId::from(self.me), true),
+            (Some(Who::Person(id, _)), Some(Direction::Incoming(_))) => (*id, false),
+            _ => {
+                self.report.skip("no_author");
+                return Ok(());
+            }
+        };
+        let (received_at_ms, status, read) = match &item.direction {
+            Some(Direction::Incoming(details)) => (details.date_received, None, details.read),
+            Some(Direction::Outgoing(details)) => (
+                details.date_received,
+                send_status(&details.send_status),
+                false,
+            ),
+            _ => (item.date_sent, None, false),
+        };
+        let body = message
+            .text
+            .map(|text| text.body)
+            .filter(|body| !body.trim().is_empty());
+        let attachments: Vec<NewAttachment> =
+            message.attachments.iter().filter_map(attachment).collect();
+        if body.is_none() && attachments.is_empty() {
+            self.report.skip("empty");
+            return Ok(());
+        }
+        let (Some(id), Some(author_id)) = (
+            convert::message_id(item.date_sent, &author),
+            recipient_id(author),
+        ) else {
+            self.report.skip("bad_id");
+            return Ok(());
+        };
+        let saved = self
+            .db
+            .save_message(&NewMessage {
+                id: id.clone(),
+                chat: chat.clone(),
+                author: author_id,
+                from_me,
+                sent_at_ms: item.date_sent,
+                received_at_ms: if received_at_ms == 0 {
+                    item.date_sent
+                } else {
+                    received_at_ms
+                },
+                body,
+                status,
+                attachments,
+            })
+            .await?;
+        match saved {
+            Saved::Inserted => {
+                self.report.messages_inserted = self.report.messages_inserted.saturating_add(1);
+            }
+            Saved::Merged => {
+                self.report.messages_merged = self.report.messages_merged.saturating_add(1);
+            }
+        }
+        if read {
+            let mark = self.read_up_to.entry(chat).or_default();
+            *mark = (*mark).max(item.date_sent);
+        }
+        for reaction in &message.reactions {
+            let author = match self.recipients.get(&reaction.author_id) {
+                Some(Who::Me) => recipient_id(ServiceId::from(self.me)),
+                Some(Who::Person(id, _)) => recipient_id(*id),
+                _ => None,
+            };
+            let Some(author) = author.filter(|_| !reaction.emoji.is_empty()) else {
+                continue;
+            };
+            if self
+                .db
+                .save_reaction(&id, &author, &reaction.emoji, reaction.sent_timestamp)
+                .await?
+            {
+                self.report.reactions = self.report.reactions.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The recipient id the app database uses for a person: the same text as their chat id.
+fn recipient_id(id: ServiceId) -> Option<RecipientId> {
+    let chat = Chat::Direct(id).id()?;
+    RecipientId::try_from(chat.as_str()).ok()
+}
+
+fn service_id(contact: &proto::Contact) -> Option<ServiceId> {
+    if let Some(aci) = contact
+        .aci
+        .as_deref()
+        .and_then(|b| <[u8; 16]>::try_from(b).ok())
+    {
+        return Some(Aci::from_uuid_bytes(aci).into());
+    }
+    let pni = contact
+        .pni
+        .as_deref()
+        .and_then(|b| <[u8; 16]>::try_from(b).ok())?;
+    Some(Pni::from_uuid_bytes(pni).into())
+}
+
+/// The name Signal shows: the nickname we gave, the phone's contact name, the name they
+/// set in their profile, their username. Never their number.
+fn contact_name(contact: &proto::Contact) -> String {
+    let join = |given: &str, family: &str| {
+        let name = format!("{} {}", given.trim(), family.trim());
+        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+    };
+    contact
+        .nickname
+        .as_ref()
+        .and_then(|n| join(&n.given, &n.family))
+        .or_else(|| join(&contact.system_given_name, &contact.system_family_name))
+        .or_else(|| join(&contact.system_nickname, ""))
+        .or_else(|| {
+            join(
+                contact.profile_given_name.as_deref().unwrap_or_default(),
+                contact.profile_family_name.as_deref().unwrap_or_default(),
+            )
+        })
+        .or_else(|| contact.username.as_deref().and_then(|u| join(u, "")))
+        .unwrap_or_else(|| UNKNOWN_CONTACT.to_owned())
+}
+
+fn group_title(snapshot: Option<&proto::GroupSnapshot>) -> String {
+    use proto::group_attribute_blob::Content;
+    snapshot
+        .and_then(|s| s.title.as_ref())
+        .and_then(|t| match &t.content {
+            Some(Content::Title(title)) => Some(title.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| UNNAMED_GROUP.to_owned())
+}
+
+/// The furthest any recipient got, as the timeline shows one tick state for a message.
+fn send_status(statuses: &[proto::SendStatus]) -> Option<MessageStatus> {
+    use proto::send_status::Delivery;
+    let rank = |status: MessageStatus| match status {
+        MessageStatus::Failed => 0,
+        MessageStatus::Sending => 1,
+        MessageStatus::Sent => 2,
+        MessageStatus::Delivered => 3,
+        MessageStatus::Read => 4,
+    };
+    statuses
+        .iter()
+        .filter_map(|s| match s.delivery {
+            None | Some(Delivery::Pending(_)) => Some(MessageStatus::Sending),
+            Some(Delivery::Sent(_)) => Some(MessageStatus::Sent),
+            Some(Delivery::Delivered(_)) => Some(MessageStatus::Delivered),
+            Some(Delivery::Read(_) | Delivery::Viewed(_)) => Some(MessageStatus::Read),
+            Some(Delivery::Failed(_)) => Some(MessageStatus::Failed),
+            Some(Delivery::Skipped(_)) => None,
+        })
+        .max_by_key(|s| rank(*s))
+}
+
+fn attachment(attachment: &proto::MessageAttachment) -> Option<NewAttachment> {
+    /// `MessageAttachment.Flag.VOICE_MESSAGE`.
+    const VOICE_MESSAGE: i32 = 1;
+    let pointer = attachment.pointer.as_ref()?;
+    let content_type = pointer
+        .content_type
+        .clone()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let voice_note = attachment.flag == VOICE_MESSAGE;
+    // File names only for files: phones can put metadata in them (#61).
+    let is_media = voice_note
+        || ["image/", "video/", "audio/"]
+            .iter()
+            .any(|p| content_type.starts_with(p));
+    Some(NewAttachment {
+        size_bytes: pointer
+            .locator_info
+            .as_ref()
+            .map_or(0, |l| u64::from(l.size)),
+        width: pointer.width.filter(|w| *w > 0),
+        height: pointer.height.filter(|h| *h > 0),
+        blurhash: pointer.blur_hash.clone().filter(|b| !b.is_empty()),
+        file_name: if is_media {
+            None
+        } else {
+            pointer.file_name.clone().filter(|n| !n.is_empty())
+        },
+        voice_note,
+        content_type,
+        state: AttachmentState::NotDownloaded,
+        pointer: None,
+    })
+}
+
+/// The subset of `Backups.proto` the importer reads, with libsignal's field numbers
+/// (`rust/message-backup/src/proto/backup.proto` at the pinned rev). Fields not listed,
+/// such as `Contact.e164`, are skipped by prost without being read.
+mod proto {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Opaque {}
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Frame {
+        #[prost(oneof = "frame::Item", tags = "2, 3, 4")]
+        pub(super) item: Option<frame::Item>,
+    }
+
+    pub(super) mod frame {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Item {
+            #[prost(message, tag = "2")]
+            Recipient(super::Recipient),
+            #[prost(message, tag = "3")]
+            Chat(super::Chat),
+            #[prost(message, tag = "4")]
+            ChatItem(super::ChatItem),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Recipient {
+        #[prost(uint64, tag = "1")]
+        pub(super) id: u64,
+        #[prost(oneof = "recipient::Destination", tags = "2, 3, 5")]
+        pub(super) destination: Option<recipient::Destination>,
+    }
+
+    pub(super) mod recipient {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Destination {
+            #[prost(message, tag = "2")]
+            Contact(super::Contact),
+            #[prost(message, tag = "3")]
+            Group(super::Group),
+            #[prost(message, tag = "5")]
+            SelfRecipient(super::Opaque),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Name {
+        #[prost(string, tag = "1")]
+        pub(super) given: String,
+        #[prost(string, tag = "2")]
+        pub(super) family: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Contact {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub(super) aci: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub(super) pni: Option<Vec<u8>>,
+        #[prost(string, optional, tag = "3")]
+        pub(super) username: Option<String>,
+        #[prost(string, optional, tag = "11")]
+        pub(super) profile_given_name: Option<String>,
+        #[prost(string, optional, tag = "12")]
+        pub(super) profile_family_name: Option<String>,
+        #[prost(message, optional, tag = "16")]
+        pub(super) nickname: Option<Name>,
+        #[prost(string, tag = "18")]
+        pub(super) system_given_name: String,
+        #[prost(string, tag = "19")]
+        pub(super) system_family_name: String,
+        #[prost(string, tag = "20")]
+        pub(super) system_nickname: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Group {
+        #[prost(bytes = "vec", tag = "1")]
+        pub(super) master_key: Vec<u8>,
+        #[prost(message, optional, tag = "5")]
+        pub(super) snapshot: Option<GroupSnapshot>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct GroupSnapshot {
+        #[prost(message, optional, tag = "2")]
+        pub(super) title: Option<GroupAttributeBlob>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct GroupAttributeBlob {
+        #[prost(oneof = "group_attribute_blob::Content", tags = "1")]
+        pub(super) content: Option<group_attribute_blob::Content>,
+    }
+
+    pub(super) mod group_attribute_blob {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Content {
+            #[prost(string, tag = "1")]
+            Title(String),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Chat {
+        #[prost(uint64, tag = "1")]
+        pub(super) id: u64,
+        #[prost(uint64, tag = "2")]
+        pub(super) recipient_id: u64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct ChatItem {
+        #[prost(uint64, tag = "1")]
+        pub(super) chat_id: u64,
+        #[prost(uint64, tag = "2")]
+        pub(super) author_id: u64,
+        #[prost(uint64, tag = "3")]
+        pub(super) date_sent: u64,
+        #[prost(uint64, optional, tag = "5")]
+        pub(super) expires_in_ms: Option<u64>,
+        #[prost(oneof = "chat_item::Direction", tags = "8, 9, 10")]
+        pub(super) direction: Option<chat_item::Direction>,
+        #[prost(
+            oneof = "chat_item::Item",
+            tags = "11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22"
+        )]
+        pub(super) item: Option<chat_item::Item>,
+    }
+
+    pub(super) mod chat_item {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Direction {
+            #[prost(message, tag = "8")]
+            Incoming(super::IncomingDetails),
+            #[prost(message, tag = "9")]
+            Outgoing(super::OutgoingDetails),
+            #[prost(message, tag = "10")]
+            Directionless(super::Opaque),
+        }
+
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Item {
+            #[prost(message, tag = "11")]
+            StandardMessage(super::StandardMessage),
+            #[prost(message, tag = "12")]
+            ContactMessage(super::Opaque),
+            #[prost(message, tag = "13")]
+            StickerMessage(super::Opaque),
+            #[prost(message, tag = "14")]
+            RemoteDeletedMessage(super::Opaque),
+            #[prost(message, tag = "15")]
+            UpdateMessage(super::Opaque),
+            #[prost(message, tag = "16")]
+            PaymentNotification(super::Opaque),
+            #[prost(message, tag = "17")]
+            GiftBadge(super::Opaque),
+            #[prost(message, tag = "18")]
+            ViewOnceMessage(super::Opaque),
+            #[prost(message, tag = "19")]
+            DirectStoryReplyMessage(super::Opaque),
+            #[prost(message, tag = "20")]
+            Poll(super::Opaque),
+            #[prost(message, tag = "22")]
+            AdminDeletedMessage(super::Opaque),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct IncomingDetails {
+        #[prost(uint64, tag = "1")]
+        pub(super) date_received: u64,
+        #[prost(bool, tag = "3")]
+        pub(super) read: bool,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct OutgoingDetails {
+        #[prost(message, repeated, tag = "1")]
+        pub(super) send_status: Vec<SendStatus>,
+        #[prost(uint64, tag = "2")]
+        pub(super) date_received: u64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct SendStatus {
+        #[prost(oneof = "send_status::Delivery", tags = "3, 4, 5, 6, 7, 8, 9")]
+        pub(super) delivery: Option<send_status::Delivery>,
+    }
+
+    pub(super) mod send_status {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Delivery {
+            #[prost(message, tag = "3")]
+            Pending(super::Opaque),
+            #[prost(message, tag = "4")]
+            Sent(super::Opaque),
+            #[prost(message, tag = "5")]
+            Delivered(super::Opaque),
+            #[prost(message, tag = "6")]
+            Read(super::Opaque),
+            #[prost(message, tag = "7")]
+            Viewed(super::Opaque),
+            #[prost(message, tag = "8")]
+            Skipped(super::Opaque),
+            #[prost(message, tag = "9")]
+            Failed(super::Opaque),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct StandardMessage {
+        #[prost(message, optional, tag = "2")]
+        pub(super) text: Option<Text>,
+        #[prost(message, repeated, tag = "3")]
+        pub(super) attachments: Vec<MessageAttachment>,
+        #[prost(message, repeated, tag = "6")]
+        pub(super) reactions: Vec<Reaction>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Text {
+        #[prost(string, tag = "1")]
+        pub(super) body: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Reaction {
+        #[prost(string, tag = "1")]
+        pub(super) emoji: String,
+        #[prost(uint64, tag = "2")]
+        pub(super) author_id: u64,
+        #[prost(uint64, tag = "3")]
+        pub(super) sent_timestamp: u64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct MessageAttachment {
+        #[prost(message, optional, tag = "1")]
+        pub(super) pointer: Option<FilePointer>,
+        #[prost(int32, tag = "2")]
+        pub(super) flag: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct FilePointer {
+        #[prost(string, optional, tag = "4")]
+        pub(super) content_type: Option<String>,
+        #[prost(string, optional, tag = "7")]
+        pub(super) file_name: Option<String>,
+        #[prost(uint32, optional, tag = "8")]
+        pub(super) width: Option<u32>,
+        #[prost(uint32, optional, tag = "9")]
+        pub(super) height: Option<u32>,
+        #[prost(string, optional, tag = "11")]
+        pub(super) blur_hash: Option<String>,
+        #[prost(message, optional, tag = "13")]
+        pub(super) locator_info: Option<LocatorInfo>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct LocatorInfo {
+        #[prost(uint32, tag = "3")]
+        pub(super) size: u32,
+    }
+}
+
+#[cfg(test)]
+mod tests;

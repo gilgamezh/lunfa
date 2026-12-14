@@ -1,0 +1,512 @@
+// A synthetic archive built field by field from Backups.proto's numbers, so the tests do
+// not share the importer's own structs.
+
+use std::io::Write as _;
+
+use lunfa_core::db::{APP_DB_FILE, DbKey};
+use lunfa_core::{AttachmentState, ChatSummary, MessageId};
+
+use super::*;
+
+const ME: [u8; 16] = [1; 16];
+const ANA: [u8; 16] = [2; 16];
+const NAMELESS: [u8; 16] = [4; 16];
+const GROUP_KEY: [u8; 32] = [7; 32];
+
+fn field(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
+    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
+    prost::encoding::encode_varint(u64::try_from(body.len()).unwrap(), out);
+    out.extend_from_slice(body);
+}
+
+fn number(out: &mut Vec<u8>, tag: u32, value: u64) {
+    prost::encoding::encode_key(tag, prost::encoding::WireType::Varint, out);
+    prost::encoding::encode_varint(value, out);
+}
+
+fn delimited(out: &mut Vec<u8>, message: &[u8]) {
+    prost::encoding::encode_varint(u64::try_from(message.len()).unwrap(), out);
+    out.extend_from_slice(message);
+}
+
+/// One `Frame` with `body` in its `item` field `kind`.
+fn frame(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
+    let mut frame = Vec::new();
+    field(&mut frame, kind, body);
+    delimited(out, &frame);
+}
+
+fn recipient(out: &mut Vec<u8>, id: u64, kind: u32, body: &[u8]) {
+    let mut r = Vec::new();
+    number(&mut r, 1, id);
+    field(&mut r, kind, body);
+    frame(out, 2, &r);
+}
+
+fn contact(aci: [u8; 16], system_given: &str) -> Vec<u8> {
+    let mut c = Vec::new();
+    field(&mut c, 1, &aci);
+    number(&mut c, 4, 31_612_345_678); // e164: must never be read
+    if !system_given.is_empty() {
+        field(&mut c, 18, system_given.as_bytes());
+    }
+    c
+}
+
+fn group(title: &str) -> Vec<u8> {
+    let mut blob = Vec::new();
+    field(&mut blob, 1, title.as_bytes());
+    let mut snapshot = Vec::new();
+    field(&mut snapshot, 2, &blob);
+    let mut g = Vec::new();
+    field(&mut g, 1, &GROUP_KEY);
+    field(&mut g, 5, &snapshot);
+    g
+}
+
+fn chat(out: &mut Vec<u8>, id: u64, recipient: u64) {
+    let mut c = Vec::new();
+    number(&mut c, 1, id);
+    number(&mut c, 2, recipient);
+    frame(out, 3, &c);
+}
+
+struct Item {
+    chat: u64,
+    author: u64,
+    sent: u64,
+    expires_in: Option<u64>,
+    /// 8 incoming (read flag in `read`), 9 outgoing (with `status` tag), 10 directionless.
+    direction: u32,
+    read: bool,
+    status: Option<u32>,
+    /// `ChatItem.item` tag and body.
+    kind: u32,
+    body: Vec<u8>,
+}
+
+impl Item {
+    fn incoming(chat: u64, author: u64, sent: u64, body: Vec<u8>) -> Self {
+        Self {
+            chat,
+            author,
+            sent,
+            expires_in: None,
+            direction: 8,
+            read: false,
+            status: None,
+            kind: 11,
+            body,
+        }
+    }
+
+    fn outgoing(chat: u64, sent: u64, status: u32, body: Vec<u8>) -> Self {
+        Self {
+            direction: 9,
+            status: Some(status),
+            ..Self::incoming(chat, 1, sent, body)
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut i = Vec::new();
+        number(&mut i, 1, self.chat);
+        number(&mut i, 2, self.author);
+        number(&mut i, 3, self.sent);
+        if let Some(ms) = self.expires_in {
+            number(&mut i, 5, ms);
+        }
+        let mut details = Vec::new();
+        match self.direction {
+            8 => {
+                number(&mut details, 1, self.sent + 7);
+                if self.read {
+                    number(&mut details, 3, 1);
+                }
+            }
+            9 => {
+                let mut status = Vec::new();
+                number(&mut status, 1, 2);
+                field(&mut status, self.status.unwrap_or(3), &[]);
+                field(&mut details, 1, &status);
+                number(&mut details, 2, self.sent + 1);
+            }
+            _ => {}
+        }
+        field(&mut i, self.direction, &details);
+        field(&mut i, self.kind, &self.body);
+        frame(out, 4, &i);
+    }
+}
+
+/// `StandardMessage` with optional text, attachments and reactions.
+fn standard(text: &str, attachments: &[Vec<u8>], reactions: &[(u64, &str, u64)]) -> Vec<u8> {
+    let mut m = Vec::new();
+    if !text.is_empty() {
+        let mut t = Vec::new();
+        field(&mut t, 1, text.as_bytes());
+        field(&mut m, 2, &t);
+    }
+    for a in attachments {
+        field(&mut m, 3, a);
+    }
+    for (author, emoji, sent) in reactions {
+        let mut r = Vec::new();
+        field(&mut r, 1, emoji.as_bytes());
+        number(&mut r, 2, *author);
+        number(&mut r, 3, *sent);
+        field(&mut m, 6, &r);
+    }
+    m
+}
+
+fn file(content_type: &str, name: &str, size: u32, voice: bool) -> Vec<u8> {
+    let mut locator = Vec::new();
+    field(&mut locator, 1, &[9; 32]); // key
+    number(&mut locator, 3, u64::from(size));
+    let mut pointer = Vec::new();
+    field(&mut pointer, 4, content_type.as_bytes());
+    field(&mut pointer, 7, name.as_bytes());
+    number(&mut pointer, 8, 640);
+    number(&mut pointer, 9, 480);
+    field(&mut pointer, 13, &locator);
+    let mut a = Vec::new();
+    field(&mut a, 1, &pointer);
+    if voice {
+        number(&mut a, 2, 1);
+    }
+    a
+}
+
+/// BackupInfo, then `frames`, gzipped and padded with zeros like a phone does.
+fn archive(frames: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    let mut info = Vec::new();
+    number(&mut info, 1, 1);
+    delimited(&mut plain, &info);
+    plain.extend_from_slice(frames);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&plain).unwrap();
+    let mut out = gz.finish().unwrap();
+    out.extend_from_slice(&[0; 64]);
+    out
+}
+
+fn sample() -> Vec<u8> {
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]); // Self
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    recipient(&mut f, 3, 3, &group("Asado"));
+    recipient(&mut f, 4, 2, &contact(NAMELESS, ""));
+    recipient(&mut f, 5, 6, &[]); // Release notes: not imported
+    chat(&mut f, 10, 2);
+    chat(&mut f, 11, 3);
+    chat(&mut f, 12, 1);
+    chat(&mut f, 13, 5);
+
+    let mut read = Item::incoming(10, 2, 1000, standard("hola", &[], &[(1, "👍", 1100)]));
+    read.read = true;
+    read.write(&mut f);
+    Item::outgoing(10, 2000, 5, standard("¿todo bien?", &[], &[])).write(&mut f);
+    Item::incoming(10, 2, 3000, standard("sí, ¿vos?", &[], &[])).write(&mut f);
+    Item::incoming(
+        11,
+        2,
+        4000,
+        standard(
+            "",
+            &[
+                file("image/jpeg", "IMG_0001.jpg", 5000, false),
+                file("application/pdf", "menu.pdf", 900, false),
+            ],
+            &[],
+        ),
+    )
+    .write(&mut f);
+    Item::incoming(
+        11,
+        4,
+        4500,
+        standard("", &[file("audio/aac", "v.aac", 300, true)], &[]),
+    )
+    .write(&mut f);
+    Item::outgoing(12, 5000, 4, standard("comprar yerba", &[], &[])).write(&mut f);
+
+    // Not imported.
+    let mut disappearing = Item::incoming(10, 2, 6000, standard("se borra", &[], &[]));
+    disappearing.expires_in = Some(60_000);
+    disappearing.write(&mut f);
+    let mut view_once = Item::incoming(10, 2, 6100, Vec::new());
+    view_once.kind = 18;
+    view_once.write(&mut f);
+    let mut update = Item::incoming(11, 2, 6200, Vec::new());
+    update.kind = 15;
+    update.write(&mut f);
+    Item::incoming(13, 5, 6300, standard("release notes", &[], &[])).write(&mut f);
+    Item::incoming(10, 2, 6400, standard("", &[], &[])).write(&mut f);
+    archive(&f)
+}
+
+async fn open(dir: &tempfile::TempDir) -> AppDb {
+    AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
+        .await
+        .unwrap()
+}
+
+fn me() -> Aci {
+    Aci::from_uuid_bytes(ME)
+}
+
+fn chat_of(chats: &[ChatSummary], title: &str) -> ChatSummary {
+    chats.iter().find(|c| c.title == title).cloned().unwrap()
+}
+
+#[tokio::test]
+async fn an_archive_becomes_chats_and_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let report = import(&sample(), me(), &db).await.unwrap();
+
+    assert_eq!(report.chats, 3);
+    assert_eq!(report.messages_inserted, 6);
+    assert_eq!(report.messages_merged, 0);
+    assert_eq!(report.reactions, 1);
+    let skipped: Vec<_> = report.skipped.iter().map(|(k, v)| (*k, *v)).collect();
+    assert_eq!(
+        skipped,
+        [
+            ("disappearing", 1),
+            ("empty", 1),
+            ("no_chat", 1),
+            ("update", 1),
+            ("view_once", 1)
+        ]
+    );
+
+    let chats = db.chats().await.unwrap();
+    let titles: Vec<_> = chats.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles, ["Note to Self", "Asado", "Ana"]);
+
+    let ana = chat_of(&chats, "Ana");
+    assert_eq!(ana.kind, ChatKind::Direct);
+    assert_eq!(
+        ana.id,
+        Chat::Direct(Aci::from_uuid_bytes(ANA).into()).id().unwrap()
+    );
+    // Read up to the first message; the third is unread.
+    assert_eq!(ana.unread_count, 1);
+    assert_eq!(ana.last_message_preview.as_deref(), Some("sí, ¿vos?"));
+
+    let page = db.messages(&ana.id, None, 10).await.unwrap();
+    let rows: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| {
+            (
+                m.text.as_str(),
+                m.from_me,
+                m.sender_name.as_deref(),
+                m.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("hola", false, Some("Ana"), None),
+            ("¿todo bien?", true, None, Some(MessageStatus::Delivered)),
+            ("sí, ¿vos?", false, Some("Ana"), None),
+        ]
+    );
+    // The same id the presage backend gives the message live.
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    assert_eq!(
+        page.messages.first().unwrap().id,
+        convert::message_id(1000, &ana_sid).unwrap()
+    );
+
+    let note = chat_of(&chats, "Note to Self");
+    assert_eq!(note.kind, ChatKind::NoteToSelf);
+    let notes = db.messages(&note.id, None, 10).await.unwrap();
+    assert_eq!(
+        notes.messages.first().unwrap().status,
+        Some(MessageStatus::Sent)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn groups_attachments_and_nameless_contacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    import(&sample(), me(), &db).await.unwrap();
+    let chats = db.chats().await.unwrap();
+    let asado = chat_of(&chats, "Asado");
+    assert_eq!(asado.kind, ChatKind::Group);
+    assert_eq!(asado.id, Chat::Group(GROUP_KEY).id().unwrap());
+    assert_eq!(asado.last_message_preview.as_deref(), Some("Voice message"));
+
+    let page = db.messages(&asado.id, None, 10).await.unwrap();
+    let [photo, voice] = page.messages.as_slice() else {
+        panic!("expected two messages");
+    };
+    assert_eq!(photo.sender_name.as_deref(), Some("Ana"));
+    assert_eq!(voice.sender_name.as_deref(), Some("Unknown"));
+    let got: Vec<_> = photo
+        .attachments
+        .iter()
+        .map(|a| {
+            (
+                a.content_type.as_str(),
+                a.size_bytes,
+                a.width,
+                a.file_name.as_deref(),
+                a.state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            // No file name for media (#61); kept for files.
+            (
+                "image/jpeg",
+                5000,
+                Some(640),
+                None,
+                AttachmentState::NotDownloaded
+            ),
+            (
+                "application/pdf",
+                900,
+                Some(640),
+                Some("menu.pdf"),
+                AttachmentState::NotDownloaded
+            ),
+        ]
+    );
+    let note = voice.attachments.first().unwrap();
+    assert!(note.voice_note);
+    assert_eq!(note.file_name, None);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn importing_twice_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    import(&sample(), me(), &db).await.unwrap();
+    let chats = db.chats().await.unwrap();
+    let mut pages = Vec::new();
+    for c in &chats {
+        pages.push(db.messages(&c.id, None, 50).await.unwrap());
+    }
+
+    let again = import(&sample(), me(), &db).await.unwrap();
+    assert_eq!(again.messages_inserted, 0);
+    assert_eq!(again.messages_merged, 6);
+    assert_eq!(again.reactions, 0);
+    assert_eq!(db.chats().await.unwrap(), chats);
+    for (c, before) in chats.iter().zip(&pages) {
+        assert_eq!(&db.messages(&c.id, None, 50).await.unwrap(), before);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_message_seen_live_first_merges_with_its_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    // The live path saved Ana's chat and her first message, without its text yet.
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    let ana_chat = Chat::Direct(ana_sid).id().unwrap();
+    db.save_chat(&NewChat {
+        id: ana_chat.clone(),
+        kind: ChatKind::Direct,
+        title: "Ana".into(),
+    })
+    .await
+    .unwrap();
+    let id: MessageId = convert::message_id(1000, &ana_sid).unwrap();
+    db.save_message(&NewMessage {
+        id,
+        chat: ana_chat.clone(),
+        author: recipient_id(ana_sid).unwrap(),
+        from_me: false,
+        sent_at_ms: 1000,
+        received_at_ms: 1001,
+        body: None,
+        status: None,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+
+    let report = import(&sample(), me(), &db).await.unwrap();
+    assert_eq!((report.messages_inserted, report.messages_merged), (5, 1));
+    let page = db.messages(&ana_chat, None, 10).await.unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert_eq!(page.messages.first().unwrap().text, "hola");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_broken_frame_stream_is_an_error_and_keeps_what_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut f = Vec::new();
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    Item::incoming(10, 2, 1000, standard("hola", &[], &[])).write(&mut f);
+    // A frame that claims more bytes than follow.
+    prost::encoding::encode_varint(50, &mut f);
+    f.extend_from_slice(&[0; 10]);
+    let err = import(&archive(&f), me(), &db).await.unwrap_err();
+    assert!(matches!(err, ImportError::Archive(_)), "{err:?}");
+    assert_eq!(db.chats().await.unwrap().len(), 1);
+    db.close().await;
+}
+
+#[test]
+fn names_never_fall_back_to_the_number() {
+    let empty = proto::Contact::default();
+    assert_eq!(contact_name(&empty), "Unknown");
+    let with_username = proto::Contact {
+        username: Some("ana.01".into()),
+        profile_given_name: Some("Ana".into()),
+        profile_family_name: Some("P".into()),
+        ..proto::Contact::default()
+    };
+    assert_eq!(contact_name(&with_username), "Ana P");
+    let nickname = proto::Contact {
+        nickname: Some(proto::Name {
+            given: "Anita".into(),
+            family: String::new(),
+        }),
+        system_given_name: "Ana".into(),
+        ..with_username
+    };
+    assert_eq!(contact_name(&nickname), "Anita");
+}
+
+#[test]
+fn the_furthest_recipient_sets_the_status() {
+    use proto::send_status::Delivery;
+    let status = |d: Option<Delivery>| proto::SendStatus { delivery: d };
+    let o = proto::Opaque {};
+    assert_eq!(send_status(&[]), None);
+    assert_eq!(
+        send_status(&[
+            status(Some(Delivery::Sent(o.clone()))),
+            status(Some(Delivery::Read(o.clone()))),
+            status(Some(Delivery::Failed(o.clone()))),
+        ]),
+        Some(MessageStatus::Read)
+    );
+    assert_eq!(
+        send_status(&[status(Some(Delivery::Failed(o.clone())))]),
+        Some(MessageStatus::Failed)
+    );
+    assert_eq!(send_status(&[status(None)]), Some(MessageStatus::Sending));
+    assert_eq!(send_status(&[status(Some(Delivery::Skipped(o)))]), None);
+}

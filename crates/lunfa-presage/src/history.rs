@@ -16,7 +16,7 @@ use std::ops::Bound;
 use std::path::Path;
 
 use lunfa_core::{
-    BackendError, ChatSummary, Mention, Message, MessageExtras, MessageKind, MessageStatus, Quote,
+    BackendError, ChatSummary, Mention, Message, MessageExtras, MessageStatus, Quote,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
@@ -174,7 +174,7 @@ pub(crate) async fn incoming_between(
             read += 1;
             oldest = convert::store_time(&content).or(oldest);
             if let Some(text) = convert::text(&content, me)
-                .filter(|text| !text.from_me && text.kind != MessageKind::GroupUpdate)
+                .filter(|text| !text.from_me && text.kind.counts_as_unread())
             {
                 texts.push(text);
                 if texts.len() >= cap {

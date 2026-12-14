@@ -559,3 +559,20 @@ async fn the_same_message_again_fills_a_missing_quote_but_never_undeletes() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn group_changes_and_calls_do_not_count_as_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "group:asado", ChatKind::Group, "Asado").await;
+    let mut updated = text("group:asado", "aci:ana", 10, "The group was updated");
+    updated.extras.kind = MessageKind::GroupUpdate;
+    let mut call = text("group:asado", "aci:beto", 20, "Incoming voice call");
+    call.extras.kind = MessageKind::Call;
+    for message in [&updated, &call, &text("group:asado", "aci:ana", 30, "hola")] {
+        db.save_message(message).await.unwrap();
+    }
+    let chats = db.chats().await.unwrap();
+    assert_eq!(chats.first().unwrap().unread_count, 1);
+    db.close().await;
+}

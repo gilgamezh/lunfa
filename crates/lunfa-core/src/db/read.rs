@@ -36,7 +36,8 @@ impl AppDb {
         let rows = sqlx::query(
             "SELECT c.id, c.kind, c.title, c.last_activity_ms, \
                  (SELECT count(*) FROM messages u \
-                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms) \
+                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
+                    AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
                  m.seq AS last_seq, m.body, a.content_type, a.voice_note \
              FROM chats c \

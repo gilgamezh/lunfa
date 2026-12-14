@@ -32,7 +32,9 @@ mod read;
 mod write;
 
 pub use read::PREVIEW_MAX_CHARS;
-pub use write::{NewAttachment, NewChat, NewMessage, RecipientId, Saved};
+pub use write::{
+    Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote, RecipientId, Saved,
+};
 
 /// The app database's file name inside an account directory.
 pub const APP_DB_FILE: &str = "lunfa.sqlite";
@@ -314,7 +316,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_208_120_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_214_120_000);
         sample(&db).await;
         db.close().await;
     }
@@ -336,7 +338,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 1);
+        assert_eq!(applied, 2);
         db.close().await;
     }
 

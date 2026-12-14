@@ -15,9 +15,12 @@ use sqlx::sqlite::SqliteRow;
 use super::{AppDb, DbError};
 use crate::backend::MessagePage;
 use crate::chat::{
-    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Message,
-    MessageId, MessageStatus,
+    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Mention,
+    Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction,
 };
+
+/// The name shown for someone the database has no name for.
+const UNKNOWN_NAME: &str = "Unknown";
 
 /// The longest chat-list preview, in characters (the same as the presage backend's).
 pub const PREVIEW_MAX_CHARS: usize = 100;
@@ -83,10 +86,22 @@ impl AppDb {
             .ok_or(DbError::NotFound("message"))?,
         };
 
-        // One more than asked, to know whether older ones remain.
+        let me: Option<String> = sqlx::query_scalar("SELECT value FROM account WHERE key = 'me'")
+            .fetch_optional(&mut *conn)
+            .await?;
+        let me = me.as_deref();
+
+        // One more than asked, to know whether older ones remain. A quote links to the
+        // quoted message only when it is saved in the same chat.
         let rows = sqlx::query(
-            "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name \
+            "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
+                 m.kind, m.edited_at_ms, m.deleted, m.quote_author, m.quote_sent_at_ms, \
+                 m.quote_text, m.quote_has_attachments, q.id AS quote_id, \
+                 qr.name AS quote_name \
              FROM messages m LEFT JOIN recipients r ON r.id = m.author \
+             LEFT JOIN messages q ON q.author = m.quote_author \
+                 AND q.sent_at_ms = m.quote_sent_at_ms AND q.chat = m.chat \
+             LEFT JOIN recipients qr ON qr.id = m.quote_author \
              WHERE m.chat = ? AND (m.sent_at_ms, m.seq) < (?, ?) \
              ORDER BY m.sent_at_ms DESC, m.seq DESC LIMIT ?",
         )
@@ -105,7 +120,7 @@ impl AppDb {
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
         {
             seqs.push(row.try_get::<i64, _>("seq")?);
-            messages.push(message(row, chat)?);
+            messages.push(message(row, chat, me)?);
         }
         messages.reverse();
         seqs.reverse();
@@ -119,7 +134,7 @@ impl AppDb {
              FROM attachments WHERE message IN (SELECT value FROM json_each(?)) \
              ORDER BY message, position",
         )
-        .bind(seq_list)
+        .bind(&seq_list)
         .fetch_all(&mut *conn)
         .await?;
         for row in &attachment_rows {
@@ -127,6 +142,56 @@ impl AppDb {
             let index = seqs.iter().position(|s| *s == seq);
             if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
                 target.attachments.push(attachment(row)?);
+            }
+        }
+
+        let reaction_rows = sqlx::query(
+            "SELECT x.message, x.emoji, x.author, x.sent_at_ms, r.name \
+             FROM reactions x LEFT JOIN recipients r ON r.id = x.author \
+             WHERE x.message IN (SELECT value FROM json_each(?)) AND x.emoji != '' \
+             ORDER BY x.message, x.sent_at_ms",
+        )
+        .bind(&seq_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &reaction_rows {
+            let seq: i64 = row.try_get("message")?;
+            let index = seqs.iter().position(|s| *s == seq);
+            if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
+                let author: String = row.try_get("author")?;
+                let from_me = me == Some(author.as_str());
+                target.extras.reactions.push(Reaction {
+                    emoji: row.try_get("emoji")?,
+                    from_me,
+                    sender_name: (!from_me).then(|| name_or_unknown(row)).transpose()?,
+                    sent_at_ms: to_u64(row.try_get("sent_at_ms")?, "reactions.sent_at_ms")?,
+                });
+            }
+        }
+
+        let mention_rows = sqlx::query(
+            "SELECT x.message, x.start, x.length, x.recipient, r.name \
+             FROM mentions x LEFT JOIN recipients r ON r.id = x.recipient \
+             WHERE x.message IN (SELECT value FROM json_each(?)) \
+             ORDER BY x.message, x.start",
+        )
+        .bind(&seq_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &mention_rows {
+            let seq: i64 = row.try_get("message")?;
+            let index = seqs.iter().position(|s| *s == seq);
+            if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
+                let recipient: String = row.try_get("recipient")?;
+                let range = |column: &'static str| -> Result<u32, DbError> {
+                    u32::try_from(row.try_get::<i64, _>(column)?).map_err(|_| corrupt(column))
+                };
+                target.extras.mentions.push(Mention {
+                    start: range("start")?,
+                    length: range("length")?,
+                    name: name_or_unknown(row)?,
+                    is_me: me == Some(recipient.as_str()),
+                });
             }
         }
         Ok(MessagePage { messages, has_more })
@@ -156,7 +221,14 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
     })
 }
 
-fn message(row: &SqliteRow, chat: &ChatId) -> Result<Message, DbError> {
+/// The row's `name`, or [`UNKNOWN_NAME`].
+fn name_or_unknown(row: &SqliteRow) -> Result<String, DbError> {
+    Ok(row
+        .try_get::<Option<String>, _>("name")?
+        .unwrap_or_else(|| UNKNOWN_NAME.to_owned()))
+}
+
+fn message(row: &SqliteRow, chat: &ChatId, me: Option<&str>) -> Result<Message, DbError> {
     let id: String = row.try_get("id")?;
     let from_me: bool = row.try_get("from_me")?;
     let status: Option<String> = row.try_get("status")?;
@@ -175,7 +247,63 @@ fn message(row: &SqliteRow, chat: &ChatId) -> Result<Message, DbError> {
         sent_at_ms: to_u64(row.try_get("sent_at_ms")?, "messages.sent_at_ms")?,
         status,
         attachments: Vec::new(),
+        extras: extras(row, me)?,
     })
+}
+
+/// A message row's kind, quote, edit and delete; reactions and mentions are filled after.
+fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
+    let kind: String = row.try_get("kind")?;
+    let quote = match row.try_get::<Option<i64>, _>("quote_sent_at_ms")? {
+        None => None,
+        Some(_) => {
+            let author: Option<String> = row.try_get("quote_author")?;
+            let from_me = author.is_some() && author.as_deref() == me;
+            let message = row
+                .try_get::<Option<String>, _>("quote_id")?
+                .map(|id| MessageId::try_from(id).map_err(|_| corrupt("messages.id")))
+                .transpose()?;
+            let sender_name = match (from_me, &author) {
+                (true, _) | (false, None) => None,
+                (false, Some(_)) => Some(
+                    row.try_get::<Option<String>, _>("quote_name")?
+                        .unwrap_or_else(|| UNKNOWN_NAME.to_owned()),
+                ),
+            };
+            Some(Quote {
+                message,
+                from_me,
+                sender_name,
+                text: row
+                    .try_get::<Option<String>, _>("quote_text")?
+                    .unwrap_or_default(),
+                has_attachments: row.try_get("quote_has_attachments")?,
+            })
+        }
+    };
+    Ok(MessageExtras {
+        kind: message_kind_from_str(&kind).ok_or_else(|| corrupt("messages.kind"))?,
+        reactions: Vec::new(),
+        quote,
+        edited_at_ms: row
+            .try_get::<Option<i64>, _>("edited_at_ms")?
+            .map(|v| to_u64(v, "messages.edited_at_ms"))
+            .transpose()?,
+        deleted: row.try_get("deleted")?,
+        mentions: Vec::new(),
+    })
+}
+
+fn message_kind_from_str(value: &str) -> Option<MessageKind> {
+    [
+        MessageKind::Text,
+        MessageKind::Sticker,
+        MessageKind::GroupUpdate,
+        MessageKind::Call,
+        MessageKind::StoryReply,
+    ]
+    .into_iter()
+    .find(|kind| super::write::message_kind_str(*kind) == value)
 }
 
 fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {

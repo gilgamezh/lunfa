@@ -848,6 +848,7 @@ mod tests {
                 body: Some("yerba".into()),
                 status: Some(MessageStatus::Sent),
                 attachments: Vec::new(),
+                extras: lunfa_core::db::NewExtras::default(),
             })
             .await
             .unwrap();

@@ -6,6 +6,10 @@
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
 //! failure means this device was unlinked: the loop stops.
 //!
+//! The loop reports its connection as [`Update::ConnectionState`] (#63): `connecting`
+//! before each attempt, `catching_up` once connected, `connected` when presage says the
+//! queue is empty, and `offline` when the connection ends or fails.
+//!
 //! Read syncs from our other devices (the phone read a chat) move Lunfa's read marks
 //! forward and push the chat's new row.
 //!
@@ -17,7 +21,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use futures::StreamExt as _;
-use lunfa_core::{AccountId, ChatId, Update};
+use lunfa_core::{AccountId, ChatId, ConnectionState, Update};
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::prelude::ServiceError;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
@@ -37,21 +41,34 @@ pub(crate) const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Durati
 ///
 /// `drained` is `true` while connected and caught up with the messages queued while
 /// Lunfa was away: presage advises sending only then, so sessions and keys are current.
+/// `state` holds the connection state the loop last pushed.
 pub(crate) async fn run(
     live: Handle,
     account: AccountId,
     updates: mpsc::Sender<Update>,
     drained: watch::Sender<bool>,
+    state: watch::Sender<ConnectionState>,
 ) {
     let me = live.me;
     let mut backoff = BACKOFF.0;
+    let report = Reporter {
+        account: &account,
+        updates: &updates,
+        state: &state,
+    };
     loop {
         drained.send_replace(false);
+        if !report.set(ConnectionState::Connecting).await {
+            return;
+        }
         let mut connection = live.manager.clone();
         match Box::pin(connection.receive_messages()).await {
             Ok(stream) => {
                 tracing::info!(%account, "connected to Signal");
                 backoff = BACKOFF.0;
+                if !report.set(ConnectionState::CatchingUp).await {
+                    return;
+                }
                 let mut stream = Box::pin(stream);
                 let mut texts = 0_u64;
                 while let Some(received) = stream.next().await {
@@ -59,6 +76,9 @@ pub(crate) async fn run(
                         Received::QueueEmpty => {
                             tracing::info!(%account, texts, "caught up with queued messages");
                             drained.send_replace(true);
+                            if !report.set(ConnectionState::Connected).await {
+                                return;
+                            }
                         }
                         Received::DecryptionError(_) => {
                             tracing::warn!(%account, "a message could not be decrypted");
@@ -84,17 +104,52 @@ pub(crate) async fn run(
                     %account,
                     "Signal refused this device: it was unlinked. Link again to receive."
                 );
+                drained.send_replace(false);
+                report.set(ConnectionState::Offline).await;
                 return;
             }
             Err(error) => {
                 tracing::warn!(%account, %error, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
             }
         }
+        drained.send_replace(false);
+        if !report.set(ConnectionState::Offline).await {
+            return;
+        }
         if updates.is_closed() {
             return;
         }
         tokio::time::sleep(backoff).await;
         backoff = next_backoff(backoff);
+    }
+}
+
+/// Pushes connection changes to the core and keeps the latest for
+/// [`lunfa_core::Backend::connection_state`].
+struct Reporter<'a> {
+    account: &'a AccountId,
+    updates: &'a mpsc::Sender<Update>,
+    state: &'a watch::Sender<ConnectionState>,
+}
+
+impl Reporter<'_> {
+    /// Records `next` and pushes it if it changed. `false` once nobody listens.
+    async fn set(&self, next: ConnectionState) -> bool {
+        if !self.state.send_if_modified(|current| {
+            let changed = *current != next;
+            *current = next;
+            changed
+        }) {
+            return !self.updates.is_closed();
+        }
+        tracing::debug!(account = %self.account, state = next.as_str(), "connection");
+        self.updates
+            .send(Update::ConnectionState {
+                account: self.account.clone(),
+                state: next,
+            })
+            .await
+            .is_ok()
     }
 }
 

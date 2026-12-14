@@ -95,6 +95,8 @@ pub(crate) async fn run(
                 }
                 saved
             }
+            // Connection state lives in the backend; nothing to keep.
+            Job::Update(Update::ConnectionState { .. }) => Ok(()),
         };
         if let Err(err) = saved {
             tracing::warn!(error = %err, "could not save an update to the app database");
@@ -335,7 +337,7 @@ fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
 #[cfg(test)]
 mod tests {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
-    use lunfa_core::{ChatId, MessageId};
+    use lunfa_core::{ChatId, MessageExtras, MessageId};
     use presage::libsignal_service::content::ContentBody;
     use presage::store::{ContentsStore as _, Thread};
 
@@ -474,6 +476,7 @@ mod tests {
             sent_at_ms: 1000,
             status: None,
             attachments: Vec::new(),
+            extras: MessageExtras::default(),
         };
         // The chat is not saved yet: the message brings it.
         message(&f.db, &f.store, aci(ME), &received).await.unwrap();

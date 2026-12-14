@@ -9,13 +9,13 @@
 //!   the person carries on without it. QML draws it only after a short delay, so a fast
 //!   start never flashes it.
 //! - **The connection line** ([`StartupView::connection`]): once chats are on screen,
-//!   "Connecting…" and "Updating…" in the chat list's header instead of a screen.
+//!   "Connecting…" and "Updating…" in the chat list's header instead of a screen. Once the
+//!   core reports the account's `connection_state` (#63), the hub follows that instead,
+//!   so a reconnect after startup shows too.
 //!
 //! Times are measured here, on the Qt thread, from when each state arrived.
 // TODO(#29 slice 2): use the core's `elapsed_ms` and failure reasons, and offer Retry, Use
 // passphrase and Show log once the core has those commands.
-// TODO(#63): drive `connection` from the core's `connection_state` event, so a reconnect
-// after startup shows too.
 
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,8 @@ fn step_index(state: StartupState) -> i32 {
 pub(crate) mod connection {
     /// Connected, or not connecting yet: the line is hidden.
     pub(crate) const NONE: &str = "";
+    /// The network dropped; a reconnect waits (#63).
+    pub(crate) const OFFLINE: &str = "offline";
     pub(crate) const CONNECTING: &str = "connecting";
     pub(crate) const CATCHING_UP: &str = "catching_up";
 }

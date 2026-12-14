@@ -23,7 +23,7 @@ Rectangle {
     property bool soundAvailable: false
     // What the tray badge counts: "messages" or "chats".
     property string badgeCount: "messages"
-    // "", "connecting" or "catching_up" (hub.rs, connection).
+    // "", "offline", "connecting" or "catching_up" (hub.rs, connection).
     property string connection: ""
     // Shown only once it has lasted a moment, so a quick connect stays calm (SPEC.md,
     // The Telegram feel).
@@ -75,6 +75,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 text: pane.shownConnection === "connecting" ? qsTr("Connecting…")
                     : pane.shownConnection === "catching_up" ? qsTr("Updating…")
+                    : pane.shownConnection === "offline" ? qsTr("Waiting for network…")
                     : "Lunfa"
                 color: pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
                 font.pixelSize: pane.shownConnection.length > 0 ? 15 : 18

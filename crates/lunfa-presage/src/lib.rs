@@ -373,6 +373,14 @@ impl PresageBackend {
             drained_tx,
             connection_tx,
         ));
+        // Our own profile name, for the account list: fetched once per run and kept in
+        // presage's store, where `accounts` reads it. Not awaited: no network on startup.
+        let mut profile = handle.manager.clone();
+        tokio::task::spawn_local(async move {
+            if let Err(err) = Box::pin(profile.retrieve_profile()).await {
+                tracing::info!(error = %err, "could not fetch our own profile name");
+            }
+        });
         tracing::info!(%account, server = %self.server, "receiving");
         self.live.borrow_mut().insert(
             account,
@@ -492,8 +500,14 @@ impl Backend for PresageBackend {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
         let mut accounts = Vec::new();
         for id in self.slots()? {
-            if self.is_linked(&id).await? {
-                accounts.push(AccountSummary { id, name: None });
+            let path = self.store_path(&id);
+            if !path.exists() {
+                continue;
+            }
+            let store = Self::open_store(&path).await?;
+            if store.is_registered().await {
+                let name = own_name(&store).await;
+                accounts.push(AccountSummary { id, name });
             }
         }
         Ok(accounts)
@@ -825,6 +839,22 @@ impl Backend for PresageBackend {
     }
 }
 
+/// The profile name the account's owner set in Signal, as stored the last time it was
+/// fetched (see [`PresageBackend::live`]). `None` before the first fetch, or if it is
+/// empty. Never the phone number.
+async fn own_name(store: &SqliteStore) -> Option<String> {
+    let data = store.load_registration_data().await.ok().flatten()?;
+    let aci = data.service_ids.aci();
+    let profile = store
+        .profile(aci.into(), data.profile_key())
+        .await
+        .ok()
+        .flatten()?;
+    let name = profile.name?.to_string();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl Handle {
     fn store(&self) -> &SqliteStore {
         self.manager.store()
@@ -987,6 +1017,83 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, future)
+    }
+
+    /// Links `account` in presage's store from fake registration data, as a link would.
+    /// Deserialised because some of its fields are crate-private (see transfer.rs).
+    async fn fake_link(b: &PresageBackend, account: &AccountId) -> SqliteStore {
+        use presage::libsignal_service::prelude::phonenumber;
+        let path = b.store_path(account);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut store = PresageBackend::open_store(&path).await.unwrap();
+        let json = serde_json::json!({
+            "signal_servers": "Staging",
+            "device_name": "lunfa test",
+            "phone_number": phonenumber::parse(None, "+15555550100").unwrap(),
+            "uuid": "00000000-0000-4000-8000-000000000001",
+            "pni": "00000000-0000-4000-8000-000000000002",
+            "password": "not-a-real-password",
+            "device_id": 2,
+            "registration_id": 1234,
+            "profile_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+        });
+        let data: presage::manager::RegistrationData =
+            serde_json::from_str(&json.to_string()).unwrap();
+        store.save_registration_data(&data).await.unwrap();
+        store
+    }
+
+    /// Saves `name` as our own profile, as `retrieve_profile` does after a fetch.
+    async fn save_own_profile(store: &mut SqliteStore, given: &str, family: Option<&str>) {
+        use presage::libsignal_service::Profile;
+        use presage::libsignal_service::profile_name::ProfileName;
+        let data = store.load_registration_data().await.unwrap().unwrap();
+        let profile = Profile {
+            name: Some(ProfileName {
+                given_name: given.to_owned(),
+                family_name: family.map(str::to_owned),
+            }),
+            about: None,
+            about_emoji: None,
+            avatar: None,
+            unrestricted_unidentified_access: false,
+        };
+        store
+            .save_profile(
+                data.service_ids.aci().into(),
+                data.profile_key(),
+                profile,
+                // presage's chrono time, built from text: Lunfa has no chrono dependency
+                // of its own (unmaintained, RUSTSEC-2026-0543).
+                serde_json::from_value(serde_json::json!("2026-12-14T12:00:00Z")).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn an_account_is_listed_by_its_own_profile_name_once_it_is_known() {
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            let ana = slot(1).unwrap();
+            let mut store = fake_link(&b, &ana).await;
+            drop(fake_link(&b, &slot(2).unwrap()).await);
+
+            // Not fetched yet: no name, and never the phone number.
+            let accounts = b.accounts().await.unwrap();
+            assert_eq!(accounts.len(), 2);
+            assert!(accounts.iter().all(|a| a.name.is_none()));
+
+            save_own_profile(&mut store, "Ana", Some("Pérez")).await;
+            let accounts = b.accounts().await.unwrap();
+            assert_eq!(accounts[0].id, ana);
+            assert_eq!(accounts[0].name.as_deref(), Some("Ana Pérez"));
+            assert_eq!(accounts[1].name, None);
+
+            // A profile with no name set is no name.
+            save_own_profile(&mut store, "  ", None).await;
+            assert_eq!(b.accounts().await.unwrap()[0].name, None);
+        });
     }
 
     #[test]

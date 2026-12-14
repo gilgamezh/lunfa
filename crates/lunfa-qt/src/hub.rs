@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use lunfa_core::{
     AccountId, AttachmentId, AttachmentVariant, ChatId, ChatKind, Command, CommandSender,
-    ErrorCode, Event, LOAD_MESSAGES_DEFAULT, Message, MessageId, MessageStatus, RequestId,
-    SEND_ALLOW_LIST_ENV, StartupState, TEXT_MAX_CHARS,
+    ConnectionState, ErrorCode, Event, LOAD_MESSAGES_DEFAULT, Message, MessageId, MessageStatus,
+    RequestId, SEND_ALLOW_LIST_ENV, StartupState, TEXT_MAX_CHARS,
 };
 use qtbridge::qobject;
 
@@ -38,6 +38,8 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 enum Pending {
     Ping(Instant),
     ListChats,
+    /// The shown account's connection state.
+    ConnectionState,
     /// The newest messages of a chat.
     LoadLatest(ChatId),
     /// A page above the oldest loaded message.
@@ -151,6 +153,8 @@ pub(crate) struct UiHub {
     server: String,
     startup_state: String,
     startup: StartupView,
+    /// The shown account's connection, once the core has said (#63).
+    account_connection: Option<ConnectionState>,
     startup_step: i32,
     startup_step_ms: Vec<i64>,
     startup_errors: Vec<String>,
@@ -249,6 +253,7 @@ impl UiHub {
             server: String::new(),
             startup_state: waiting.clone(),
             startup: StartupView::default(),
+            account_connection: None,
             startup_step: -1,
             startup_step_ms: StartupView::default().step_ms().to_vec(),
             startup_errors: Vec::new(),
@@ -375,7 +380,7 @@ impl UiHub {
         Member = startup_error_step,
         Notify = startup_changed
     );
-    // "", "connecting" or "catching_up": the line in the chat list's header.
+    // "", "offline", "connecting" or "catching_up": the line in the chat list's header.
     qproperty!(
         "connection",
         Member = connection,
@@ -1024,8 +1029,20 @@ impl UiHub {
                 let url = attachments::picture_url(&content_type, &data);
                 self.attachment_arrived(key, variant, url);
             }
-            // The connection bar and notification gating are the UI's part of #63.
-            Event::ConnectionState { .. } => {}
+            Event::ConnectionState {
+                request_id,
+                account,
+                state,
+            } => {
+                if let Some(id) = request_id {
+                    self.pending.remove(&id);
+                }
+                if self.account.as_ref() == Some(&account) {
+                    self.account_connection = Some(state);
+                    self.notifications.connection_changed(state);
+                    self.sync_startup();
+                }
+            }
             // Drawn by the history banner (UI, next).
             Event::HistoryImport { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
@@ -1169,6 +1186,9 @@ impl UiHub {
                         self.sink.messages(ops);
                         send_failure_text(code, message)
                     }
+                    // A backend with no connection to report (a test one): startup's
+                    // steps go on telling.
+                    Some(Pending::ConnectionState) if code == ErrorCode::Unsupported => return,
                     Some(Pending::MarkRead { chat, up_to }) => {
                         if self.mark_read_failed(code, chat, &up_to) {
                             return;
@@ -1195,6 +1215,9 @@ impl UiHub {
         }
         self.account = account.clone();
         self.close_viewer();
+        self.account_connection = None;
+        self.notifications
+            .connection_changed(ConnectionState::Connected);
         let ops = self.notifications.clear();
         self.notifier.apply(ops);
         let ops = self.chats.replace(&*self.clock, Vec::new());
@@ -1204,7 +1227,14 @@ impl UiHub {
         self.sync_chat_count();
         self.sync_header();
         self.sync_window();
+        self.sync_startup();
         if let Some(account) = account {
+            let request_id = self.request_id();
+            self.pending.insert(request_id, Pending::ConnectionState);
+            self.submit(Command::GetConnectionState {
+                request_id,
+                account: account.clone(),
+            });
             let request_id = self.request_id();
             self.pending.insert(request_id, Pending::ListChats);
             self.submit(Command::ListChats {
@@ -1584,10 +1614,16 @@ impl UiHub {
         if changed {
             self.startup_changed();
         }
-        update!(
-            self.connection = self.startup.connection().to_owned(),
-            connection_changed
-        );
+        use crate::startup::connection;
+        let shown = match self.account_connection {
+            Some(ConnectionState::Offline) => connection::OFFLINE,
+            Some(ConnectionState::Connecting) => connection::CONNECTING,
+            Some(ConnectionState::CatchingUp) => connection::CATCHING_UP,
+            Some(ConnectionState::Connected) => connection::NONE,
+            // Until the core says, startup's steps tell.
+            None => self.startup.connection(),
+        };
+        update!(self.connection = shown.to_owned(), connection_changed);
     }
 
     fn report_error(&mut self, request_id: Option<RequestId>, message: String) {
@@ -2597,6 +2633,54 @@ mod tests {
         }]);
         rig.arrive(from("n-3", "chat-martin", "Martín", "¿venís?"));
         assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
+        rig.finish();
+    }
+
+    #[test]
+    fn a_reconnect_shows_in_the_header_and_its_backlog_does_not_notify() {
+        let mut rig = rig(FakeBackend::demo_static, None);
+        rig.hub.apply_events(vec![
+            Event::Accounts {
+                request_id: RequestId(999),
+                accounts: vec![AccountSummary {
+                    id: Rig::account(),
+                    name: None,
+                }],
+            },
+            Event::StartupState {
+                request_id: None,
+                state: StartupState::Ready,
+            },
+        ]);
+        assert_eq!(rig.hub.connection, "");
+        let connection = |state| Event::ConnectionState {
+            request_id: None,
+            account: Rig::account(),
+            state,
+        };
+        rig.hub
+            .apply_events(vec![connection(ConnectionState::Offline)]);
+        assert_eq!(rig.hub.connection, "offline");
+        rig.hub
+            .apply_events(vec![connection(ConnectionState::Connecting)]);
+        assert_eq!(rig.hub.connection, "connecting");
+        rig.hub
+            .apply_events(vec![connection(ConnectionState::CatchingUp)]);
+        assert_eq!(rig.hub.connection, "catching_up");
+        rig.arrive(from("r-1", "chat-martin", "Martín", "backlog"));
+        assert_eq!(rig.take_notes(), Vec::new(), "the reconnect's backlog");
+        rig.hub
+            .apply_events(vec![connection(ConnectionState::Connected)]);
+        assert_eq!(rig.hub.connection, "");
+        rig.arrive(from("r-2", "chat-martin", "Martín", "¿venís?"));
+        assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
+        // Another account's connection isn't this window's.
+        rig.hub.apply_events(vec![Event::ConnectionState {
+            request_id: None,
+            account: AccountId::try_from("someone-else").unwrap(),
+            state: ConnectionState::Offline,
+        }]);
+        assert_eq!(rig.hub.connection, "");
         rig.finish();
     }
 

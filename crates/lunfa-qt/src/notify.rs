@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use lunfa_core::{ChatId, ChatKind, Message};
+use lunfa_core::{ChatId, ChatKind, ConnectionState, Message};
 
 /// The most characters of a message a notification shows.
 const BODY_MAX_CHARS: usize = 200;
@@ -191,6 +191,8 @@ pub(crate) struct Notifications {
     prefs: Prefs,
     /// The core reported the queue drained at least once.
     live: bool,
+    /// The account's connection is catching up or down (#63): what arrives is backlog.
+    behind: bool,
     shown: HashMap<Group, Shown>,
 }
 
@@ -213,19 +215,22 @@ impl Notifications {
     }
 
     /// The core reported the queue drained (startup state `ready`): from now on, messages
-    /// notify. Until #62 the core says `ready` before presage drains, so the backlog at
-    /// startup notifies too.
-    //
-    // TODO(#63): a reconnect drains a backlog as well. Startup only goes forward, so the
-    // core adds a connection-state event for that; until then a reconnect backlog notifies.
+    /// notify, while the account is connected.
     pub(crate) fn queue_drained(&mut self) {
         self.live = true;
+    }
+
+    /// The account's connection changed (#63). After a drop, what arrives while it
+    /// reconnects and catches up is backlog the phone may already have read: only
+    /// `connected` notifies.
+    pub(crate) fn connection_changed(&mut self, state: ConnectionState) {
+        self.behind = state != ConnectionState::Connected;
     }
 
     /// A message to notify about arrived in `chat`. `None` before the queue is drained, or
     /// when both switches are off.
     pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<Alert> {
-        if !self.live || !(self.prefs.enabled || self.prefs.draw_attention) {
+        if !self.live || self.behind || !(self.prefs.enabled || self.prefs.draw_attention) {
             return None;
         }
         let show = self.prefs.enabled.then(|| {
@@ -420,6 +425,28 @@ mod tests {
             Some(NotifyOp::Show(toast)) => toast,
             other => panic!("expected a notification, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reconnect_backlog_does_not_notify() {
+        let mut n = live(Privacy::NameAndMessage);
+        for state in [
+            ConnectionState::Offline,
+            ConnectionState::Connecting,
+            ConnectionState::CatchingUp,
+        ] {
+            n.connection_changed(state);
+            assert_eq!(
+                n.incoming(MARTIN, &message("chat-martin", None, "old")),
+                None,
+                "{state:?}"
+            );
+        }
+        n.connection_changed(ConnectionState::Connected);
+        assert!(
+            n.incoming(MARTIN, &message("chat-martin", None, "new"))
+                .is_some()
+        );
     }
 
     #[test]

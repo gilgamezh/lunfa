@@ -9,6 +9,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `ping` | `pong` | Check that the core is alive and answering. |
 | `get_info` | `info` | Ask for the core's version, protocol version and backend. |
 | `get_startup_state` | `startup_state` | Ask where startup is (keyring, database, connection, ...). |
+| `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
@@ -23,6 +24,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"ping","request_id":1}
 {"type":"get_info","request_id":1}
 {"type":"get_startup_state","request_id":1}
+{"type":"get_connection_state","request_id":1,"account":"demo-1"}
 {"type":"list_accounts","request_id":1}
 {"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60}
 {"type":"list_chats","request_id":1,"account":"demo-1"}

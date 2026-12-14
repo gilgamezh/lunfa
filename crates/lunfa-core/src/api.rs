@@ -56,6 +56,14 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
+    /// Ask whether an account is connected to Signal, catching up, or offline. Changes
+    /// are also pushed as [`Event::ConnectionState`] with no request id.
+    GetConnectionState {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Which account.
+        account: AccountId,
+    },
     /// List the Signal accounts Lunfa has linked.
     ListAccounts {
         /// Echoed back in the answer.
@@ -177,6 +185,7 @@ impl Command {
             Self::Ping { request_id }
             | Self::GetInfo { request_id }
             | Self::GetStartupState { request_id }
+            | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
             | Self::ListChats { request_id, .. }
@@ -229,6 +238,19 @@ pub enum Event {
         request_id: Option<RequestId>,
         /// The current state.
         state: StartupState,
+    },
+    /// An account's connection to Signal. Answers [`Command::GetConnectionState`], and is
+    /// also pushed with no request id whenever it changes: after a network drop it goes
+    /// `offline`, `connecting`, `catching_up`, then `connected` again. Unlike
+    /// [`Event::StartupState`], which only goes forward once per run, this repeats on
+    /// every reconnect.
+    ConnectionState {
+        /// From the command, or `None` when the core pushed it.
+        request_id: Option<RequestId>,
+        /// Whose connection.
+        account: AccountId,
+        /// The current state.
+        state: ConnectionState,
     },
     /// Answer to [`Command::ListAccounts`].
     Accounts {
@@ -361,7 +383,9 @@ impl Event {
             | Self::MessageSent { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::AttachmentData { request_id, .. } => Some(*request_id),
-            Self::StartupState { request_id, .. } | Self::Error { request_id, .. } => *request_id,
+            Self::StartupState { request_id, .. }
+            | Self::ConnectionState { request_id, .. }
+            | Self::Error { request_id, .. } => *request_id,
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
@@ -398,6 +422,34 @@ pub enum StartupState {
 }
 
 impl StartupState {
+    /// The snake-case name, as used on the wire.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// An account's connection to Signal, from [`Event::ConnectionState`].
+///
+/// Only `connected` means what the UI shows is current. While `catching_up`, messages
+/// that arrive are ones queued while Lunfa was away: store and show them, but don't
+/// notify for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ConnectionState {
+    /// Not connected, and not trying right now (the network dropped and a retry waits,
+    /// or Signal refused this device).
+    Offline,
+    /// Opening a connection.
+    Connecting,
+    /// Connected, receiving what was queued while we were away.
+    CatchingUp,
+    /// Connected and caught up: new messages are live.
+    Connected,
+}
+
+impl ConnectionState {
     /// The snake-case name, as used on the wire.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -471,6 +523,10 @@ impl CommandKind {
                 "Ask where startup is (keyring, database, connection, ...).",
                 EventKind::StartupState,
             ),
+            Self::GetConnectionState => (
+                "Ask whether an account is offline, connecting, catching up or connected.",
+                EventKind::ConnectionState,
+            ),
             Self::ListAccounts => (
                 "List the Signal accounts Lunfa has linked.",
                 EventKind::Accounts,
@@ -515,6 +571,10 @@ impl CommandKind {
             Self::Ping => Command::Ping { request_id },
             Self::GetInfo => Command::GetInfo { request_id },
             Self::GetStartupState => Command::GetStartupState { request_id },
+            Self::GetConnectionState => Command::GetConnectionState {
+                request_id,
+                account: example_account(),
+            },
             Self::ListAccounts => Command::ListAccounts { request_id },
             Self::LinkDevice => Command::LinkDevice {
                 request_id,
@@ -630,6 +690,20 @@ mod tests {
             url: "sgnl://linkdevice".into(),
         };
         assert_eq!(ev.request_id(), None, "progress is not the answer");
+    }
+
+    #[test]
+    fn connection_state_on_the_wire() {
+        let ev = Event::ConnectionState {
+            request_id: None,
+            account: example_account(),
+            state: ConnectionState::CatchingUp,
+        };
+        assert_eq!(ev.request_id(), None, "pushed");
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["type"], "connection_state");
+        assert_eq!(json["state"], "catching_up");
+        assert_eq!(ConnectionState::CatchingUp.as_str(), "catching_up");
     }
 
     #[test]

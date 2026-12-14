@@ -28,6 +28,7 @@ use crate::models::ModelSink;
 use crate::notify::{
     BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
 };
+use crate::startup::StartupView;
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
 /// What a request we sent was for, so its answer lands in the right place.
@@ -115,6 +116,13 @@ pub(crate) struct UiHub {
     backend: String,
     server: String,
     startup_state: String,
+    startup: StartupView,
+    startup_step: i32,
+    startup_step_ms: Vec<i64>,
+    startup_errors: Vec<String>,
+    startup_blocking: bool,
+    startup_failed: bool,
+    connection: String,
     accounts: String,
     last_ping: String,
     last_error: String,
@@ -183,6 +191,13 @@ impl UiHub {
             backend: waiting.clone(),
             server: String::new(),
             startup_state: waiting.clone(),
+            startup: StartupView::default(),
+            startup_step: -1,
+            startup_step_ms: StartupView::default().step_ms().to_vec(),
+            startup_errors: Vec::new(),
+            startup_blocking: true,
+            startup_failed: false,
+            connection: String::new(),
             accounts: waiting,
             last_ping: String::from("never"),
             last_error: String::new(),
@@ -247,6 +262,41 @@ impl UiHub {
         "startupState",
         Member = startup_state,
         Notify = startup_state_changed
+    );
+    // Startup, for the startup screen (startup.rs): the step under way, -1 before the
+    // first and 5 once ready; each step's time in ms (-1: not started); what failed.
+    qproperty!(
+        "startupStep",
+        Member = startup_step,
+        Notify = startup_changed
+    );
+    qproperty!(
+        "startupStepMs",
+        Member = startup_step_ms,
+        Notify = startup_changed
+    );
+    qproperty!(
+        "startupErrors",
+        Member = startup_errors,
+        Notify = startup_changed
+    );
+    // The startup screen covers the window.
+    qproperty!(
+        "startupBlocking",
+        Member = startup_blocking,
+        Notify = startup_changed
+    );
+    // A step failed and startup waits for Retry.
+    qproperty!(
+        "startupFailed",
+        Member = startup_failed,
+        Notify = startup_changed
+    );
+    // "", "connecting" or "catching_up": the line in the chat list's header.
+    qproperty!(
+        "connection",
+        Member = connection,
+        Notify = connection_changed
     );
     qproperty!("accounts", Member = accounts, Notify = accounts_changed);
     qproperty!("lastPing", Member = last_ping, Notify = last_ping_changed);
@@ -346,6 +396,10 @@ impl UiHub {
     #[qsignal]
     fn startup_state_changed(&mut self);
     #[qsignal]
+    fn startup_changed(&mut self);
+    #[qsignal]
+    fn connection_changed(&mut self);
+    #[qsignal]
     fn accounts_changed(&mut self);
     #[qsignal]
     fn last_ping_changed(&mut self);
@@ -409,6 +463,23 @@ impl UiHub {
         self.submit(Command::ListAccounts {
             request_id: accounts,
         });
+    }
+
+    /// Refreshes the time of the startup step under way; QML calls it while the startup
+    /// screen shows.
+    #[qslot]
+    fn tick_startup(&mut self) {
+        if self.startup.tick(Instant::now()) {
+            self.sync_startup();
+        }
+    }
+
+    /// The person carries on without the accounts that failed to open.
+    #[qslot]
+    fn continue_startup(&mut self) {
+        if self.startup.dismiss() {
+            self.sync_startup();
+        }
     }
 
     /// Times a round trip to the core.
@@ -661,6 +732,8 @@ impl UiHub {
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
             // Nothing asks for attachments yet: drawing them is #33.
             Event::AttachmentData { .. } => {}
+            // The connection bar and notification gating are the UI's part of #63.
+            Event::ConnectionState { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -675,6 +748,10 @@ impl UiHub {
                     self.startup_state = state.as_str().to_owned(),
                     startup_state_changed
                 );
+                // TODO(#29 slice 2): the core's `elapsed_ms` and `failure`.
+                if self.startup.enter(state, 0, None, Instant::now()) {
+                    self.sync_startup();
+                }
             }
             Event::Accounts { accounts, .. } => {
                 let text = match accounts.len() {
@@ -781,6 +858,13 @@ impl UiHub {
                 code,
                 message,
             } => {
+                // Pushed with no request id while starting: an account that didn't open.
+                if request_id.is_none() && self.startup.in_progress() {
+                    tracing::warn!("startup failed for an account");
+                    self.startup.fail(message);
+                    self.sync_startup();
+                    return;
+                }
                 let message = match request_id.and_then(|id| self.pending.remove(&id)) {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
@@ -1049,6 +1133,54 @@ impl UiHub {
         if let Err(err) = self.commands.try_submit(command) {
             self.apply(err.into_event());
         }
+    }
+
+    /// Shows a fixed startup state, ignoring the core's (`lunfa --preview-startup`, for
+    /// screenshots of the startup screen).
+    pub(crate) fn preview_startup(
+        &mut self,
+        state: StartupState,
+        elapsed_ms: u64,
+        error: Option<String>,
+    ) {
+        self.startup
+            .freeze_at(state, elapsed_ms, None, Instant::now());
+        if let Some(error) = error {
+            self.startup.fail(error);
+        }
+        self.sync_startup();
+    }
+
+    /// Copies the startup view into the properties QML reads.
+    fn sync_startup(&mut self) {
+        let mut changed = false;
+        if self.startup_step != self.startup.step() {
+            self.startup_step = self.startup.step();
+            changed = true;
+        }
+        if self.startup_step_ms != self.startup.step_ms() {
+            self.startup_step_ms = self.startup.step_ms().to_vec();
+            changed = true;
+        }
+        if self.startup_errors != self.startup.errors() {
+            self.startup_errors = self.startup.errors().to_vec();
+            changed = true;
+        }
+        if self.startup_blocking != self.startup.blocking() {
+            self.startup_blocking = self.startup.blocking();
+            changed = true;
+        }
+        if self.startup_failed != self.startup.failed() {
+            self.startup_failed = self.startup.failed();
+            changed = true;
+        }
+        if changed {
+            self.startup_changed();
+        }
+        update!(
+            self.connection = self.startup.connection().to_owned(),
+            connection_changed
+        );
     }
 
     fn report_error(&mut self, request_id: Option<RequestId>, message: String) {
@@ -1775,6 +1907,76 @@ mod tests {
     }
 
     #[test]
+    fn startup_steps_and_failures_reach_the_startup_screen() {
+        // Nothing applied yet: the core's own startup events wait in the queue.
+        let mut rig = rig(FakeBackend::demo_static, None);
+        rig.hub.apply_events(vec![Event::StartupState {
+            request_id: None,
+            state: StartupState::Keyring,
+        }]);
+        assert_eq!(rig.hub.startup_step, 0);
+        assert!(
+            rig.hub.startup_blocking,
+            "nothing to show while the keyring answers"
+        );
+        // An account that didn't open: an error with no request id, while starting.
+        rig.hub.apply_events(vec![
+            Event::Error {
+                request_id: None,
+                code: ErrorCode::Timeout,
+                message: "account 1: the keyring didn't answer".into(),
+            },
+            Event::StartupState {
+                request_id: None,
+                state: StartupState::Ready,
+            },
+        ]);
+        assert_eq!(
+            rig.hub.startup_errors,
+            ["account 1: the keyring didn't answer"]
+        );
+        assert!(
+            rig.hub.last_error.is_empty(),
+            "not the conversation's error bar"
+        );
+        assert!(
+            rig.hub.startup_blocking,
+            "the failure stays until the person carries on"
+        );
+        rig.hub.continue_startup();
+        assert!(!rig.hub.startup_blocking);
+        // After startup, an error with no id is the window's again.
+        rig.hub.apply_events(vec![Event::Error {
+            request_id: None,
+            code: ErrorCode::Backend,
+            message: "later".into(),
+        }]);
+        assert_eq!(rig.hub.last_error, "later");
+        assert_eq!(rig.hub.startup_errors.len(), 1);
+        rig.finish();
+    }
+
+    #[test]
+    fn connecting_shows_in_the_header_until_ready() {
+        // Nothing applied yet: the core's own startup events wait in the queue.
+        let mut rig = rig(FakeBackend::demo_static, None);
+        let push = |state| Event::StartupState {
+            request_id: None,
+            state,
+        };
+        rig.hub.apply_events(vec![push(StartupState::ShowCachedUi)]);
+        assert!(!rig.hub.startup_blocking, "chats show from the database");
+        assert_eq!(rig.hub.connection, "");
+        rig.hub.apply_events(vec![push(StartupState::Connect)]);
+        assert_eq!(rig.hub.connection, "connecting");
+        rig.hub.apply_events(vec![push(StartupState::DrainQueue)]);
+        assert_eq!(rig.hub.connection, "catching_up");
+        rig.hub.apply_events(vec![push(StartupState::Ready)]);
+        assert_eq!(rig.hub.connection, "");
+        rig.finish();
+    }
+
+    #[test]
     fn pushed_messages_reach_only_the_open_chat() {
         let mut rig = Rig::demo();
         rig.hub.open_chat("chat-martin".to_owned());
@@ -1886,6 +2088,12 @@ mod tests {
             accounts,
         }]);
         assert_eq!(rig.hub.accounts, "1");
+        // Once started: an error with no request id while starting belongs to the
+        // startup screen instead (startup_steps_and_failures_reach_the_startup_screen).
+        rig.hub.apply_events(vec![Event::StartupState {
+            request_id: None,
+            state: StartupState::Ready,
+        }]);
         rig.hub.apply_events(vec![Event::Error {
             request_id: None,
             code: ErrorCode::Backend,

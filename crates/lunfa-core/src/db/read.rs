@@ -1,0 +1,261 @@
+//! Reading from the app database (#30, read half): the chat list and timeline pages, in
+//! the contract's own types ([`ChatSummary`], [`MessagePage`]), so a backend can answer
+//! `ListChats` and `LoadMessages` from disk before the network connects.
+//!
+//! - **Unread counts are counted, not stored:** messages from others sent after the
+//!   chat's read mark (schema 1's `messages_by_chat` index).
+//! - **Timeline order** is the sender's clock, then arrival order for equal times, the
+//!   same order the importer and live messages write in.
+//! - **An attachment's id** is its position in the message (`"0"`, `"1"`, ...), stable
+//!   because a saved message's attachments never change order.
+
+use sqlx::Row as _;
+use sqlx::sqlite::SqliteRow;
+
+use super::{AppDb, DbError};
+use crate::backend::MessagePage;
+use crate::chat::{
+    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Message,
+    MessageId, MessageStatus,
+};
+
+/// The longest chat-list preview, in characters (the same as the presage backend's).
+pub const PREVIEW_MAX_CHARS: usize = 100;
+
+impl AppDb {
+    /// The chat list, most recent activity first.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a value schema 1 does not
+    /// allow.
+    pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
+        let rows = sqlx::query(
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, \
+                 (SELECT count(*) FROM messages u \
+                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms) \
+                     AS unread, \
+                 m.seq AS last_seq, m.body, a.content_type, a.voice_note \
+             FROM chats c \
+             LEFT JOIN messages m ON m.seq = ( \
+                 SELECT seq FROM messages WHERE chat = c.id \
+                 ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
+             LEFT JOIN attachments a ON a.message = m.seq AND a.position = 0 \
+             ORDER BY c.last_activity_ms DESC, c.id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(chat_summary).collect()
+    }
+
+    /// A page of up to `limit` messages in `chat`, oldest first, ending just before
+    /// `before` (or at the newest message). `has_more` says whether older ones remain.
+    ///
+    /// # Errors
+    ///
+    /// - [`DbError::NotFound`] if the chat is not saved, or `before` is not a message in it.
+    /// - [`DbError::Sql`] if the database cannot be read, or holds a value schema 1 does
+    ///   not allow.
+    pub async fn messages(
+        &self,
+        chat: &ChatId,
+        before: Option<&MessageId>,
+        limit: u32,
+    ) -> Result<MessagePage, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chats WHERE id = ?)")
+            .bind(chat.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+        if !known {
+            return Err(DbError::NotFound("chat"));
+        }
+        // Everything sorts before (i64::MAX, i64::MAX): no `before` means from the newest.
+        let (before_sent, before_seq) = match before {
+            None => (i64::MAX, i64::MAX),
+            Some(id) => sqlx::query_as::<_, (i64, i64)>(
+                "SELECT sent_at_ms, seq FROM messages WHERE id = ? AND chat = ?",
+            )
+            .bind(id.as_str())
+            .bind(chat.as_str())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(DbError::NotFound("message"))?,
+        };
+
+        // One more than asked, to know whether older ones remain.
+        let rows = sqlx::query(
+            "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name \
+             FROM messages m LEFT JOIN recipients r ON r.id = m.author \
+             WHERE m.chat = ? AND (m.sent_at_ms, m.seq) < (?, ?) \
+             ORDER BY m.sent_at_ms DESC, m.seq DESC LIMIT ?",
+        )
+        .bind(chat.as_str())
+        .bind(before_sent)
+        .bind(before_seq)
+        .bind(i64::from(limit).saturating_add(1))
+        .fetch_all(&mut *conn)
+        .await?;
+        let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut seqs = Vec::with_capacity(rows.len());
+        for row in rows
+            .iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        {
+            seqs.push(row.try_get::<i64, _>("seq")?);
+            messages.push(message(row, chat)?);
+        }
+        messages.reverse();
+        seqs.reverse();
+
+        // All the page's attachments in one query.
+        let seq_list = serde_json::to_string(&seqs)
+            .map_err(|_| DbError::Invalid("message sequence numbers"))?;
+        let attachment_rows = sqlx::query(
+            "SELECT message, position, content_type, size_bytes, width, height, blurhash, \
+                 file_name, voice_note, state \
+             FROM attachments WHERE message IN (SELECT value FROM json_each(?)) \
+             ORDER BY message, position",
+        )
+        .bind(seq_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &attachment_rows {
+            let seq: i64 = row.try_get("message")?;
+            let index = seqs.iter().position(|s| *s == seq);
+            if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
+                target.attachments.push(attachment(row)?);
+            }
+        }
+        Ok(MessagePage { messages, has_more })
+    }
+}
+
+fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
+    let id: String = row.try_get("id")?;
+    let kind: String = row.try_get("kind")?;
+    let last_seq: Option<i64> = row.try_get("last_seq")?;
+    let body: Option<String> = row.try_get("body")?;
+    let content_type: Option<String> = row.try_get("content_type")?;
+    let voice_note: Option<bool> = row.try_get("voice_note")?;
+    let last_message_preview =
+        last_seq.and_then(|_| match body.as_deref().filter(|b| !b.trim().is_empty()) {
+            Some(body) => Some(preview(body)),
+            None => content_type
+                .map(|ct| attachment_preview(&ct, voice_note.unwrap_or(false)).to_owned()),
+        });
+    Ok(ChatSummary {
+        id: ChatId::try_from(id).map_err(|_| corrupt("chats.id"))?,
+        kind: kind_from_str(&kind).ok_or_else(|| corrupt("chats.kind"))?,
+        title: row.try_get("title")?,
+        last_message_preview,
+        last_activity_ms: to_u64(row.try_get("last_activity_ms")?, "chats.last_activity_ms")?,
+        unread_count: u32::try_from(row.try_get::<i64, _>("unread")?).unwrap_or(u32::MAX),
+    })
+}
+
+fn message(row: &SqliteRow, chat: &ChatId) -> Result<Message, DbError> {
+    let id: String = row.try_get("id")?;
+    let from_me: bool = row.try_get("from_me")?;
+    let status: Option<String> = row.try_get("status")?;
+    let status = match status {
+        None => None,
+        Some(s) => Some(status_from_str(&s).ok_or_else(|| corrupt("messages.status"))?),
+    };
+    Ok(Message {
+        id: MessageId::try_from(id).map_err(|_| corrupt("messages.id"))?,
+        chat: chat.clone(),
+        from_me,
+        sender_name: if from_me { None } else { row.try_get("name")? },
+        text: row
+            .try_get::<Option<String>, _>("body")?
+            .unwrap_or_default(),
+        sent_at_ms: to_u64(row.try_get("sent_at_ms")?, "messages.sent_at_ms")?,
+        status,
+        attachments: Vec::new(),
+    })
+}
+
+fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {
+    let position: i64 = row.try_get("position")?;
+    let state: String = row.try_get("state")?;
+    let pixels = |column: &'static str| -> Result<Option<u32>, DbError> {
+        row.try_get::<Option<i64>, _>(column)?
+            .map(|v| u32::try_from(v).map_err(|_| corrupt(column)))
+            .transpose()
+    };
+    Ok(AttachmentSummary {
+        id: AttachmentId::try_from(position.to_string())
+            .map_err(|_| corrupt("attachments.position"))?,
+        content_type: row.try_get("content_type")?,
+        size_bytes: to_u64(row.try_get("size_bytes")?, "attachments.size_bytes")?,
+        width: pixels("width")?,
+        height: pixels("height")?,
+        blurhash: row.try_get("blurhash")?,
+        file_name: row.try_get("file_name")?,
+        voice_note: row.try_get("voice_note")?,
+        state: attachment_state_from_str(&state).ok_or_else(|| corrupt("attachments.state"))?,
+    })
+}
+
+/// The text shortened to one line for the chat list: whitespace collapsed, at most
+/// [`PREVIEW_MAX_CHARS`] characters with an ellipsis when cut.
+fn preview(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > PREVIEW_MAX_CHARS {
+        let mut short: String = line.chars().take(PREVIEW_MAX_CHARS - 1).collect();
+        short.push('…');
+        short
+    } else {
+        line
+    }
+}
+
+/// The chat-list preview of a message with no text (the demo backend's words).
+fn attachment_preview(content_type: &str, voice_note: bool) -> &'static str {
+    if voice_note {
+        "Voice message"
+    } else if content_type.starts_with("image/") {
+        "Photo"
+    } else {
+        "File"
+    }
+}
+
+fn to_u64(value: i64, what: &'static str) -> Result<u64, DbError> {
+    u64::try_from(value).map_err(|_| corrupt(what))
+}
+
+/// A value schema 1's checks should have kept out. Names the column, never the value.
+fn corrupt(column: &'static str) -> DbError {
+    DbError::Sql(sqlx::Error::ColumnDecode {
+        index: column.to_owned(),
+        source: "a value schema 1 does not allow".into(),
+    })
+}
+
+fn kind_from_str(value: &str) -> Option<ChatKind> {
+    [ChatKind::Direct, ChatKind::Group, ChatKind::NoteToSelf]
+        .into_iter()
+        .find(|kind| super::write::kind_str(*kind) == value)
+}
+
+fn status_from_str(value: &str) -> Option<MessageStatus> {
+    super::write::status_from_str(value)
+}
+
+fn attachment_state_from_str(value: &str) -> Option<AttachmentState> {
+    [
+        AttachmentState::NotDownloaded,
+        AttachmentState::Downloading,
+        AttachmentState::Ready,
+        AttachmentState::Failed,
+    ]
+    .into_iter()
+    .find(|state| super::write::attachment_state_str(*state) == value)
+}
+
+#[cfg(test)]
+mod tests;

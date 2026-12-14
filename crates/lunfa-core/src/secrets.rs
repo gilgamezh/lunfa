@@ -670,6 +670,16 @@ mod tests {
         assert_eq!(prompt.unwrap_err(), KeyError::Timeout(PROMPT));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_diagnose_key_check_also_waits_for_a_prompting_keyring() {
+        // `--diagnose` reads the key like startup does, so KeePassXC's confirm dialog
+        // gets the prompt limit there too, not the short one.
+        let quick = has_app_db_key(&SilentAfterUnlock(false), &name()).await;
+        assert_eq!(quick.unwrap_err(), KeyError::Timeout(QUICK));
+        let prompt = has_app_db_key(&SilentAfterUnlock(true), &name()).await;
+        assert_eq!(prompt.unwrap_err(), KeyError::Timeout(PROMPT));
+    }
+
     /// Accepts writes and drops them, like a read-only collection.
     #[derive(Debug)]
     struct Forgetful;

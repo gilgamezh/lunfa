@@ -10,6 +10,10 @@
 //!   passphrase through Argon2id) is the next slice of #28.
 //! - **Never logged.** sqlx logs the statements it runs, and the key is set with one, so
 //!   statement logging is off for this database.
+//! - **Writing** ([`AppDb::save_message`] and the rest, in `db/write.rs`) merges, never
+//!   duplicates, and moves read marks, statuses and reactions only forward.
+//! - **Reading** ([`AppDb::chats`], [`AppDb::messages`], in `db/read.rs`) answers in the
+//!   contract's types: the chat list and timeline pages.
 //!
 //! Known gap: sqlx keeps the key, as text, in the pool's connect options so it can open new
 //! connections, and that copy is not wiped. SQLCipher needs the key for as long as the
@@ -23,6 +27,12 @@ use sqlx::sqlite::{
 };
 use sqlx::{ConnectOptions as _, Connection as _};
 use zeroize::Zeroizing;
+
+mod read;
+mod write;
+
+pub use read::PREVIEW_MAX_CHARS;
+pub use write::{NewAttachment, NewChat, NewMessage, RecipientId, Saved};
 
 /// The app database's file name inside an account directory.
 pub const APP_DB_FILE: &str = "lunfa.sqlite";
@@ -110,6 +120,14 @@ pub enum DbError {
     /// The schema could not be brought up to date.
     #[error("could not update the database schema")]
     Migrate(#[source] sqlx::migrate::MigrateError),
+    /// A value can't be stored as given (a time or size past what SQLite holds, say).
+    /// Says which field, never its value.
+    #[error("cannot store this value: {0}")]
+    Invalid(&'static str),
+    /// The chat or message asked for is not in the database. Says which kind, never
+    /// its id.
+    #[error("no such {0} in the database")]
+    NotFound(&'static str),
     /// Opening or querying the database failed.
     #[error("database error")]
     Sql(#[source] sqlx::Error),

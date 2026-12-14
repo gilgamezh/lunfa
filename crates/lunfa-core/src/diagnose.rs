@@ -205,4 +205,169 @@ mod tests {
         );
         assert!(!dir.exists());
     }
+
+    /// A keyring whose pre-flight and unlock can fail, counting unlock attempts.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        preflight_fails: bool,
+        unlock_fails: bool,
+        unlocks: std::sync::atomic::AtomicUsize,
+        inner: MemorySecretStore,
+    }
+
+    impl SecretStore for Scripted {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+        async fn preflight(&self) -> Vec<Check> {
+            if self.preflight_fails {
+                vec![Check::fail("secret service", "nothing answers")]
+            } else {
+                vec![Check::ok("secret service", "answers")]
+            }
+        }
+        async fn unlock(&self) -> Result<(), crate::secrets::StoreError> {
+            self.unlocks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.unlock_fails {
+                Err(crate::secrets::StoreError::Unavailable(
+                    "locked for good".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        async fn get(
+            &self,
+            name: &SecretName,
+        ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::secrets::StoreError> {
+            self.inner.get(name).await
+        }
+        async fn set(
+            &self,
+            name: &SecretName,
+            secret: &[u8],
+        ) -> Result<(), crate::secrets::StoreError> {
+            self.inner.set(name, secret).await
+        }
+    }
+
+    fn lines(checks: &[Check]) -> Vec<String> {
+        checks.iter().map(ToString::to_string).collect()
+    }
+
+    fn with_account(dir: &Path, account: &AccountId, db: bool) {
+        let path = account_dir(dir, account);
+        std::fs::create_dir_all(&path).unwrap();
+        if db {
+            std::fs::write(path.join(APP_DB_FILE), b"x").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_preflight_stops_before_unlocking_a_keyring_that_isnt_there() {
+        let dir = tempfile::tempdir().unwrap();
+        with_account(dir.path(), &AccountId::try_from("acc-1").unwrap(), true);
+        let store = Scripted {
+            preflight_fails: true,
+            ..Scripted::default()
+        };
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        assert_eq!(
+            lines(&checks),
+            ["FAIL  secret service: nothing answers"],
+            "no keyring or account lines after a failed pre-flight"
+        );
+        assert_eq!(store.unlocks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_keyring_that_wont_unlock_is_reported_and_stops_the_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        with_account(dir.path(), &AccountId::try_from("acc-1").unwrap(), true);
+        let store = Scripted {
+            unlock_fails: true,
+            ..Scripted::default()
+        };
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        assert_eq!(
+            lines(&checks),
+            [
+                "ok    secret service: answers",
+                "FAIL  keyring: no keyring is available: locked for good",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_is_not_a_key_fails_its_account_and_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        with_account(dir.path(), &account, true);
+        let store = MemorySecretStore::new();
+        let name = SecretName::app_db(Server::Staging, &account);
+        store.set(&name, b"too short").await.unwrap();
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        let failed: Vec<String> = lines(&checks)
+            .into_iter()
+            .filter(|l| l.starts_with("FAIL"))
+            .collect();
+        assert_eq!(
+            failed,
+            [format!(
+                "FAIL  account acc-1: the keyring's entry {name} is not a database key"
+            )]
+        );
+        assert_eq!(
+            store.get(&name).await.unwrap().unwrap().as_slice(),
+            b"too short"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_database_is_fine_the_database_comes_at_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        with_account(dir.path(), &account, false);
+        let store = MemorySecretStore::new();
+        store
+            .set(&SecretName::app_db(Server::Staging, &account), &[7; 32])
+            .await
+            .unwrap();
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        assert!(
+            lines(&checks).contains(
+                &"ok    account acc-1: key there; the database is made at next start".to_owned()
+            ),
+            "{:#?}",
+            lines(&checks)
+        );
+        assert!(!account_dir(dir.path(), &account).join(APP_DB_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_path_that_is_a_file_fails_the_accounts_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_dir = dir.path().join("staging");
+        std::fs::write(&server_dir, b"not a directory").unwrap();
+        let checks = keyring_checks(&MemorySecretStore::new(), Server::Staging, &server_dir).await;
+        let last = checks.last().unwrap();
+        assert_eq!(last.name, "accounts");
+        assert!(last.failed(), "{:#?}", lines(&checks));
+    }
+
+    #[test]
+    fn only_account_shaped_directories_count_as_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["acc-2", "acc-1", "Not-An-Id", ".hidden"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("acc-3"), b"a file, not an account").unwrap();
+        let found: Vec<String> = accounts_on_disk(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(found, ["acc-1", "acc-2"]);
+    }
 }

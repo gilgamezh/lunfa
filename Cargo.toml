@@ -89,3 +89,8 @@ libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b
 # Unoptimised ML-KEM overflows the stack when decrypting PQXDH prekey messages.
 [profile.dev.package.libcrux-ml-kem]
 opt-level = 3
+
+# Unoptimised Argon2id takes seconds for one 64 MiB pass set: the passphrase unlock would
+# stall debug builds and their tests (src/passphrase.rs in lunfa-core).
+[profile.dev.package.argon2]
+opt-level = 3

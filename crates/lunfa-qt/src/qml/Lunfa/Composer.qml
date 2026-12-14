@@ -2,7 +2,7 @@
 //
 // `send(text)` returns whether the hub took the text; only then does the field clear.
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Fusion
 
 Rectangle {
     id: composer

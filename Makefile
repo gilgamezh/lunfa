@@ -8,7 +8,7 @@ export CARGO_BUILD_WARNINGS ?= deny
 export INSTA_UPDATE ?= no
 
 .DEFAULT_GOAL := help
-.PHONY: help build run run-dev cli session test test-unit fmt fmt-check lint doc deny msrv \
+.PHONY: help build run run-dev cli session test test-unit fmt fmt-check lint doc deny msrv keyring-matrix \
         layers docs docs-check smoke screenshot ci clean need-nextest need-deny
 
 help: ## List the targets
@@ -59,6 +59,9 @@ msrv: ## Check the core and CLI build on the minimum Rust version
 
 layers: ## Check the layer rules (no Qt in lunfa-core, only lunfa-qt uses the binding)
 	$(CARGO) xtask layers
+
+keyring-matrix: ## Linux: --diagnose under each keyring setup (needs dbus, gnome-keyring)
+	$(CARGO) xtask keyring-matrix
 
 docs: ## Regenerate docs/commands.md from the command registry
 	$(CARGO) xtask docs

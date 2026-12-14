@@ -35,11 +35,11 @@ project context; `research/rust-best-practices.md` and
 - **`lunfa-cli session` reaches every command** with no per-command code (JSON lines in,
   events out). Use it to check behaviour instead of clicking. The MCP server will wrap
   the same dispatch.
-- **`docs/commands.md` is generated** (`make docs`) and CI fails when it is stale.
+- **`docs/commands.md` is generated** (`cargo xtask docs`) and CI fails when it is stale.
 - **Every new behaviour gets a headless test:** core tests, the panic hunt
   (`crates/lunfa-core/tests/panic_hunt.rs`), CLI snapshots (`insta`, reviewed by eye, never
   blind-accepted), or the offscreen smoke run.
-- **Look at the UI you changed:** `make smoke` saves `target/screenshots/lunfa.png` and fails
+- **Look at the UI you changed:** `cargo smoke` saves `target/screenshots/lunfa.png` and fails
   on any QML warning. CI uploads one per OS.
 - **Layer rules are code, not prose:** `cargo xtask layers` fails if `lunfa-core` reaches Qt
   or presage, if any crate but `lunfa-qt` uses the binding, or if any crate but
@@ -63,7 +63,7 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
 - **Only the core team changes the contract,** in a small PR of its own that Nico merges
   first; then both teams rebase. Every new command lands with its demo version in
   `fake.rs`, so the UI can use it at once.
-- **The UI builds on demo data:** `make run-demo` (`--backend demo`) shows believable
+- **The UI builds on demo data:** `cargo lunfa-demo` (`--backend demo`) shows believable
   chats, messages that arrive on their own, and ticks and replies after a send. When
   presage catches up, the same screens show real data.
 - **Tasks are GitHub issues** on `rosarigasinos/lunfa` (since 07/12/2026; the old
@@ -81,9 +81,9 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
   - **Your PR says `Closes #n`.** Status and findings go in issue comments, not in
     files. Open a new issue for anything found and not fixed.
   - Issues are public: no phone numbers, real names, keys or message text in them.
-- **Stay in your crates.** Shared files (root `Cargo.toml`, `Cargo.lock`, `Makefile`, CI,
+- **Stay in your crates.** Shared files (root `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `xtask`, CI,
   docs) change in small separate commits, and you mention them in your PR.
-- **One task, one PR,** branched from `main`. UI PRs include screenshots (`make smoke`, or
+- **One task, one PR,** branched from `main`. UI PRs include screenshots (`cargo smoke`, or
   the running app) and, when the design is open, two or three variants for Nico.
 - **Main has a merge queue** (14/12/2026). Nico queues a PR; the queue tests it on top
   of main and the PRs ahead of it, on Linux, macOS and Windows, and main moves only if
@@ -95,6 +95,6 @@ both. The main checkout (`~/code/lunfa`) is for Nico and integration work.
 
 - One issue per PR. Moving code and changing behaviour go in separate PRs. CI changes go
   in their own PR.
-- Before reporting work as done, run `make ci` (or say which parts did not run).
+- Before reporting work as done, run `cargo ci` (or say which parts did not run).
 - Ask Nico before anything irreversible: releases, secrets, money, force-pushes, merges,
   making the repo public.

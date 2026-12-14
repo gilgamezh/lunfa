@@ -1,7 +1,7 @@
 //! Demo data whose sends always fail (`lunfa --backend demo --demo-fail-sends`).
 //!
 //! It shows the UI's error path without a network: the bubble turns "Not sent" and the
-//! error bar explains why (#60). `make smoke` uses it to check that the bar never covers a
+//! error bar explains why (#60). `cargo smoke` uses it to check that the bar never covers a
 //! message. Everything but `send_text` is the plain demo backend.
 
 use lunfa_core::{

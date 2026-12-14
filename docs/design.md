@@ -7,7 +7,7 @@ How Lunfa looks and behaves, and the rules later screens follow. Agreed with Nic
 |---|---|
 | ![Lunfa in light mode](design/demo-light.png) | ![Lunfa in dark mode](design/demo-dark.png) |
 
-Demo data (`make run-demo`), compact look.
+Demo data (`cargo lunfa-demo`), compact look.
 
 ## Principles
 
@@ -95,12 +95,12 @@ Avatars and sender names use one of 8 tints, picked in Rust from the chat id or 
 
 ## Checking a change
 
-- `LUNFA_COLOR_SCHEME=dark make run-demo` (or `light`) forces a scheme; empty follows
+- `LUNFA_COLOR_SCHEME=dark cargo lunfa-demo` (or `light`) forces a scheme; empty follows
   the system.
 - `QT_QUICK_CONTROLS_STYLE=FluentWinUI3` (or `Material`, `Basic`) previews another
   platform's controls on Linux. The real macOS and Windows styles run in CI, which
   fails on any QML warning.
-- `make smoke` saves screenshots in `target/screenshots/`. The demo run also sends a
+- `cargo smoke` saves screenshots in `target/screenshots/`. The demo run also sends a
   message that fails (`--demo-fail-sends`) and fails if the error covers a message.
 
 ## Non-native decisions

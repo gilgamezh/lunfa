@@ -25,18 +25,20 @@ usable for real yet.
 ## Build and run
 
 Needs Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Qt 6.10+ with
-Qt Quick (Arch: `qt6-base qt6-declarative`). For `make test` and `make deny`:
+Qt Quick (Arch: `qt6-base qt6-declarative`). For `cargo xtask test` and `cargo ci`:
 `cargo-nextest` and `cargo-deny`.
 
+The tasks are cargo aliases and `cargo xtask` commands; `cargo xtask` lists them all.
+
 ```sh
-make build       # everything
-make run         # the desktop app
-make cli ARGS=info
-echo '{"type":"ping","request_id":1}' | make session
-make test        # all tests
-make smoke       # offscreen run, screenshot in target/screenshots/
-make ci          # what CI checks on Linux
-make cli ARGS=link   # link to a Signal staging account (debug builds)
+cargo build          # everything
+cargo lunfa          # the desktop app
+cargo cli info
+echo '{"type":"ping","request_id":1}' | cargo session
+cargo xtask test     # all tests
+cargo smoke          # offscreen run, screenshots in target/screenshots/
+cargo ci             # what CI checks on Linux
+cargo cli link       # link to a Signal staging account (debug builds)
 ```
 
 Building presage also needs `protoc` and clang (Arch: `protobuf clang`).

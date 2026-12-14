@@ -119,7 +119,7 @@ crates/lunfa-cli    headless client on the core: link, send, receive, import, ba
 crates/lunfa-qt     the only crate that knows the Qt binding: facade objects and models
 crates/lunfa-qt/src/qml/  the UI (inside the crate: qtbridge's include_bytes_qml! resolves
                     paths from the source file and can't embed ../ paths)
-xtask               cargo xtask layers | docs [--check] | smoke
+xtask               cargo xtask ci | test | doc | msrv | layers | docs [--check] | smoke
 ```
 
 - **Core API:** the core talks Commands in, Events out. There's one `Account` per
@@ -168,8 +168,9 @@ xtask               cargo xtask layers | docs [--check] | smoke
   - cmake 4.5.1
 - **Also installed:** clang (libsignal and SQLCipher need it).
 - **Also installed:** `cargo-nextest`, `cargo-deny`.
-- **Not installed:** the 1.95.0 toolchain, so `make msrv` runs only in CI. Ask Nico
-  before installing anything.
+- **Also installed:** the 1.95.0 toolchain (rustup, since 06/12/2026), so `cargo xtask msrv`
+  runs locally too.
+- **Ask Nico before installing anything.**
 - **Keyring: KeePassXC acts as the Secret Service.** Flare hung forever at "Preparing
   to receive messages" until a group was exposed to Secret Service, because Flare's
   keyring calls have no timeout. Hence the spec's rules:
@@ -201,10 +202,12 @@ They live in **`AGENTS.md`**: read it before writing code.
 
 ## Everyday commands
 
-`make` lists everything. The ones you'll use: `make build`, `make run` / `make run-dev`
-(QML from disk), `make test`, `make lint`, `make smoke` (offscreen run + screenshot in
-`target/screenshots/`), `make ci` (the Linux CI checks). Drive the core headless with
-`make cli ARGS=info` or `echo '{"type":"ping","request_id":1}' | make session`.
+No Makefile: the tasks are cargo aliases (`.cargo/config.toml`) and `cargo xtask`
+commands, and `cargo xtask` lists them all. The ones you'll use: `cargo build`,
+`cargo lunfa` / `cargo lunfa-dev` (QML from disk) / `cargo lunfa-demo`, `cargo xtask test`,
+`cargo lint`, `cargo smoke` (offscreen run + screenshots in `target/screenshots/`),
+`cargo ci` (the Linux CI checks). Drive the core headless with `cargo cli info` or
+`echo '{"type":"ping","request_id":1}' | cargo session`.
 Qt logs go to journald when stderr isn't a terminal: set `QT_FORCE_STDERR_LOGGING=1`
 to see QML warnings (the smoke check does).
 

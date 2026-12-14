@@ -54,8 +54,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Task {
     /// Everything the Linux CI checks job runs, plus cargo-deny: fmt, clippy, tests, API
-    /// docs, cargo-deny, layers, docs/commands.md, both smoke runs. Stops at the first
-    /// failure.
+    /// docs, cargo-deny, layers, docs/commands.md, both smoke runs and, on Linux, the
+    /// keyring matrix. Stops at the first failure.
     Ci,
     /// All tests with nextest, then the doctests.
     Test,
@@ -227,6 +227,10 @@ fn ci() -> Result<()> {
     layers()?;
     docs(true)?;
     smoke_both(Path::new(DEFAULT_SHOT), None, false)?;
+    // Linux only, as in CI: the keyring setups need D-Bus and GNOME Keyring.
+    if cfg!(target_os = "linux") {
+        keyring_matrix(None)?;
+    }
     say("ci: ok");
     Ok(())
 }

@@ -5,7 +5,8 @@
 //! - `smoke [--screenshot PATH] [--demo]`: runs the Qt app offscreen, saves a screenshot and
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
 //!   the chat list and message delegates are drawn too, then again with a send that fails
-//!   (`*-failed-send.png`), checking that the error covers no message (#60). `--exe PATH` runs a given binary
+//!   (`*-failed-send.png`), checking that the error covers no message (#60), and then
+//!   with the startup screen and connection line held in one state (`*-startup-*.png`, #29). `--exe PATH` runs a given binary
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
 
 use std::collections::{HashMap, HashSet};
@@ -336,18 +337,39 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
         "--screenshot-failed-send",
         FAILED_SEND_TEXT,
     ]);
-    run_app(&root, &exe, &failed, &args, native)
+    run_app(&root, &exe, &failed, &args, native)?;
+    // Then the startup screen and the connection line, each held in one state (#29).
+    for preview in STARTUP_PREVIEWS {
+        let mut args = demo_args.to_vec();
+        args.extend(["--preview-startup", preview]);
+        run_app(
+            &root,
+            &exe,
+            &named_shot(&shot, &format!("startup-{preview}")),
+            &args,
+            native,
+        )?;
+    }
+    Ok(())
 }
+
+/// The `--preview-startup` states the demo smoke run draws (lunfa-qt's `StartupPreview`).
+const STARTUP_PREVIEWS: [&str; 3] = ["keyring", "connect", "failed"];
 
 /// What the failed-send smoke run types.
 const FAILED_SEND_TEXT: &str = "This one will not go out";
 
 /// `lunfa-demo.png` → `lunfa-demo-failed-send.png`, next to it.
 fn failed_send_shot(shot: &Path) -> PathBuf {
+    named_shot(shot, "failed-send")
+}
+
+/// `lunfa-demo.png` and `name` → `lunfa-demo-<name>.png`, next to it.
+fn named_shot(shot: &Path, name: &str) -> PathBuf {
     let stem = shot
         .file_stem()
         .map_or_else(|| "lunfa".into(), |s| s.to_string_lossy().into_owned());
-    shot.with_file_name(format!("{stem}-failed-send.png"))
+    shot.with_file_name(format!("{stem}-{name}.png"))
 }
 
 /// Runs the app once with `--screenshot shot` and `extra` arguments, and fails on any QML

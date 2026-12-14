@@ -14,3 +14,5 @@ AttachmentRow 1.0 AttachmentRow.qml
 PictureViewer 1.0 PictureViewer.qml
 StartupScreen 1.0 StartupScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
+QuoteBlock 1.0 QuoteBlock.qml
+ReactionRow 1.0 ReactionRow.qml

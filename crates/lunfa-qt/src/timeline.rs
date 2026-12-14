@@ -9,7 +9,7 @@
 //! A bubble's decoration (day header, sender name, grouping) depends only on the message
 //! and the one just older than it, so a change touches at most two rows.
 
-use lunfa_core::{ChatId, Message, MessageId, MessageStatus};
+use lunfa_core::{ChatId, Message, MessageId, MessageKind, MessageStatus};
 use qtbridge::QModelItem;
 
 use crate::attachments;
@@ -49,6 +49,149 @@ pub(crate) struct MessageRow {
     pub(crate) tint: i32,
     /// The attachments as JSON (`attachments::describe`), or empty when there are none.
     pub(crate) attachments: String,
+    /// How to draw it (#32): `text`, `sticker`, `story_reply`, `deleted` (in a bubble), or
+    /// `group_update` and `call` (a centred line).
+    pub(crate) kind: String,
+    /// What else it carries, as JSON, "" when nothing (see [`extras_json`]). One role for
+    /// all of it: an item has at most 15 roles (research/qt-bridges-best-practices.md §4).
+    pub(crate) extras: String,
+}
+
+fn kind_name(message: &Message) -> &'static str {
+    if message.extras.deleted {
+        return "deleted";
+    }
+    match message.extras.kind {
+        MessageKind::Text => "text",
+        MessageKind::Sticker => "sticker",
+        MessageKind::GroupUpdate => "group_update",
+        MessageKind::Call => "call",
+        MessageKind::StoryReply => "story_reply",
+    }
+}
+
+/// The message's reactions, replied-to message and mentions, as QML's MessageDelegate reads
+/// them:
+///
+/// - `reactions`: `[{emoji, count, mine, names}]`, one per emoji in the order first used;
+///   `names` lists who, "You" for us.
+/// - `quote`: `{sender, text, attachment, mine, tint}`; `sender` is "You" for us, `tint`
+///   colours the quoted sender as their own messages are.
+/// - `styled`: the text as Qt StyledText with each mention as `@Name` in bold (and
+///   `color="mention"` for QML to set the colour). Every character of the message is
+///   escaped first, so nothing a sender writes can become markup. Only with mentions.
+///
+/// "" when the message has none of these.
+fn extras_json(message: &Message) -> String {
+    let extras = &message.extras;
+    let mut out = serde_json::Map::new();
+    if !extras.reactions.is_empty() {
+        // (emoji, count, mine, names), in the order each emoji was first used.
+        let mut groups: Vec<(String, u32, bool, Vec<String>)> = Vec::new();
+        for reaction in &extras.reactions {
+            let name = if reaction.from_me {
+                String::from("You")
+            } else {
+                reaction.sender_name.clone().unwrap_or_default()
+            };
+            if let Some(group) = groups.iter_mut().find(|g| g.0 == reaction.emoji) {
+                group.1 = group.1.saturating_add(1);
+                group.2 |= reaction.from_me;
+                group.3.push(name);
+            } else {
+                groups.push((reaction.emoji.clone(), 1, reaction.from_me, vec![name]));
+            }
+        }
+        let list = groups
+            .into_iter()
+            .map(|(emoji, count, mine, names)| {
+                serde_json::json!({
+                    "emoji": emoji, "count": count, "mine": mine, "names": names.join(", "),
+                })
+            })
+            .collect();
+        out.insert("reactions".into(), serde_json::Value::Array(list));
+    }
+    if let Some(quote) = &extras.quote {
+        let sender = if quote.from_me {
+            String::from("You")
+        } else {
+            quote.sender_name.clone().unwrap_or_default()
+        };
+        out.insert(
+            "quote".into(),
+            serde_json::json!({
+                "sender": sender,
+                "text": quote.text,
+                "attachment": quote.has_attachments,
+                "mine": quote.from_me,
+                "tint": format::tint(&sender),
+            }),
+        );
+    }
+    if !extras.mentions.is_empty() && !extras.deleted {
+        out.insert("styled".into(), styled_with_mentions(message).into());
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Object(out).to_string()
+    }
+}
+
+/// `text` as Qt StyledText, escaped, with each mention's range replaced by `@Name` in
+/// bold. Ranges count UTF-16 code units (`Mention`); one that doesn't fit the text, or
+/// overlaps the one before, is left as it is.
+fn styled_with_mentions(message: &Message) -> String {
+    let units: Vec<u16> = message.text.encode_utf16().collect();
+    let mut mentions: Vec<_> = message.extras.mentions.iter().collect();
+    mentions.sort_by_key(|m| m.start);
+    let mut out = String::new();
+    let mut at = 0usize;
+    for mention in mentions {
+        let Ok(start) = usize::try_from(mention.start) else {
+            continue;
+        };
+        let Some(end) = usize::try_from(mention.length)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+        else {
+            continue;
+        };
+        if start < at || end > units.len() {
+            continue;
+        }
+        out.push_str(&escape(&String::from_utf16_lossy(
+            units.get(at..start).unwrap_or_default(),
+        )));
+        let weight = if mention.is_me { "b" } else { "span" };
+        out.push_str(&format!(
+            "<{weight}><font color=\"mention\">@{}</font></{weight}>",
+            escape(&mention.name)
+        ));
+        at = end;
+    }
+    out.push_str(&escape(&String::from_utf16_lossy(
+        units.get(at..).unwrap_or_default(),
+    )));
+    out
+}
+
+/// Escapes everything StyledText could read as markup, and keeps line breaks.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\n' => out.push_str("<br>"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn status_name(status: Option<MessageStatus>) -> &'static str {
@@ -87,7 +230,15 @@ fn decorate(
         tint: format::tint(&sender),
         sender,
         text: message.text.clone(),
-        time: format::message_time(clock, message.sent_at_ms),
+        time: match message.extras.edited_at_ms {
+            // Telegram's "edited 14:05": the time stays when it was sent.
+            Some(_) if !message.extras.deleted => {
+                format!("edited {}", format::message_time(clock, message.sent_at_ms))
+            }
+            _ => format::message_time(clock, message.sent_at_ms),
+        },
+        kind: kind_name(message).to_owned(),
+        extras: extras_json(message),
         status: status_name(message.status).to_owned(),
         day: if new_day {
             format::day_label(clock, message.sent_at_ms)
@@ -423,6 +574,104 @@ pub(crate) mod tests {
         (0..n)
             .map(|i| msg(&format!("m{i}"), Some("Ana"), NOW - (n - i) * MIN))
             .collect()
+    }
+
+    #[test]
+    fn plain_messages_have_no_extras() {
+        let row = decorate(&CLOCK, true, &msg("m1", Some("Ana"), NOW), None);
+        assert_eq!(row.kind, "text");
+        assert_eq!(row.extras, "");
+        assert!(!row.time.starts_with("edited"));
+    }
+
+    #[test]
+    fn reactions_are_grouped_per_emoji_with_who() {
+        use lunfa_core::Reaction;
+        let mut m = msg("m1", Some("Ana"), NOW);
+        let r = |emoji: &str, who: Option<&str>| Reaction {
+            emoji: emoji.into(),
+            from_me: who.is_none(),
+            sender_name: who.map(str::to_owned),
+            sent_at_ms: NOW,
+        };
+        m.extras.reactions = vec![
+            r("👍", Some("Lucía")),
+            r("🎉", Some("Martín")),
+            r("👍", None),
+        ];
+        let row = decorate(&CLOCK, true, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(
+            extras["reactions"],
+            serde_json::json!([
+                {"emoji": "👍", "count": 2, "mine": true, "names": "Lucía, You"},
+                {"emoji": "🎉", "count": 1, "mine": false, "names": "Martín"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_reply_carries_its_quote_and_an_edit_says_so() {
+        use lunfa_core::Quote;
+        let mut m = msg("m2", Some("Martín"), NOW);
+        m.extras.quote = Some(Quote {
+            message: None,
+            from_me: true,
+            sender_name: None,
+            text: "¿Confirmamos?".into(),
+            has_attachments: false,
+        });
+        m.extras.edited_at_ms = Some(NOW + MIN);
+        let row = decorate(&CLOCK, true, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(extras["quote"]["sender"], "You");
+        assert_eq!(extras["quote"]["text"], "¿Confirmamos?");
+        assert!(row.time.starts_with("edited "), "{}", row.time);
+    }
+
+    #[test]
+    fn deleted_and_event_messages_have_their_kind() {
+        let mut m = msg("m3", Some("Martín"), NOW);
+        m.extras.deleted = true;
+        m.extras.edited_at_ms = Some(NOW);
+        let row = decorate(&CLOCK, true, &m, None);
+        assert_eq!(row.kind, "deleted");
+        assert!(
+            !row.time.starts_with("edited"),
+            "a deleted message isn't 'edited'"
+        );
+        let mut call = msg("m4", None, NOW);
+        call.extras.kind = MessageKind::Call;
+        assert_eq!(decorate(&CLOCK, true, &call, None).kind, "call");
+        let mut update = msg("m5", None, NOW);
+        update.extras.kind = MessageKind::GroupUpdate;
+        assert_eq!(decorate(&CLOCK, true, &update, None).kind, "group_update");
+    }
+
+    #[test]
+    fn mentions_are_styled_and_nothing_else_becomes_markup() {
+        use lunfa_core::Mention;
+        let mut m = msg("m6", Some("Lucía"), NOW);
+        // An emoji before the mention: two UTF-16 units, so the range must count units.
+        m.text = "😬 \u{FFFC} <b>¿vos</b> & \"yo\"\nok".into();
+        m.extras.mentions = vec![Mention {
+            start: 3,
+            length: 1,
+            name: "You <3".into(),
+            is_me: true,
+        }];
+        let row = decorate(&CLOCK, true, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(
+            extras["styled"],
+            "😬 <b><font color=\"mention\">@You &lt;3</font></b> &lt;b&gt;¿vos&lt;/b&gt; \
+             &amp; &quot;yo&quot;<br>ok"
+        );
+        // A range past the end is left alone, not a panic.
+        m.extras.mentions[0].start = 99;
+        let row = decorate(&CLOCK, true, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert!(extras["styled"].as_str().unwrap().contains("\u{FFFC}"));
     }
 
     #[test]

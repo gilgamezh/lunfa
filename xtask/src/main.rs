@@ -6,8 +6,9 @@
 //!   fails on any QML warning or error. `--demo` runs it on demo data with a chat open, so
 //!   the chat list and message delegates are drawn too, then again with a send that fails
 //!   (`*-failed-send.png`), checking that the error covers no message (#60), with the
-//!   startup screen and connection line held in one state (`*-startup-*.png`, #29), and
-//!   with the keyboard cheat sheet open (`*-shortcuts.png`, #41). `--exe PATH` runs a given binary
+//!   startup screen and connection line held in one state (`*-startup-*.png`, #29), with
+//!   the keyboard cheat sheet open (`*-shortcuts.png`, #41), and in the group chat with
+//!   every kind of message (`*-message-kinds.png`, #32). `--exe PATH` runs a given binary
 //!   (a bundled app) instead of building one; `--native` uses the real window system.
 //!   Every screenshot also fails on a black square of 16x16 px or more: nothing in the
 //!   design is black, but a control the style couldn't draw is (#113).
@@ -376,8 +377,27 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     // And the keyboard cheat sheet (#41).
     let mut args = demo_args.to_vec();
     args.push("--screenshot-shortcuts");
-    run_app(&root, &exe, &named_shot(&shot, "shortcuts"), &args, native)
+    run_app(&root, &exe, &named_shot(&shot, "shortcuts"), &args, native)?;
+    // Then the group chat that has every kind of message (#32).
+    let args = [
+        "--backend",
+        "demo",
+        "--open-chat",
+        DEMO_KINDS_CHAT,
+        "--screenshot-delay-ms",
+        "1500",
+    ];
+    run_app(
+        &root,
+        &exe,
+        &named_shot(&shot, "message-kinds"),
+        &args,
+        native,
+    )
 }
+
+/// The demo chat with one of each kind of message (#32).
+const DEMO_KINDS_CHAT: &str = "group-asado";
 
 /// The `--preview-startup` states the demo smoke run draws (lunfa-qt's `StartupPreview`).
 const STARTUP_PREVIEWS: [&str; 3] = ["keyring", "connect", "failed"];

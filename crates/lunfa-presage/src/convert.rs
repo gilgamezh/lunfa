@@ -379,6 +379,146 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
     found
 }
 
+/// A change to a message already sent: a reaction, an edit or a delete for everyone
+/// (#32). The target is named by its author and sent time, as Signal names it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the receive path once #102 lands")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Changed {
+    /// Someone reacted, or took their reaction back (`emoji` is `None`).
+    Reaction {
+        chat: Chat,
+        target_author: ServiceId,
+        target_sent_at_ms: u64,
+        author: ServiceId,
+        emoji: Option<String>,
+        sent_at_ms: u64,
+    },
+    /// The author edited their message: `text` is the new version (body, mentions).
+    Edit { target_sent_at_ms: u64, text: Text },
+    /// The author deleted their message for everyone.
+    Delete {
+        chat: Chat,
+        target_sent_at_ms: u64,
+        author: ServiceId,
+        sent_at_ms: u64,
+    },
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the receive path once #102 lands")
+)]
+impl Changed {
+    /// The Lunfa id of the message this changes.
+    pub(crate) fn target(&self) -> Option<MessageId> {
+        match self {
+            Self::Reaction {
+                target_author,
+                target_sent_at_ms,
+                ..
+            } => message_id(*target_sent_at_ms, target_author),
+            Self::Edit {
+                target_sent_at_ms,
+                text,
+            } => message_id(*target_sent_at_ms, &text.author),
+            Self::Delete {
+                target_sent_at_ms,
+                author,
+                ..
+            } => message_id(*target_sent_at_ms, author),
+        }
+    }
+}
+
+/// The change in `content`, if it holds a reaction, an edit or a delete. Like [`text`],
+/// it reads what arrives and our own devices' sent syncs, and drops forged syncs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the receive path once #102 lands")
+)]
+pub(crate) fn change(content: &Content, me: Aci) -> Option<Changed> {
+    let sender = content.metadata.sender;
+    let me = ServiceId::Aci(me);
+    let sent_at_ms = store_time(content)?;
+    let to = content.metadata.destination;
+    let direct_from = |author: ServiceId, to: ServiceId| match author == me {
+        false => Chat::Direct(author),
+        true if to == me => Chat::NoteToSelf,
+        true => Chat::Direct(to),
+    };
+    match &content.body {
+        ContentBody::DataMessage(data) => {
+            data_change(data, direct_from(sender, to), sender, sent_at_ms)
+        }
+        ContentBody::EditMessage(edit) => {
+            let data = edit.data_message.as_ref()?;
+            let direct = direct_from(sender, to);
+            let text = from_data(data, direct, sender, me, sent_at_ms)?;
+            Some(Changed::Edit {
+                target_sent_at_ms: edit.target_sent_timestamp?,
+                text,
+            })
+        }
+        ContentBody::SynchronizeMessage(sync) if sender == me => {
+            let Some(sync_message::Content::Sent(sent)) = &sync.content else {
+                return None;
+            };
+            let direct = match sent.parse_destination_service_id() {
+                None => Chat::NoteToSelf,
+                Some(to) if to == me => Chat::NoteToSelf,
+                Some(to) => Chat::Direct(to),
+            };
+            if let Some(edit) = &sent.edit_message {
+                let data = edit.data_message.as_ref()?;
+                let text = from_data(data, direct, me, me, sent_at_ms)?;
+                return Some(Changed::Edit {
+                    target_sent_at_ms: edit.target_sent_timestamp?,
+                    text,
+                });
+            }
+            data_change(sent.message.as_ref()?, direct, me, sent_at_ms)
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the receive path once #102 lands")
+)]
+fn data_change(
+    data: &DataMessage,
+    direct: Chat,
+    author: ServiceId,
+    sent_at_ms: u64,
+) -> Option<Changed> {
+    let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
+    if let Some(reaction) = &data.reaction {
+        let removed = reaction.remove.unwrap_or(false);
+        return Some(Changed::Reaction {
+            chat,
+            target_author: ServiceId::Aci(reaction.parse_target_author_aci()?),
+            target_sent_at_ms: reaction.target_sent_timestamp?,
+            author,
+            emoji: match removed {
+                true => None,
+                false => Some(reaction.emoji.clone().filter(|e| !e.is_empty())?),
+            },
+            sent_at_ms,
+        });
+    }
+    let delete = data.delete.as_ref()?;
+    Some(Changed::Delete {
+        chat,
+        target_sent_at_ms: delete.target_sent_timestamp?,
+        author,
+        sent_at_ms,
+    })
+}
+
 fn master_key(group: Option<&GroupContextV2>) -> Option<GroupMasterKeyBytes> {
     group?.master_key.as_deref()?.try_into().ok()
 }
@@ -638,6 +778,90 @@ pub(crate) mod tests {
                 (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn reactions_and_removals_name_their_target() {
+        let mut liked = data("", 50);
+        liked.body = None;
+        liked.reaction = Some(Reaction {
+            emoji: Some("👍".to_owned()),
+            target_author_aci: Some(aci(ME).service_id_string()),
+            target_sent_timestamp: Some(10),
+            ..Default::default()
+        });
+        let c = content(aci(THEM), ContentBody::DataMessage(liked.clone()));
+        let changed = change(&c, aci(ME)).unwrap();
+        assert_eq!(
+            changed.target().unwrap().as_str(),
+            format!("10:{ME}"),
+            "our message"
+        );
+        let Changed::Reaction {
+            emoji,
+            author,
+            chat,
+            ..
+        } = &changed
+        else {
+            panic!("{changed:?}");
+        };
+        assert_eq!(emoji.as_deref(), Some("👍"));
+        assert_eq!(*author, ServiceId::Aci(aci(THEM)));
+        assert_eq!(*chat, Chat::Direct(aci(THEM).into()));
+        assert_eq!(text(&c, aci(ME)), None, "not a message of its own");
+
+        let mut removed = liked;
+        if let Some(r) = removed.reaction.as_mut() {
+            r.remove = Some(true);
+        }
+        let c = content(aci(THEM), ContentBody::DataMessage(removed));
+        assert!(matches!(
+            change(&c, aci(ME)),
+            Some(Changed::Reaction { emoji: None, .. })
+        ));
+    }
+
+    #[test]
+    fn edits_and_deletes_belong_to_their_sender() {
+        use presage::proto::EditMessage;
+        use presage::proto::data_message::Delete;
+        let edit = EditMessage {
+            target_sent_timestamp: Some(10),
+            data_message: Some(data("corregido", 60)),
+        };
+        let c = content(aci(THEM), ContentBody::EditMessage(edit.clone()));
+        let Some(Changed::Edit { text: new, .. }) = change(&c, aci(ME)) else {
+            panic!("an edit");
+        };
+        assert_eq!(new.body, "corregido");
+        assert_eq!(
+            change(&c, aci(ME)).unwrap().target().unwrap().as_str(),
+            format!("10:{THEM}")
+        );
+
+        let synced = ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(sync_message::Content::Sent(sync_message::Sent {
+                destination_service_id: Some(aci(THEM).service_id_string()),
+                timestamp: Some(60),
+                edit_message: Some(edit),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ours = change(&content(aci(ME), synced.clone()), aci(ME)).unwrap();
+        assert_eq!(ours.target().unwrap().as_str(), format!("10:{ME}"));
+        assert_eq!(change(&content(aci(THEM), synced), aci(ME)), None, "forged");
+
+        let mut gone = data("", 70);
+        gone.body = None;
+        gone.delete = Some(Delete {
+            target_sent_timestamp: Some(10),
+        });
+        let c = content(aci(THEM), ContentBody::DataMessage(gone));
+        let deleted = change(&c, aci(ME)).unwrap();
+        assert!(matches!(deleted, Changed::Delete { sent_at_ms: 70, .. }));
+        assert_eq!(deleted.target().unwrap().as_str(), format!("10:{THEM}"));
     }
 
     #[test]

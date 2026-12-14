@@ -1,5 +1,8 @@
 use super::*;
-use crate::db::{APP_DB_FILE, DbKey, NewAttachment, NewChat, NewMessage, RecipientId};
+use crate::db::{
+    APP_DB_FILE, Change, DbKey, NewAttachment, NewChat, NewExtras, NewMention, NewMessage,
+    NewQuote, RecipientId,
+};
 
 async fn open(dir: &tempfile::TempDir) -> AppDb {
     AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([9; 32]))
@@ -36,6 +39,7 @@ fn text(chat: &str, author: &str, sent_at_ms: u64, body: &str) -> NewMessage {
         body: (!body.is_empty()).then(|| body.to_owned()),
         status: (author == "aci:me").then_some(MessageStatus::Sent),
         attachments: Vec::new(),
+        extras: NewExtras::default(),
     }
 }
 
@@ -312,5 +316,246 @@ async fn what_was_written_survives_a_reopen() {
         db.messages(&chat_id("aci:ana"), None, 10).await.unwrap(),
     );
     assert_eq!(before, after);
+    db.close().await;
+}
+
+// ---------------------------------------------------------------- #32: message extras
+
+fn mention(start: u32, who: &str) -> NewMention {
+    NewMention {
+        start,
+        length: 1,
+        recipient: RecipientId::try_from(who).unwrap(),
+    }
+}
+
+fn r(id: &str) -> RecipientId {
+    RecipientId::try_from(id).unwrap()
+}
+
+async fn group_with_names(db: &AppDb) {
+    chat(db, "group:asado", ChatKind::Group, "Asado").await;
+    db.set_me(&r("aci:me")).await.unwrap();
+    for (id, name) in [("aci:ana", "Ana"), ("aci:beto", "Beto")] {
+        db.save_recipient(&r(id), name).await.unwrap();
+    }
+}
+
+async fn page(db: &AppDb) -> Vec<crate::chat::Message> {
+    db.messages(&chat_id("group:asado"), None, 50)
+        .await
+        .unwrap()
+        .messages
+}
+
+#[tokio::test]
+async fn replies_reactions_mentions_and_kinds_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    db.save_message(&text("group:asado", "aci:ana", 10, "¿vamos?"))
+        .await
+        .unwrap();
+    let mut reply = text("group:asado", "aci:beto", 20, "\u{FFFC} y yo");
+    reply.extras.quote = Some(NewQuote {
+        author: Some(r("aci:ana")),
+        sent_at_ms: 10,
+        text: "¿vamos?".into(),
+        has_attachments: false,
+    });
+    reply.extras.mentions = vec![mention(0, "aci:me")];
+    db.save_message(&reply).await.unwrap();
+    let mut sticker = text("group:asado", "aci:me", 30, "😂");
+    sticker.extras.kind = MessageKind::Sticker;
+    let mut orphan = text("group:asado", "aci:ana", 40, "sí");
+    orphan.extras.quote = Some(NewQuote {
+        author: Some(r("aci:me")),
+        sent_at_ms: 5,
+        text: "viejo".into(),
+        has_attachments: true,
+    });
+    db.save_message(&sticker).await.unwrap();
+    db.save_message(&orphan).await.unwrap();
+    let ana_10 = msg_id("10:aci:ana");
+    assert!(
+        db.save_reaction(&ana_10, &r("aci:beto"), "👍", 21)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.save_reaction(&ana_10, &r("aci:me"), "❤️", 22)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.save_reaction(&ana_10, &r("aci:ana"), "😮", 23)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.remove_reaction(&ana_10, &r("aci:ana"), 24)
+            .await
+            .unwrap()
+    );
+
+    let messages = page(&db).await;
+    let [first, reply, sticker, orphan] = messages.as_slice() else {
+        panic!("four messages: {messages:?}");
+    };
+    let reactions: Vec<_> = first
+        .extras
+        .reactions
+        .iter()
+        .map(|x| (x.emoji.as_str(), x.from_me, x.sender_name.as_deref()))
+        .collect();
+    assert_eq!(
+        reactions,
+        [("👍", false, Some("Beto")), ("❤️", true, None)],
+        "oldest first, removals left out"
+    );
+    let quote = reply.extras.quote.as_ref().unwrap();
+    assert_eq!(quote.message, Some(ana_10));
+    assert_eq!(quote.sender_name.as_deref(), Some("Ana"));
+    assert!(!quote.from_me);
+    let mentions = &reply.extras.mentions;
+    assert_eq!(mentions.len(), 1);
+    assert!(mentions[0].is_me);
+    assert_eq!((mentions[0].start, mentions[0].length), (0, 1));
+    assert_eq!(sticker.extras.kind, MessageKind::Sticker);
+    let quote = orphan.extras.quote.as_ref().unwrap();
+    assert_eq!(quote.message, None, "not on this device");
+    assert!(quote.from_me && quote.sender_name.is_none() && quote.has_attachments);
+    assert_eq!(first.extras.kind, MessageKind::Text);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_the_author_edits_or_deletes_and_newer_edits_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    let mut original = text("group:asado", "aci:ana", 10, "llevo pan");
+    original.attachments = vec![attachment("image/jpeg", false)];
+    db.save_message(&original).await.unwrap();
+    let id = msg_id("10:aci:ana");
+    let ana = r("aci:ana");
+
+    let edit = |body: &'static str, at: u64, who: RecipientId| {
+        let db = &db;
+        let id = id.clone();
+        async move {
+            db.edit_message(&id, &who, body, &[mention(0, "aci:beto")], at, at)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        edit("\u{FFFC} llevo pan y vino", 30, ana.clone()).await,
+        Change::Applied
+    );
+    assert_eq!(edit("más viejo", 20, ana.clone()).await, Change::Ignored);
+    assert_eq!(edit("no es mío", 40, r("aci:beto")).await, Change::Ignored);
+    let edited = page(&db).await.remove(0);
+    assert_eq!(edited.text, "\u{FFFC} llevo pan y vino");
+    assert_eq!(edited.extras.edited_at_ms, Some(30));
+    assert_eq!(edited.extras.mentions[0].name, "Beto");
+
+    assert_eq!(
+        db.delete_message(&id, &r("aci:beto"), 50, 50)
+            .await
+            .unwrap(),
+        Change::Ignored
+    );
+    assert_eq!(
+        db.delete_message(&id, &ana, 50, 50).await.unwrap(),
+        Change::Applied
+    );
+    assert_eq!(edit("después", 60, ana.clone()).await, Change::Ignored);
+    let deleted = page(&db).await.remove(0);
+    assert!(deleted.extras.deleted);
+    assert!(deleted.text.is_empty() && deleted.attachments.is_empty());
+    assert!(deleted.extras.mentions.is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn changes_that_arrive_first_wait_for_their_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    let (ana, beto) = (r("aci:ana"), r("aci:beto"));
+    let first = msg_id("10:aci:ana");
+    let second = msg_id("20:aci:ana");
+
+    assert!(!db.save_reaction(&first, &beto, "👍", 12).await.unwrap());
+    assert_eq!(
+        db.edit_message(&first, &ana, "editado", &[], 15, 15)
+            .await
+            .unwrap(),
+        Change::Pending
+    );
+    // Someone else's delete waits too, but is dropped when the message shows its author.
+    assert_eq!(
+        db.delete_message(&first, &beto, 16, 16).await.unwrap(),
+        Change::Pending
+    );
+    assert_eq!(
+        db.delete_message(&second, &ana, 25, 25).await.unwrap(),
+        Change::Pending
+    );
+
+    db.save_message(&text("group:asado", "aci:ana", 10, "original"))
+        .await
+        .unwrap();
+    db.save_message(&text("group:asado", "aci:ana", 20, "se borra"))
+        .await
+        .unwrap();
+    let messages = page(&db).await;
+    assert_eq!(messages[0].text, "editado");
+    assert_eq!(messages[0].extras.edited_at_ms, Some(15));
+    assert!(!messages[0].extras.deleted, "only the author deletes");
+    assert_eq!(messages[0].extras.reactions[0].emoji, "👍");
+    assert!(messages[1].extras.deleted);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_changes")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "applied changes are forgotten");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_same_message_again_fills_a_missing_quote_but_never_undeletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    db.save_message(&text("group:asado", "aci:ana", 10, "hola"))
+        .await
+        .unwrap();
+    let mut again = text("group:asado", "aci:ana", 10, "hola");
+    again.extras.quote = Some(NewQuote {
+        author: None,
+        sent_at_ms: 1,
+        text: "antes".into(),
+        has_attachments: false,
+    });
+    db.save_message(&again).await.unwrap();
+    assert_eq!(
+        page(&db).await[0].extras.quote.as_ref().unwrap().text,
+        "antes"
+    );
+
+    db.delete_message(&msg_id("10:aci:ana"), &r("aci:ana"), 20, 20)
+        .await
+        .unwrap();
+    db.save_message(&text("group:asado", "aci:ana", 10, "hola"))
+        .await
+        .unwrap();
+    let after = page(&db).await.remove(0);
+    assert!(after.extras.deleted);
+    assert!(
+        after.text.is_empty(),
+        "an import can't bring a deleted text back"
+    );
     db.close().await;
 }

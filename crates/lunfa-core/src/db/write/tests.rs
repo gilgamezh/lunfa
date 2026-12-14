@@ -42,6 +42,7 @@ fn from_ana(sent_at_ms: u64, body: Option<&str>) -> NewMessage {
         body: body.map(str::to_owned),
         status: None,
         attachments: Vec::new(),
+        extras: NewExtras::default(),
     }
 }
 

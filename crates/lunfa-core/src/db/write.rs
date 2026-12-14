@@ -16,6 +16,10 @@
 //! - **Nothing is logged.** Bodies, names, attachment pointers and recipient ids stay out
 //!   of logs and `Debug` output.
 //!
+//! - **Changes wait for their message** (#32, `SPEC.md` Receiving). A reaction, edit or
+//!   delete for a message not saved yet is kept in `pending_changes` and applied when the
+//!   message is saved. Only a message's author may edit or delete it.
+//!
 //! Reading back (the chat list and timeline) is in `read.rs`.
 
 use std::fmt;
@@ -24,7 +28,8 @@ use sqlx::{Sqlite, Transaction};
 
 use super::{AppDb, DbError};
 use crate::chat::{
-    AttachmentState, ChatId, ChatKind, InvalidId, MessageId, MessageStatus, check_opaque,
+    AttachmentState, ChatId, ChatKind, InvalidId, MessageId, MessageKind, MessageStatus,
+    check_opaque,
 };
 
 /// A person or group as the app database names them: `aci:<uuid>`, `pni:<uuid>` or
@@ -100,6 +105,83 @@ pub struct NewMessage {
     pub status: Option<MessageStatus>,
     /// Its attachments, in the sender's order.
     pub attachments: Vec<NewAttachment>,
+    /// Its kind, quote and mentions (#32). The default is a plain message.
+    pub extras: NewExtras,
+}
+
+/// What a [`NewMessage`] carries beyond text and attachments (#32).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NewExtras {
+    /// What kind of message.
+    pub kind: MessageKind,
+    /// The message it replies to.
+    pub quote: Option<NewQuote>,
+    /// The @mentions in its body.
+    pub mentions: Vec<NewMention>,
+}
+
+/// The message a [`NewMessage`] replies to, as the reply describes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewQuote {
+    /// Who wrote the quoted message, if the reply says.
+    pub author: Option<RecipientId>,
+    /// When it was sent: with `author`, its identity.
+    pub sent_at_ms: u64,
+    /// Its text as quoted.
+    pub text: String,
+    /// Whether it had attachments.
+    pub has_attachments: bool,
+}
+
+/// An @mention in a body, by UTF-16 range.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewMention {
+    /// Where it starts, in UTF-16 code units.
+    pub start: u32,
+    /// How long, in UTF-16 code units.
+    pub length: u32,
+    /// Who is mentioned.
+    pub recipient: RecipientId,
+}
+
+/// What a change to another message did: [`AppDb::edit_message`],
+/// [`AppDb::delete_message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// The message changed.
+    Applied,
+    /// The message is not saved yet: the change waits for it.
+    Pending,
+    /// Nothing to do: someone other than the author, a newer change is there, or the
+    /// message is deleted.
+    Ignored,
+}
+
+impl fmt::Debug for NewExtras {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewExtras")
+            .field("kind", &self.kind)
+            .field("quote", &self.quote.is_some())
+            .field("mentions", &self.mentions.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for NewQuote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewQuote")
+            .field("sent_at_ms", &self.sent_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for NewMention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewMention")
+            .field("start", &self.start)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for NewMessage {
@@ -239,6 +321,8 @@ impl AppDb {
                 .fetch_one(&mut *tx)
                 .await?;
                 insert_attachments(&mut tx, seq, &message.attachments).await?;
+                write_extras(&mut tx, seq, &message.extras).await?;
+                apply_pending(&mut tx, seq, &message.id, &message.author).await?;
                 Saved::Inserted
             }
             Some((_, chat, _)) if chat != message.chat.as_str() => {
@@ -253,8 +337,9 @@ impl AppDb {
                     _ => old_status,
                 };
                 sqlx::query(
-                    "UPDATE messages SET body = coalesce(body, ?), status = ?, \
-                         received_at_ms = min(received_at_ms, ?) \
+                    "UPDATE messages \
+                     SET body = CASE deleted WHEN 1 THEN NULL ELSE coalesce(body, ?) END, \
+                         status = ?, received_at_ms = min(received_at_ms, ?) \
                      WHERE seq = ?",
                 )
                 .bind(message.body.as_deref())
@@ -263,8 +348,10 @@ impl AppDb {
                 .bind(seq)
                 .execute(&mut *tx)
                 .await?;
+                // A deleted message takes no attachments back either.
                 let has_attachments: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM attachments WHERE message = ?)",
+                    "SELECT deleted OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
+                     FROM messages WHERE seq = ?",
                 )
                 .bind(seq)
                 .fetch_one(&mut *tx)
@@ -272,6 +359,7 @@ impl AppDb {
                 if !has_attachments {
                     insert_attachments(&mut tx, seq, &message.attachments).await?;
                 }
+                fill_extras(&mut tx, seq, &message.extras).await?;
                 Saved::Merged
             }
         };
@@ -363,8 +451,9 @@ impl AppDb {
     }
 
     /// Saves `author`'s reaction to a message, replacing theirs if this one is newer (one
-    /// reaction per person, as in Signal). Returns whether it was saved: false if the
-    /// message is unknown, or a newer reaction or removal is already there.
+    /// reaction per person, as in Signal). Returns whether it was saved: false if a newer
+    /// reaction or removal is already there, or the message is not saved yet (the reaction
+    /// then waits for it, #32).
     ///
     /// # Errors
     ///
@@ -383,6 +472,9 @@ impl AppDb {
         let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
         let mut tx = self.pool.begin().await?;
         let saved = upsert_reaction(&mut tx, message, author, emoji, sent_at).await?;
+        if !saved {
+            park_reaction(&mut tx, message, author, emoji, sent_at).await?;
+        }
         tx.commit().await?;
         Ok(saved)
     }
@@ -390,7 +482,8 @@ impl AppDb {
     /// Removes `author`'s reaction to a message, unless theirs is newer than the removal
     /// (sent at `sent_at_ms`). The removal is kept (as a row with an empty emoji), so the
     /// same or an older reaction arriving later, from an import say, doesn't come back.
-    /// Returns whether a reaction was removed.
+    /// Returns whether a reaction was removed. A removal for a message not saved yet waits
+    /// for it (#32).
     ///
     /// # Errors
     ///
@@ -415,8 +508,417 @@ impl AppDb {
         .fetch_one(&mut *tx)
         .await?;
         let applied = upsert_reaction(&mut tx, message, author, REMOVED_REACTION, sent_at).await?;
+        if !applied {
+            park_reaction(&mut tx, message, author, REMOVED_REACTION, sent_at).await?;
+        }
         tx.commit().await?;
         Ok(shown && applied)
+    }
+}
+
+impl AppDb {
+    /// Records whose account this database belongs to, so reads can tell our own
+    /// reactions, quotes and mentions. Replaces any earlier value.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_me(&self, me: &RecipientId) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO account (key, value) VALUES ('me', ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(me.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The author's edit of `target`: its new body and mentions, sent at
+    /// `edited_at_ms`. Only the author's edits count, and only one newer than the edit
+    /// there. A message not saved yet gets it when it is saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if a time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn edit_message(
+        &self,
+        target: &MessageId,
+        author: &RecipientId,
+        body: &str,
+        mentions: &[NewMention],
+        edited_at_ms: u64,
+        received_at_ms: u64,
+    ) -> Result<Change, DbError> {
+        let edited_at = to_i64(edited_at_ms, "edited_at_ms")?;
+        let received_at = to_i64(received_at_ms, "received_at_ms")?;
+        let mut tx = self.pool.begin().await?;
+        let change = match target_seq(&mut tx, target, author).await? {
+            Target::Missing => {
+                let parked = Parked {
+                    target,
+                    kind: "edit",
+                    author,
+                    sent_at: edited_at,
+                    payload: Some(body),
+                    mentions: Some(mentions_json(mentions)?),
+                    received_at,
+                };
+                park(&mut tx, &parked).await?;
+                Change::Pending
+            }
+            Target::NotTheirs => Change::Ignored,
+            Target::Found(seq) => apply_edit(&mut tx, seq, body, mentions, edited_at).await?,
+        };
+        tx.commit().await?;
+        Ok(change)
+    }
+
+    /// The author deleted `target` for everyone: its body, attachments, quote, mentions
+    /// and reactions go; the row stays, so the timeline can say it was deleted. Only the
+    /// author may. A message not saved yet is deleted as soon as it is saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if a time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn delete_message(
+        &self,
+        target: &MessageId,
+        author: &RecipientId,
+        sent_at_ms: u64,
+        received_at_ms: u64,
+    ) -> Result<Change, DbError> {
+        let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
+        let received_at = to_i64(received_at_ms, "received_at_ms")?;
+        let mut tx = self.pool.begin().await?;
+        let change = match target_seq(&mut tx, target, author).await? {
+            Target::Missing => {
+                let parked = Parked {
+                    target,
+                    kind: "delete",
+                    author,
+                    sent_at,
+                    payload: None,
+                    mentions: None,
+                    received_at,
+                };
+                park(&mut tx, &parked).await?;
+                Change::Pending
+            }
+            Target::NotTheirs => Change::Ignored,
+            Target::Found(seq) => apply_delete(&mut tx, seq).await?,
+        };
+        tx.commit().await?;
+        Ok(change)
+    }
+}
+
+/// Keeps a reaction (or removal) for `message` if the message is not saved yet.
+async fn park_reaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    message: &MessageId,
+    author: &RecipientId,
+    emoji: &str,
+    sent_at: i64,
+) -> Result<(), DbError> {
+    if let Target::Missing = target_seq(tx, message, author).await? {
+        let parked = Parked {
+            target: message,
+            kind: "reaction",
+            author,
+            sent_at,
+            payload: Some(emoji),
+            mentions: None,
+            received_at: now_ms(),
+        };
+        park(tx, &parked).await?;
+    }
+    Ok(())
+}
+
+/// Our clock, in ms since the epoch.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Where a change to a message lands.
+enum Target {
+    /// Not saved yet.
+    Missing,
+    /// Saved, but written by someone other than the change's author.
+    NotTheirs,
+    /// Saved, by the change's author.
+    Found(i64),
+}
+
+async fn target_seq(
+    tx: &mut Transaction<'_, Sqlite>,
+    target: &MessageId,
+    author: &RecipientId,
+) -> Result<Target, DbError> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT seq, author FROM messages WHERE id = ?")
+            .bind(target.as_str())
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(match row {
+        None => Target::Missing,
+        Some((_, owner)) if owner != author.as_str() => Target::NotTheirs,
+        Some((seq, _)) => Target::Found(seq),
+    })
+}
+
+/// A change kept for a message not saved yet.
+struct Parked<'a> {
+    target: &'a MessageId,
+    kind: &'static str,
+    author: &'a RecipientId,
+    sent_at: i64,
+    payload: Option<&'a str>,
+    mentions: Option<String>,
+    received_at: i64,
+}
+
+/// Keeps a change for a message not saved yet. The same change twice is kept once.
+async fn park(tx: &mut Transaction<'_, Sqlite>, change: &Parked<'_>) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO pending_changes \
+             (target, kind, author, sent_at_ms, payload, mentions, received_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    )
+    .bind(change.target.as_str())
+    .bind(change.kind)
+    .bind(change.author.as_str())
+    .bind(change.sent_at)
+    .bind(change.payload)
+    .bind(change.mentions.as_deref())
+    .bind(change.received_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// A `pending_changes` row: kind, author, sent time, payload, mentions.
+type PendingRow = (String, String, i64, Option<String>, Option<String>);
+
+/// Applies the changes that waited for the message just saved (`seq`, `id`, written by
+/// `author`), oldest first, and forgets them.
+async fn apply_pending(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    id: &MessageId,
+    author: &RecipientId,
+) -> Result<(), DbError> {
+    let mut rows: Vec<PendingRow> = sqlx::query_as(
+        "DELETE FROM pending_changes WHERE target = ? \
+         RETURNING kind, author, sent_at_ms, payload, mentions",
+    )
+    .bind(id.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.sort_by_key(|row| row.2);
+    for (kind, by, sent_at, payload, mentions) in rows {
+        match kind.as_str() {
+            "reaction" => {
+                let by = RecipientId::try_from(by.as_str())
+                    .map_err(|_| DbError::Invalid("pending_changes.author"))?;
+                let emoji = payload.as_deref().unwrap_or(REMOVED_REACTION);
+                upsert_reaction(tx, id, &by, emoji, sent_at).await?;
+            }
+            // Edits and deletes count only from the message's author.
+            "edit" if by == author.as_str() => {
+                let mentions = mentions_from_json(mentions.as_deref())?;
+                let body = payload.as_deref().unwrap_or_default();
+                apply_edit(tx, seq, body, &mentions, sent_at).await?;
+            }
+            "delete" if by == author.as_str() => {
+                apply_delete(tx, seq).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn apply_edit(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    body: &str,
+    mentions: &[NewMention],
+    edited_at: i64,
+) -> Result<Change, DbError> {
+    let done = sqlx::query(
+        "UPDATE messages SET body = ?, edited_at_ms = ? \
+         WHERE seq = ? AND deleted = 0 AND coalesce(edited_at_ms, -1) < ?",
+    )
+    .bind(body)
+    .bind(edited_at)
+    .bind(seq)
+    .bind(edited_at)
+    .execute(&mut **tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(Change::Ignored);
+    }
+    sqlx::query("DELETE FROM mentions WHERE message = ?")
+        .bind(seq)
+        .execute(&mut **tx)
+        .await?;
+    insert_mentions(tx, seq, mentions).await?;
+    Ok(Change::Applied)
+}
+
+async fn apply_delete(tx: &mut Transaction<'_, Sqlite>, seq: i64) -> Result<Change, DbError> {
+    let done = sqlx::query(
+        "UPDATE messages SET deleted = 1, body = NULL, quote_author = NULL, \
+             quote_sent_at_ms = NULL, quote_text = NULL, quote_has_attachments = 0 \
+         WHERE seq = ? AND deleted = 0",
+    )
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(Change::Ignored);
+    }
+    for sql in [
+        "DELETE FROM attachments WHERE message = ?",
+        "DELETE FROM mentions WHERE message = ?",
+        "DELETE FROM reactions WHERE message = ?",
+    ] {
+        sqlx::query(sql).bind(seq).execute(&mut **tx).await?;
+    }
+    Ok(Change::Applied)
+}
+
+/// Writes a new message's kind, quote and mentions.
+async fn write_extras(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    extras: &NewExtras,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE messages SET kind = ? WHERE seq = ?")
+        .bind(message_kind_str(extras.kind))
+        .bind(seq)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(quote) = &extras.quote {
+        set_quote(tx, seq, quote).await?;
+    }
+    insert_mentions(tx, seq, &extras.mentions).await
+}
+
+/// Fills what a saved message lacks from the same message seen again: a quote, mentions,
+/// a kind other than text. Never on a deleted message.
+async fn fill_extras(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    extras: &NewExtras,
+) -> Result<(), DbError> {
+    let (kind, deleted, quoted, mentioned): (String, bool, bool, bool) = sqlx::query_as(
+        "SELECT kind, deleted, quote_sent_at_ms IS NOT NULL, \
+             EXISTS (SELECT 1 FROM mentions WHERE message = ?) \
+         FROM messages WHERE seq = ?",
+    )
+    .bind(seq)
+    .bind(seq)
+    .fetch_one(&mut **tx)
+    .await?;
+    if deleted {
+        return Ok(());
+    }
+    if kind == message_kind_str(MessageKind::Text) && extras.kind != MessageKind::Text {
+        sqlx::query("UPDATE messages SET kind = ? WHERE seq = ?")
+            .bind(message_kind_str(extras.kind))
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+    }
+    if let (false, Some(quote)) = (quoted, &extras.quote) {
+        set_quote(tx, seq, quote).await?;
+    }
+    if !mentioned {
+        insert_mentions(tx, seq, &extras.mentions).await?;
+    }
+    Ok(())
+}
+
+async fn set_quote(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    quote: &NewQuote,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE messages SET quote_author = ?, quote_sent_at_ms = ?, quote_text = ?, \
+             quote_has_attachments = ? \
+         WHERE seq = ?",
+    )
+    .bind(quote.author.as_ref().map(RecipientId::as_str))
+    .bind(to_i64(quote.sent_at_ms, "quote.sent_at_ms")?)
+    .bind(&quote.text)
+    .bind(quote.has_attachments)
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn insert_mentions(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    mentions: &[NewMention],
+) -> Result<(), DbError> {
+    for mention in mentions {
+        sqlx::query(
+            "INSERT INTO mentions (message, start, length, recipient) VALUES (?, ?, ?, ?) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(seq)
+        .bind(i64::from(mention.start))
+        .bind(i64::from(mention.length))
+        .bind(mention.recipient.as_str())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+fn mentions_json(mentions: &[NewMention]) -> Result<String, DbError> {
+    let rows: Vec<(u32, u32, &str)> = mentions
+        .iter()
+        .map(|m| (m.start, m.length, m.recipient.as_str()))
+        .collect();
+    serde_json::to_string(&rows).map_err(|_| DbError::Invalid("mentions"))
+}
+
+fn mentions_from_json(json: Option<&str>) -> Result<Vec<NewMention>, DbError> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let rows: Vec<(u32, u32, String)> =
+        serde_json::from_str(json).map_err(|_| DbError::Invalid("pending_changes.mentions"))?;
+    rows.into_iter()
+        .map(|(start, length, recipient)| {
+            Ok(NewMention {
+                start,
+                length,
+                recipient: RecipientId::try_from(recipient.as_str())
+                    .map_err(|_| DbError::Invalid("pending_changes.mentions"))?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn message_kind_str(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Text => "text",
+        MessageKind::Sticker => "sticker",
+        MessageKind::GroupUpdate => "group_update",
+        MessageKind::Call => "call",
+        MessageKind::StoryReply => "story_reply",
     }
 }
 

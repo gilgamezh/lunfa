@@ -89,6 +89,10 @@ pub(crate) mod dbus {
                 }
             }
         }
+        // The freedesktop spec's `sound-name` and `suppress-sound` hints.
+        fn controls_sound(&self) -> bool {
+            true
+        }
     }
 
     impl DbusNotifier {
@@ -233,6 +237,13 @@ pub(crate) mod dbus {
             let actions = [DEFAULT_ACTION, "Open"];
             let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
             hints.insert("category", Variant::from("im.received"));
+            // The sound theme's message sound, or silence: a server that plays sounds of its
+            // own (GNOME, KDE) follows the person's switch. Many (mako, dunst) play none.
+            if toast.sound {
+                hints.insert("sound-name", Variant::from("message-new-instant"));
+            } else {
+                hints.insert("suppress-sound", Variant::from(true));
+            }
             // -1: the server's default timeout.
             let args = (
                 "Lunfa",

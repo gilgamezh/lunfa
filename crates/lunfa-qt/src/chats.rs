@@ -164,6 +164,16 @@ impl ChatList {
             .fold(0, |sum, (c, _)| sum.saturating_add(c.unread_count))
     }
 
+    /// Chats with something unread, for the tray when it counts chats.
+    pub(crate) fn unread_chats(&self) -> u32 {
+        let count = self
+            .entries
+            .iter()
+            .filter(|(c, _)| c.unread_count > 0)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     /// The rows, as the model should hold them.
     #[cfg(test)]
     pub(crate) fn rows(&self) -> Vec<ChatRow> {

@@ -17,11 +17,19 @@ Rectangle {
     // What notifications say: "name_and_message", "name_only" or "nothing".
     property string notificationPrivacy: "name_and_message"
     property bool drawAttention: false
+    property bool notificationSound: false
+    // The desktop's notifications can play a sound Lunfa asks for: only then is the
+    // switch offered.
+    property bool soundAvailable: false
+    // What the tray badge counts: "messages" or "chats".
+    property string badgeCount: "messages"
 
     signal chatActivated(string chatId)
     signal notificationsEnabledPicked(bool enabled)
     signal notificationPrivacyPicked(string level)
     signal drawAttentionPicked(bool enabled)
+    signal notificationSoundPicked(bool enabled)
+    signal badgeCountPicked(string count)
 
     color: Theme.sidebar
 
@@ -130,6 +138,21 @@ Rectangle {
                     MenuSeparator {}
 
                     MenuItem {
+                        // Signal Desktop's "Play notification sounds": the desktop's
+                        // own message sound.
+                        text: qsTr("Play a sound")
+                        enabled: pane.notificationsEnabled
+                        visible: pane.soundAvailable
+                        height: visible ? implicitHeight : 0
+                        checkable: true
+                        checked: pane.notificationSound
+                        onTriggered: {
+                            pane.notificationSoundPicked(checked)
+                            checked = Qt.binding(() => pane.notificationSound)
+                        }
+                    }
+
+                    MenuItem {
                         text: qsTr("Draw attention to the window")
                         // Independent of notifications: with them off, the taskbar
                         // still flashes for a new message.
@@ -138,6 +161,31 @@ Rectangle {
                         onTriggered: {
                             pane.drawAttentionPicked(checked)
                             checked = Qt.binding(() => pane.drawAttention)
+                        }
+                    }
+
+                    MenuSeparator {}
+
+                    // What the tray badge counts (Signal Desktop's "Badge count").
+                    MenuItem {
+                        text: qsTr("Badge counts")
+                        enabled: false
+                    }
+
+                    Repeater {
+                        model: [
+                            { count: "messages", label: qsTr("Unread messages") },
+                            { count: "chats", label: qsTr("Unread chats") }
+                        ]
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: modelData.label
+                            checkable: true
+                            checked: pane.badgeCount === modelData.count
+                            onTriggered: {
+                                pane.badgeCountPicked(modelData.count)
+                                checked = Qt.binding(() => pane.badgeCount === modelData.count)
+                            }
                         }
                     }
                 }

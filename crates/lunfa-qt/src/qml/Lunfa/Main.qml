@@ -87,6 +87,11 @@ ApplicationWindow {
             onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
             onDrawAttentionPicked: (enabled) => window.hub.setDrawAttention(enabled)
+            notificationSound: window.hub.notificationSound
+            soundAvailable: window.hub.soundAvailable
+            badgeCount: window.hub.badgeCount
+            onNotificationSoundPicked: (enabled) => window.hub.setNotificationSound(enabled)
+            onBadgeCountPicked: (count) => window.hub.setBadgeCount(count)
         }
 
         ConversationPane {
@@ -136,9 +141,10 @@ ApplicationWindow {
         sourceComponent: Platform.SystemTrayIcon {
             visible: true
             icon.source: Qt.resolvedUrl(window.hub.trayIcon)
-            tooltip: window.hub.unreadTotal > 0
-                ? qsTr("Lunfa: %n unread", "", window.hub.unreadTotal)
-                : "Lunfa"
+            tooltip: window.hub.unreadTotal <= 0 ? "Lunfa"
+                : window.hub.badgeCount === "chats"
+                ? qsTr("Lunfa: %n unread chat(s)", "", window.hub.unreadTotal)
+                : qsTr("Lunfa: %n unread", "", window.hub.unreadTotal)
 
             onActivated: (reason) => {
                 if (reason !== Platform.SystemTrayIcon.Trigger)
@@ -156,6 +162,18 @@ ApplicationWindow {
                     text: qsTr("Open Lunfa")
                     onTriggered: window.bringToFront()
                 }
+                // Telegram Desktop's tray toggle: notifications off without opening
+                // the window.
+                Platform.MenuItem {
+                    text: qsTr("Desktop notifications")
+                    checkable: true
+                    checked: window.hub.notificationsEnabled
+                    onTriggered: {
+                        window.hub.setNotificationsEnabled(!window.hub.notificationsEnabled)
+                        checked = Qt.binding(() => window.hub.notificationsEnabled)
+                    }
+                }
+                Platform.MenuSeparator {}
                 Platform.MenuItem {
                     text: qsTr("Quit")
                     onTriggered: Qt.quit()

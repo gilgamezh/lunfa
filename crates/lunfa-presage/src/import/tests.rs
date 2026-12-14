@@ -455,6 +455,7 @@ async fn a_message_seen_live_first_merges_with_its_import() {
         body: None,
         status: None,
         attachments: Vec::new(),
+        extras: NewExtras::default(),
     })
     .await
     .unwrap();

@@ -109,13 +109,18 @@ const PREVIEW_FAILURE: &str = "account demo: the app database did not open: the 
                                did not answer within 60 s";
 
 impl StartupPreview {
-    /// The state to show, how long it has run, and what failed.
-    fn state(self) -> (StartupState, u64, Option<String>) {
+    /// The state to show, how long it has run, and what failed during which step.
+    fn state(self) -> (StartupState, u64, Option<(StartupState, String)>) {
         match self {
             // Long enough for the keyring hint.
             Self::Keyring => (StartupState::Keyring, 6_200, None),
             Self::Connect => (StartupState::Connect, 0, None),
-            Self::Failed => (StartupState::Ready, 0, Some(PREVIEW_FAILURE.to_owned())),
+            // The core reports a key that didn't come during the keyring step.
+            Self::Failed => (
+                StartupState::Ready,
+                0,
+                Some((StartupState::Keyring, PREVIEW_FAILURE.to_owned())),
+            ),
         }
     }
 }

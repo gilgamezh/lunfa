@@ -5,7 +5,7 @@
 // so a fast start never flashes it. Every value comes from the hub (startup.rs); the
 // buttons report back with signals.
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Fusion
 
 Rectangle {
     id: screen
@@ -18,6 +18,8 @@ Rectangle {
     property var errors: []
     // A step failed, and startup waits for Retry.
     property bool failed: false
+    // The step an account failed in, or -1: marked ✕ even once startup went on.
+    property int errorStep: -1
     // Startup is over (ready).
     readonly property bool done: screen.step >= 5
 
@@ -93,9 +95,10 @@ Rectangle {
                     delegate: Item {
                         id: row
                         required property int index
-                        readonly property bool isDone: index < screen.step
+                        readonly property bool isFailed: (index === screen.step && screen.failed)
+                            || index === screen.errorStep
+                        readonly property bool isDone: index < screen.step && !isFailed
                         readonly property bool isActive: index === screen.step
-                        readonly property bool isFailed: isActive && screen.failed
                         readonly property int ms: screen.stepMs.length > index ? screen.stepMs[index] : -1
 
                         width: column.width
@@ -136,7 +139,7 @@ Rectangle {
                             id: time
                             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                             // A step the core skipped shows no time.
-                            text: (row.isActive || (row.isDone && row.ms > 0)) ? screen.duration(row.ms) : ""
+                            text: (row.isActive || ((row.isDone || row.isFailed) && row.ms > 0)) ? screen.duration(row.ms) : ""
                             color: Theme.secondary
                             font.pixelSize: Theme.fontSmall
                             font.features: ({ "tnum": 1 })

@@ -120,6 +120,7 @@ pub(crate) struct UiHub {
     startup_errors: Vec<String>,
     startup_blocking: bool,
     startup_failed: bool,
+    startup_error_step: i32,
     connection: String,
     accounts: String,
     last_ping: String,
@@ -190,6 +191,7 @@ impl UiHub {
             startup_errors: Vec::new(),
             startup_blocking: true,
             startup_failed: false,
+            startup_error_step: -1,
             connection: String::new(),
             accounts: waiting,
             last_ping: String::from("never"),
@@ -276,6 +278,12 @@ impl UiHub {
     qproperty!(
         "startupFailed",
         Member = startup_failed,
+        Notify = startup_changed
+    );
+    // The step under way when an account failed to open, or -1: marked failed.
+    qproperty!(
+        "startupErrorStep",
+        Member = startup_error_step,
         Notify = startup_changed
     );
     // "", "connecting" or "catching_up": the line in the chat list's header.
@@ -1066,17 +1074,19 @@ impl UiHub {
 
     /// Shows a fixed startup state, ignoring the core's (`lunfa --preview-startup`, for
     /// screenshots of the startup screen).
+    /// `error` comes during the step it names, as an account's error would.
     pub(crate) fn preview_startup(
         &mut self,
         state: StartupState,
         elapsed_ms: u64,
-        error: Option<String>,
+        error: Option<(StartupState, String)>,
     ) {
-        self.startup
-            .freeze_at(state, elapsed_ms, None, Instant::now());
-        if let Some(error) = error {
+        let now = Instant::now();
+        if let Some((during, error)) = error {
+            self.startup.freeze_at(during, 0, None, now);
             self.startup.fail(error);
         }
+        self.startup.freeze_at(state, elapsed_ms, None, now);
         self.sync_startup();
     }
 
@@ -1101,6 +1111,10 @@ impl UiHub {
         }
         if self.startup_failed != self.startup.failed() {
             self.startup_failed = self.startup.failed();
+            changed = true;
+        }
+        if self.startup_error_step != self.startup.error_step() {
+            self.startup_error_step = self.startup.error_step();
             changed = true;
         }
         if changed {

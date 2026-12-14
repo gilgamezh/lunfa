@@ -462,6 +462,11 @@ impl ConnectionState {
 pub struct AccountSummary {
     /// Lunfa's local id for it.
     pub id: AccountId,
+    /// The name to show for the account: the profile name its owner set in Signal.
+    /// `None` until the backend knows it; show the id then. Never a phone number. Left
+    /// out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Why a command failed.

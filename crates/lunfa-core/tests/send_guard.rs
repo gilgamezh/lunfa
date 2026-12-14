@@ -28,7 +28,10 @@ impl Backend for Recorder {
     }
 
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
-        Ok(vec![AccountSummary { id: account() }])
+        Ok(vec![AccountSummary {
+            id: account(),
+            name: None,
+        }])
     }
 
     async fn link_device(

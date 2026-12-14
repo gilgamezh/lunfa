@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::Path;
 
-use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus};
+use lunfa_core::{
+    BackendError, ChatSummary, Mention, Message, MessageExtras, MessageKind, MessageStatus, Quote,
+};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::store::{ContentsStore as _, MessagesQueryParams, Thread};
@@ -24,7 +26,7 @@ use sqlx::Connection as _;
 use sqlx::Row as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
-use crate::convert::{self, Chat, Text};
+use crate::convert::{self, Chat, RawQuote, Text};
 
 /// How many stored contents one query reads while looking for texts.
 const SCAN_CHUNK: u64 = 100;
@@ -145,7 +147,8 @@ pub(crate) async fn texts_before(
 }
 
 /// Texts from others in a thread sent after `after` and up to `until` (both store
-/// times), newest first, at most `cap` of them.
+/// times), newest first, at most `cap` of them. Group changes are not counted: they are
+/// not unread messages.
 ///
 /// # Errors
 ///
@@ -170,7 +173,9 @@ pub(crate) async fn incoming_between(
             let content = content.map_err(failed)?;
             read += 1;
             oldest = convert::store_time(&content).or(oldest);
-            if let Some(text) = convert::text(&content, me).filter(|text| !text.from_me) {
+            if let Some(text) = convert::text(&content, me)
+                .filter(|text| !text.from_me && text.kind != MessageKind::GroupUpdate)
+            {
                 texts.push(text);
                 if texts.len() >= cap {
                     return Ok(texts);
@@ -202,8 +207,8 @@ pub(crate) async fn unread(
 
 /// The newest text of every chat that has one, newest chat first.
 ///
-/// Chats whose stored contents hold no text (a group with only membership changes, a
-/// session reset) are left out until Lunfa shows more than text.
+/// Chats whose stored contents hold no message (a session reset, only reactions) are left
+/// out.
 ///
 /// # Errors
 ///
@@ -242,7 +247,12 @@ impl Names {
 }
 
 /// A text as the UI sees it. `None` if its ids cannot be built (a bug; logged).
-pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) -> Option<Message> {
+pub(crate) async fn message(
+    store: &SqliteStore,
+    names: &mut Names,
+    me: Aci,
+    text: Text,
+) -> Option<Message> {
     let (Some(id), Some(chat)) = (text.id(), text.chat.id()) else {
         tracing::warn!("skipped a message whose id could not be built (a bug)");
         return None;
@@ -250,6 +260,25 @@ pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) 
     let sender_name = match text.from_me {
         true => None,
         false => Some(names.of(store, &text.author).await),
+    };
+    let quote = match &text.quote {
+        Some(quote) => Some(self::quote(store, names, me, &text.chat, quote).await),
+        None => None,
+    };
+    let mut mentions = Vec::with_capacity(text.mentions.len());
+    for mention in &text.mentions {
+        mentions.push(Mention {
+            start: mention.start,
+            length: mention.length,
+            name: names.of(store, &ServiceId::Aci(mention.who)).await,
+            is_me: mention.is_me,
+        });
+    }
+    let extras = MessageExtras {
+        kind: text.kind,
+        quote,
+        mentions,
+        ..MessageExtras::default()
     };
     Some(Message {
         id,
@@ -261,8 +290,46 @@ pub(crate) async fn message(store: &SqliteStore, names: &mut Names, text: Text) 
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
         attachments: Vec::new(),
-        extras: lunfa_core::MessageExtras::default(),
+        extras,
     })
+}
+
+/// A quote as the UI sees it. It links to the quoted message only when that message is
+/// in this chat on this device.
+async fn quote(
+    store: &SqliteStore,
+    names: &mut Names,
+    me: Aci,
+    chat: &Chat,
+    quote: &RawQuote,
+) -> Quote {
+    let author = quote.author.map(ServiceId::Aci);
+    let message = match author {
+        Some(author) => {
+            let stored = store
+                .message(&chat.thread(me), quote.sent_at_ms)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|content| convert::text(&content, me))
+                .is_some_and(|found| found.author == author);
+            stored
+                .then(|| convert::message_id(quote.sent_at_ms, &author))
+                .flatten()
+        }
+        None => None,
+    };
+    let sender_name = match (quote.from_me, author) {
+        (true, _) | (false, None) => None,
+        (false, Some(author)) => Some(names.of(store, &author).await),
+    };
+    Quote {
+        message,
+        from_me: quote.from_me,
+        sender_name,
+        text: quote.text.clone(),
+        has_attachments: quote.has_attachments,
+    }
 }
 
 /// A chat-list row for a chat whose newest text is `newest`.
@@ -533,7 +600,9 @@ mod tests {
                 aci(ME),
             )
             .unwrap();
-            let m = message(&store, &mut names, incoming).await.unwrap();
+            let m = message(&store, &mut names, aci(ME), incoming)
+                .await
+                .unwrap();
             assert_eq!(m.sender_name.as_deref(), Some("Unknown"));
             assert_eq!(m.status, None);
             let outgoing = convert::text(
@@ -549,10 +618,56 @@ mod tests {
                 aci(ME),
             )
             .unwrap();
-            let m = message(&store, &mut names, outgoing).await.unwrap();
+            let m = message(&store, &mut names, aci(ME), outgoing)
+                .await
+                .unwrap();
             assert_eq!(m.sender_name, None);
             assert_eq!(m.status, Some(MessageStatus::Sent));
             assert_eq!(m.chat.as_str(), format!("aci:{THEM}"));
+        });
+    }
+
+    #[test]
+    fn a_quote_links_only_to_a_message_stored_in_the_chat() {
+        rt(async {
+            let (_dir, _path, store) = store().await;
+            let them = Thread::Contact(aci(THEM).into());
+            store
+                .save_message(
+                    &them,
+                    content(aci(THEM), ContentBody::DataMessage(data("¿vamos?", 10))),
+                )
+                .await
+                .unwrap();
+            let reply_to = |id: u64| {
+                let mut reply = data("dale", 20 + id);
+                reply.quote = Some(presage::proto::data_message::Quote {
+                    id: Some(id),
+                    author_aci: Some(aci(THEM).service_id_string()),
+                    text: Some("¿vamos?".into()),
+                    ..Default::default()
+                });
+                let c = content_to(aci(ME), aci(THEM), ContentBody::DataMessage(reply));
+                convert::text(&c, aci(ME)).unwrap()
+            };
+            let mut names = Names::default();
+            let linked = message(&store, &mut names, aci(ME), reply_to(10))
+                .await
+                .unwrap()
+                .extras
+                .quote
+                .unwrap();
+            assert_eq!(linked.message.map(String::from), Some(format!("10:{THEM}")));
+            assert!(!linked.from_me);
+            assert_eq!(linked.sender_name.as_deref(), Some("Unknown"));
+            let missing = message(&store, &mut names, aci(ME), reply_to(11))
+                .await
+                .unwrap()
+                .extras
+                .quote
+                .unwrap();
+            assert_eq!(missing.message, None, "not on this device");
+            assert_eq!(missing.text, "¿vamos?");
         });
     }
 }

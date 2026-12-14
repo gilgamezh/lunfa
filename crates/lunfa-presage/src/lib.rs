@@ -12,8 +12,9 @@
 //!
 //! M0 scope, and what is not done yet:
 //! - One account per server, in the slot [`ACCOUNT_SLOT`]. Several accounts come in M1.
-//! - Text only, in and out. Sending to groups, delivery receipts, reactions, edits and
-//!   attachments come later.
+//! - Out: text only. In: texts with their quotes and mentions, stickers (emoji only), story
+//!   replies and group changes (#32). Sending to groups, delivery receipts, reactions,
+//!   edits, deletes and attachments come later.
 //! - Read state: Lunfa keeps a read mark per chat in its own small file
 //!   (`src/marks.rs`) until the app database lands (M1). Marking a chat read tells our
 //!   other devices, and sends read receipts if the account's Signal setting allows them;
@@ -414,7 +415,7 @@ impl Backend for PresageBackend {
         let mut names = history::Names::default();
         let mut messages = Vec::with_capacity(texts.len());
         for text in texts {
-            if let Some(message) = history::message(live.store(), &mut names, text).await {
+            if let Some(message) = history::message(live.store(), &mut names, live.me, text).await {
                 messages.push(message);
             }
         }

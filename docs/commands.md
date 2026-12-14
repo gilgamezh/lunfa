@@ -10,6 +10,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `get_info` | `info` | Ask for the core's version, protocol version and backend. |
 | `get_startup_state` | `startup_state` | Ask where startup is (keyring, database, connection, ...). |
 | `retry_startup` | `startup_state` | Run the startup step that failed again; progress follows as startup_state. |
+| `use_passphrase` | `startup_state` | Open the databases with a passphrase instead of the keyring; progress follows as startup_state. |
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
@@ -27,6 +28,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"get_info","request_id":1}
 {"type":"get_startup_state","request_id":1}
 {"type":"retry_startup","request_id":1}
+{"type":"use_passphrase","request_id":1,"passphrase":"correct horse battery"}
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
 {"type":"list_accounts","request_id":1}

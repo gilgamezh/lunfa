@@ -21,6 +21,7 @@ use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
+use crate::passphrase::{Passphrase, PassphraseError};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 
@@ -78,7 +79,9 @@ pub async fn dispatch<B: Backend>(
         },
         // A running core answers these itself, from the startup it runs (keyring and
         // database included). Alone, dispatch can only say where the backend is.
-        Command::GetStartupState { request_id } | Command::RetryStartup { request_id } => {
+        Command::GetStartupState { request_id }
+        | Command::RetryStartup { request_id }
+        | Command::UsePassphrase { request_id, .. } => {
             let mut progress = Progress::new();
             progress.enter(StartupState::ShowCachedUi);
             let stage = backend.catch_up(None).await;
@@ -562,6 +565,8 @@ async fn run<B, F, S>(
 /// Startup as the core runs it (`SPEC.md`, Startup; #29, #62).
 struct Startup<S> {
     plan: Option<StartupPlan<S>>,
+    /// From [`Command::UsePassphrase`], until every database is open.
+    passphrase: Option<Passphrase>,
     progress: Progress,
     /// The app databases open so far, closed when the core stops.
     databases: Vec<(AccountId, AppDb)>,
@@ -685,6 +690,7 @@ impl<S: SecretStore> Startup<S> {
     fn new(plan: Option<StartupPlan<S>>) -> Self {
         Self {
             plan,
+            passphrase: None,
             progress: Progress::new(),
             databases: Vec::new(),
         }
@@ -737,6 +743,7 @@ impl<S: SecretStore> Startup<S> {
                     plan.server,
                     &plan.server_dir,
                     &account.id,
+                    self.passphrase.as_ref(),
                     cancel,
                     &mut on_step,
                 );
@@ -751,8 +758,17 @@ impl<S: SecretStore> Startup<S> {
                     Err(err) => {
                         let code = match err {
                             OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
+                            OpenError::NeedsPassphrase => ErrorCode::PassphraseNeeded,
+                            OpenError::Passphrase(PassphraseError::WrongPassphrase) => {
+                                ErrorCode::WrongPassphrase
+                            }
+                            OpenError::Passphrase(PassphraseError::BadPassphrase) => {
+                                ErrorCode::InvalidCommand
+                            }
                             _ => ErrorCode::Backend,
                         };
+                        // A wrong passphrase must not be tried again by a plain Retry.
+                        self.passphrase = None;
                         self.progress.fail(
                             code,
                             Some(account.id),
@@ -764,6 +780,8 @@ impl<S: SecretStore> Startup<S> {
                 }
             }
         }
+        // Every database is open: the passphrase is not needed any more.
+        self.passphrase = None;
         if self.progress.advance(StartupState::ShowCachedUi) {
             push(self.progress.event(None));
         }
@@ -810,6 +828,26 @@ async fn run_commands<B: Backend, S: SecretStore>(
         tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
+            Command::UsePassphrase {
+                request_id,
+                passphrase,
+            } => {
+                // Only while startup waits on a key; otherwise it changes nothing.
+                let waits_on_key = startup.progress.failure.is_some()
+                    && startup.progress.state < StartupState::ShowCachedUi;
+                let retried = waits_on_key && startup.progress.retry();
+                if retried {
+                    startup.passphrase = Some(passphrase);
+                }
+                if !send(events, cancel, startup.progress.event(Some(request_id))).await {
+                    break;
+                }
+                if retried {
+                    // Not raced against `cancel`: it watches it itself (see above).
+                    startup.open_databases(backend, events, cancel).await;
+                }
+                continue;
+            }
             Command::RetryStartup { request_id } => {
                 let retried = startup.progress.retry();
                 if !send(events, cancel, startup.progress.event(Some(request_id))).await {
@@ -877,6 +915,9 @@ impl<S: SecretStore> Startup<S> {
             plan.server,
             &plan.server_dir,
             account,
+            // Same rule as at startup: with a passphrase in use, a new account's key is
+            // wrapped by it rather than stored in the keyring.
+            self.passphrase.as_ref(),
             cancel,
             &mut no_steps,
         );

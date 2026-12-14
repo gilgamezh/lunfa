@@ -19,6 +19,16 @@ Item {
     required property string attachments
     // ConversationPane: loads thumbnails and opens pictures.
     property var media: null
+    // How to draw it, and what else it carries (#32; timeline.rs, extras_json).
+    required property string kind
+    required property string extras
+
+    readonly property var more: extras.length > 0 ? JSON.parse(extras) : ({})
+    // Group changes and calls: a centred line, not a bubble.
+    readonly property bool isEvent: kind === "group_update" || kind === "call"
+    readonly property bool isDeleted: kind === "deleted"
+    readonly property bool isSticker: kind === "sticker"
+    readonly property var reactions: more.reactions || []
 
     // Space left and right of the messages (ListView sets the delegate's x itself).
     property real sideMargin: 16
@@ -30,9 +40,11 @@ Item {
     readonly property var parsed: attachments.length > 0 ? JSON.parse(attachments) : null
     readonly property var album: parsed && parsed.album ? parsed.album : null
     readonly property var files: parsed ? parsed.files : []
-    readonly property bool hasText: text.length > 0
+    // A deleted message shows a line saying so instead of its text.
+    readonly property bool hasText: text.length > 0 || isDeleted
     // Only pictures: the time sits on the picture.
     readonly property bool mediaOnly: album !== null && !hasText && files.length === 0
+        && more.quote === undefined && reactions.length === 0
     // Space between a picture and the bubble's edge.
     readonly property real mediaInset: 3
     // How wide a voice note or file row asks to be.
@@ -72,10 +84,41 @@ Item {
             }
         }
 
+        // A group change or a call, centred like the day header.
+        Item {
+            width: parent.width
+            visible: message.isEvent
+            height: visible ? eventPill.height + 4 : 0
+
+            Rectangle {
+                id: eventPill
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 40, eventLabel.implicitWidth + 24)
+                height: eventLabel.implicitHeight + 8
+                radius: height / 2
+                color: Theme.dayPill
+
+                Text {
+                    id: eventLabel
+                    anchors.centerIn: parent
+                    width: Math.min(implicitWidth, eventPill.width - 24)
+                    // The core wrote this text ("Lucía added Ana"), but names come from
+                    // strangers: plain text.
+                    text: (message.kind === "call" ? "📞 " : "") + message.text + "  ·  " + message.time
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignHCenter
+                    color: Theme.dark ? Theme.text : "#3d4650"
+                    font.pixelSize: Theme.fontSmall
+                }
+            }
+        }
+
         // Bubble
         Item {
             width: parent.width
-            height: bubble.height
+            visible: !message.isEvent
+            height: visible ? bubble.height : 0
 
             Rectangle {
                 id: bubble
@@ -86,10 +129,14 @@ Item {
                     : Math.min(message.maxBubble, Math.max(message.hasText ? body.implicitWidth : 0,
                                                            nameText.visible ? nameText.implicitWidth : 0,
                                                            message.files.length > 0 ? message.fileRowWidth : 0,
+                                                           quote.visible ? quote.implicitWidth : 0,
+                                                           reactionRow.visible ? reactionRow.implicitWidth : 0,
                                                            meta.implicitWidth) + 2 * Theme.bubblePadding)
                 height: content.implicitHeight + content.y + (message.mediaOnly ? message.mediaInset : Theme.bubblePadding)
                 radius: Theme.bubbleRadius
-                color: message.mine ? Theme.bubbleMine : Theme.bubbleTheirs
+                // A sticker is drawn without a bubble.
+                color: message.isSticker ? "transparent"
+                    : message.mine ? Theme.bubbleMine : Theme.bubbleTheirs
 
                 Column {
                     id: content
@@ -161,18 +208,43 @@ Item {
                         }
                     }
 
-                    // Message text is always plain text: never rich text from strangers.
+                    // The message it replies to.
+                    QuoteBlock {
+                        id: quote
+                        visible: message.more.quote !== undefined
+                        x: Theme.bubblePadding
+                        width: bubble.width - 2 * Theme.bubblePadding
+                        quote: message.more.quote || ({})
+                        story: message.kind === "story_reply"
+                    }
+
+                    // Message text is plain text: never rich text from strangers. With
+                    // mentions, Rust escapes every character and adds only the mention's
+                    // own markup (timeline.rs, styled_with_mentions).
                     Text {
                         id: body
                         visible: message.hasText
                         x: Theme.bubblePadding
                         width: bubble.width - 2 * Theme.bubblePadding
-                        text: message.text
-                        textFormat: Text.PlainText
+                        text: message.isDeleted ? qsTr("This message was deleted")
+                            : message.more.styled !== undefined
+                                ? message.more.styled.replace(/color="mention"/g, 'color="' + Theme.accent + '"')
+                                : message.text
+                        textFormat: message.more.styled !== undefined && !message.isDeleted
+                            ? Text.StyledText : Text.PlainText
                         wrapMode: Text.Wrap
-                        color: Theme.text
-                        font.pixelSize: Theme.fontBody
+                        color: message.isDeleted ? Theme.secondary : Theme.text
+                        font.italic: message.isDeleted
+                        font.pixelSize: message.isSticker ? 48 : Theme.fontBody
                         lineHeight: 1.1
+                    }
+
+                    ReactionRow {
+                        id: reactionRow
+                        visible: message.reactions.length > 0
+                        x: Theme.bubblePadding
+                        width: bubble.width - 2 * Theme.bubblePadding
+                        reactions: message.reactions
                     }
 
                     // Time and ticks

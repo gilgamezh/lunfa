@@ -26,7 +26,9 @@ use crate::attachments::{self, ThumbnailCache, ThumbnailKey};
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::models::ModelSink;
-use crate::notify::{ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast};
+use crate::notify::{
+    BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
+};
 use crate::startup::StartupView;
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
@@ -162,6 +164,11 @@ pub(crate) struct UiHub {
     notifications_enabled: bool,
     notification_privacy: String,
     draw_attention: bool,
+    notification_sound: bool,
+    /// The notifier can ask for a sound (or for silence): only then is the switch shown.
+    sound_available: bool,
+    /// "messages" or "chats".
+    badge_count: String,
     viewer_open: bool,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
@@ -249,6 +256,9 @@ impl UiHub {
             notifications_enabled: prefs.enabled,
             notification_privacy: prefs.privacy.as_str().to_owned(),
             draw_attention: prefs.draw_attention,
+            notification_sound: prefs.sound,
+            sound_available: false,
+            badge_count: prefs.badge.as_str().to_owned(),
             viewer_open: false,
             viewer_source: String::new(),
             viewer_preview: String::new(),
@@ -262,6 +272,10 @@ impl UiHub {
     /// Sends notifications here from now on (the desktop's, once the hub has a thread
     /// handle to give it).
     pub(crate) fn set_notifier(&mut self, notifier: Box<dyn Notifier>) {
+        update!(
+            self.sound_available = notifier.controls_sound(),
+            sound_available_changed
+        );
         self.notifier = notifier;
     }
 
@@ -410,6 +424,24 @@ impl UiHub {
         Member = draw_attention,
         Notify = draw_attention_changed
     );
+    qproperty!(
+        "notificationSound",
+        Member = notification_sound,
+        Notify = notification_sound_changed
+    );
+    // Whether the desktop's notifications can play a sound Lunfa asks for (Linux, through
+    // the notification service). Elsewhere the switch isn't offered.
+    qproperty!(
+        "soundAvailable",
+        Member = sound_available,
+        Notify = sound_available_changed
+    );
+    // What the tray badge counts: "messages" or "chats". `unreadTotal` follows it.
+    qproperty!(
+        "badgeCount",
+        Member = badge_count,
+        Notify = badge_count_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -479,6 +511,12 @@ impl UiHub {
     fn notification_privacy_changed(&mut self);
     #[qsignal]
     fn draw_attention_changed(&mut self);
+    #[qsignal]
+    fn notification_sound_changed(&mut self);
+    #[qsignal]
+    fn sound_available_changed(&mut self);
+    #[qsignal]
+    fn badge_count_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
 
@@ -718,6 +756,36 @@ impl UiHub {
         }
         self.notifications.set_draw_attention(draw_attention);
         update!(self.draw_attention = draw_attention, draw_attention_changed);
+        (self.save_prefs)(self.notifications.prefs());
+    }
+
+    /// Whether notifications ask for the desktop's message sound. Saved for the next start.
+    #[qslot]
+    fn set_notification_sound(&mut self, sound: bool) {
+        if sound == self.notifications.prefs().sound {
+            return;
+        }
+        self.notifications.set_sound(sound);
+        update!(self.notification_sound = sound, notification_sound_changed);
+        (self.save_prefs)(self.notifications.prefs());
+    }
+
+    /// What the tray badge counts: `messages` or `chats`. Saved for the next start.
+    #[qslot]
+    fn set_badge_count(&mut self, name: String) {
+        let Some(badge) = BadgeCount::from_name(&name) else {
+            tracing::warn!("unknown badge count; keeping the current one");
+            return;
+        };
+        if badge == self.notifications.prefs().badge {
+            return;
+        }
+        self.notifications.set_badge(badge);
+        update!(
+            self.badge_count = badge.as_str().to_owned(),
+            badge_count_changed
+        );
+        self.sync_chat_count();
         (self.save_prefs)(self.notifications.prefs());
     }
 
@@ -1345,7 +1413,10 @@ impl UiHub {
     fn sync_chat_count(&mut self) {
         let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
         update!(self.chat_count = count, chat_count_changed);
-        let total = self.chats.unread_total();
+        let total = match self.notifications.prefs().badge {
+            BadgeCount::Messages => self.chats.unread_total(),
+            BadgeCount::Chats => self.chats.unread_chats(),
+        };
         let unread = i32::try_from(total).unwrap_or(i32::MAX);
         if self.unread_total != unread {
             self.unread_total = unread;
@@ -2578,6 +2649,68 @@ mod tests {
         rig.finish();
     }
 
+    #[test]
+    fn the_badge_can_count_chats_and_the_choice_is_saved() {
+        let mut rig = Rig::demo();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&saved);
+        rig.hub
+            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.badge)));
+        assert_eq!(rig.hub.badge_count, "messages", "Signal Desktop's default");
+        let rows = rig.models.chats.borrow().clone();
+        let messages: i32 = rows.iter().map(|r| r.unread).sum();
+        let chats = i32::try_from(rows.iter().filter(|r| r.unread > 0).count()).unwrap();
+        assert!(messages > chats, "the demo has a chat with several unread");
+        rig.hub.set_badge_count("chats".into());
+        assert_eq!(rig.hub.badge_count, "chats");
+        assert_eq!(rig.hub.unread_total, chats);
+        assert_eq!(
+            rig.hub.tray_icon,
+            crate::tray::icon_file(u32::try_from(chats).unwrap())
+        );
+        rig.hub.set_badge_count("muted".into());
+        rig.hub.set_badge_count("chats".into());
+        rig.hub.set_badge_count("messages".into());
+        assert_eq!(rig.hub.unread_total, messages);
+        assert_eq!(
+            *saved.borrow(),
+            [BadgeCount::Chats, BadgeCount::Messages],
+            "saved once per real change"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn the_sound_switch_reaches_the_notifications_and_is_saved() {
+        let mut rig = Rig::demo();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&saved);
+        rig.hub
+            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.sound)));
+        assert!(!rig.hub.notification_sound, "off, as in Signal Desktop");
+        assert!(
+            !rig.hub.sound_available,
+            "the test notifier can't play sounds"
+        );
+        let sounds = |rig: &Rig| -> Vec<bool> {
+            rig.take_notes()
+                .into_iter()
+                .filter_map(|op| match op {
+                    NotifyOp::Show(t) => Some(t.sound),
+                    NotifyOp::Close(_) => None,
+                })
+                .collect()
+        };
+        rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+        assert_eq!(sounds(&rig), [false]);
+        rig.hub.set_notification_sound(true);
+        rig.hub.set_notification_sound(true);
+        rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+        assert_eq!(sounds(&rig), [true]);
+        assert_eq!(*saved.borrow(), [true]);
+        rig.finish();
+    }
+
     // ---------------------------------------------------------------- attachments (#33)
 
     /// The demo's attachment chat, open, its messages loaded.
@@ -2616,6 +2749,24 @@ mod tests {
                 .any(|r| r.attachments.contains("receta-empanadas.txt"))
         );
         assert!(rows.iter().any(|r| r.attachments.contains("\"voice\"")));
+        rig.finish();
+    }
+
+    #[test]
+    fn the_sound_switch_shows_only_with_a_notifier_that_controls_sound() {
+        #[derive(Debug)]
+        struct Loud;
+        impl Notifier for Loud {
+            fn apply(&self, _ops: Vec<NotifyOp>) {}
+            fn controls_sound(&self) -> bool {
+                true
+            }
+        }
+        let mut rig = Rig::demo();
+        rig.hub.set_notifier(Box::new(Loud));
+        assert!(rig.hub.sound_available);
+        rig.hub.set_notifier(Box::new(NoNotifier));
+        assert!(!rig.hub.sound_available);
         rig.finish();
     }
 

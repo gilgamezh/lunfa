@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::notify::{Prefs, Privacy};
+use crate::notify::{BadgeCount, Prefs, Privacy};
 
 /// The file's name inside the data root.
 pub(crate) const FILE_NAME: &str = "ui-settings.json";
@@ -30,6 +30,10 @@ struct UiSettings {
     notification_privacy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_draw_attention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_sound: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    badge_count: Option<String>,
 }
 
 /// The notification settings saved in `path`; what's missing takes its default. A file
@@ -58,8 +62,17 @@ pub(crate) fn load(path: &Path) -> Prefs {
             defaults.privacy
         }),
     };
+    let badge = match settings.badge_count.as_deref() {
+        None => defaults.badge,
+        Some(name) => BadgeCount::from_name(name).unwrap_or_else(|| {
+            tracing::warn!("unknown badge count in the settings; using the default");
+            defaults.badge
+        }),
+    };
     Prefs {
         enabled: settings.notifications_enabled.unwrap_or(defaults.enabled),
+        sound: settings.notification_sound.unwrap_or(defaults.sound),
+        badge,
         privacy,
         draw_attention: settings
             .notification_draw_attention
@@ -77,6 +90,8 @@ fn save(path: &Path, prefs: Prefs) -> Result<()> {
     settings.notifications_enabled = Some(prefs.enabled);
     settings.notification_privacy = Some(prefs.privacy.as_str().to_owned());
     settings.notification_draw_attention = Some(prefs.draw_attention);
+    settings.notification_sound = Some(prefs.sound);
+    settings.badge_count = Some(prefs.badge.as_str().to_owned());
     let text = serde_json::to_string_pretty(&settings).context("encoding the settings")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -135,6 +150,8 @@ mod tests {
         enabled: true,
         privacy: Privacy::NameOnly,
         draw_attention: true,
+        sound: true,
+        badge: BadgeCount::Chats,
     };
 
     #[test]
@@ -160,6 +177,8 @@ mod tests {
         // UiSettings doesn't know `future_key`, so it isn't kept; reading still works.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"name_only\""), "{text}");
+        assert!(text.contains("\"badge_count\": \"chats\""), "{text}");
+        assert!(text.contains("\"notification_sound\": true"), "{text}");
         assert!(!path.with_extension("json.tmp").exists());
     }
 
@@ -171,7 +190,7 @@ mod tests {
         assert_eq!(load(&path), Prefs::default());
         std::fs::write(
             &path,
-            r#"{"notification_privacy": "loud", "notifications_enabled": false}"#,
+            r#"{"notification_privacy": "loud", "notifications_enabled": false, "badge_count": "muted"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -180,7 +199,7 @@ mod tests {
                 enabled: false,
                 ..Prefs::default()
             },
-            "only the bad level falls back"
+            "only the bad level and badge fall back"
         );
         // A bad file is replaced by the next save.
         save(&path, NAME_ONLY).unwrap();

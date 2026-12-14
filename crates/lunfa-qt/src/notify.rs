@@ -57,7 +57,36 @@ impl Privacy {
     }
 }
 
-/// The person's notification settings. The defaults are Signal Desktop's.
+/// What the tray badge counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum BadgeCount {
+    /// Every unread message (Signal Desktop's default, `unread-messages`).
+    #[default]
+    Messages,
+    /// Chats with something unread (`unread-chats`).
+    Chats,
+}
+
+impl BadgeCount {
+    /// Both, in the order a menu lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::Messages, Self::Chats];
+
+    /// The name used in settings and in QML.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Messages => "messages",
+            Self::Chats => "chats",
+        }
+    }
+
+    /// The choice with this name, if there is one.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.as_str() == name)
+    }
+}
+
+/// The person's notification settings. The defaults are Signal Desktop's
+/// (`STORAGE_KEY_DEFAULTS` in its `ts/types/StorageKeys.std.ts`, checked 14/12/2026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Prefs {
     /// Show desktop notifications at all.
@@ -67,6 +96,11 @@ pub(crate) struct Prefs {
     /// Also ask the desktop to draw attention to the window: the taskbar entry flashes,
     /// the Dock icon bounces, or the window manager marks the window urgent.
     pub(crate) draw_attention: bool,
+    /// Ask the desktop to play its message sound with each notification. Off in Signal
+    /// Desktop (`audio-notification`).
+    pub(crate) sound: bool,
+    /// What the tray badge counts.
+    pub(crate) badge: BadgeCount,
 }
 
 impl Default for Prefs {
@@ -77,6 +111,8 @@ impl Default for Prefs {
             // Off in Signal Desktop, on in Telegram Desktop. Off: on a tiling window
             // manager an urgent window is loud.
             draw_attention: false,
+            sound: false,
+            badge: BadgeCount::default(),
         }
     }
 }
@@ -108,6 +144,8 @@ pub(crate) struct Toast {
     pub(crate) title: String,
     /// The rest: the newest message, or a count.
     pub(crate) body: String,
+    /// Play the desktop's message sound with it (where the notifier can say so).
+    pub(crate) sound: bool,
 }
 
 /// A change to the desktop's notifications.
@@ -123,6 +161,12 @@ pub(crate) enum NotifyOp {
 pub(crate) trait Notifier: std::fmt::Debug {
     /// Shows or closes notifications. Must not block: the hub runs on the Qt thread.
     fn apply(&self, ops: Vec<NotifyOp>);
+
+    /// Whether this notifier can ask for a sound or for silence ([`Toast::sound`]). Only
+    /// then does the window offer the sound switch.
+    fn controls_sound(&self) -> bool {
+        false
+    }
 }
 
 /// A chat as a notification needs it.
@@ -189,7 +233,9 @@ impl Notifications {
             let shown = self.shown.entry(group.clone()).or_default();
             shown.count = shown.count.saturating_add(1);
             shown.chats.insert(message.chat.clone());
-            NotifyOp::Show(toast(self.prefs.privacy, group, shown, chat, message))
+            let mut shown_toast = toast(self.prefs.privacy, group, shown, chat, message);
+            shown_toast.sound = self.prefs.sound;
+            NotifyOp::Show(shown_toast)
         });
         Some(Alert {
             show,
@@ -237,6 +283,16 @@ impl Notifications {
         }
         self.prefs.enabled = enabled;
         if enabled { Vec::new() } else { self.clear() }
+    }
+
+    /// Whether notifications ask for the desktop's message sound.
+    pub(crate) fn set_sound(&mut self, sound: bool) {
+        self.prefs.sound = sound;
+    }
+
+    /// What the tray badge counts. Only the hub uses it; kept here with the other switches.
+    pub(crate) fn set_badge(&mut self, badge: BadgeCount) {
+        self.prefs.badge = badge;
     }
 
     /// Whether incoming messages also draw attention to the window.
@@ -300,7 +356,12 @@ fn toast(
         Privacy::NameOnly => (chat.title.to_owned(), count_text(shown.count)),
         Privacy::Nothing => (String::from("Lunfa"), count_text(shown.count)),
     };
-    Toast { group, title, body }
+    Toast {
+        group,
+        title,
+        body,
+        sound: false,
+    }
 }
 
 /// The text on one line, cut to `max` characters with an ellipsis.
@@ -569,5 +630,25 @@ mod tests {
             n.incoming(MARTIN, &message("chat-martin", None, "hola")),
             None
         );
+    }
+
+    #[test]
+    fn notifications_ask_for_sound_only_when_it_is_on() {
+        let mut n = live(Privacy::NameAndMessage);
+        assert!(!n.prefs().sound, "off by default, as in Signal Desktop");
+        let quiet = shown(n.incoming(MARTIN, &message("a", None, "hola")));
+        assert!(!quiet.sound);
+        n.set_sound(true);
+        let loud = shown(n.incoming(MARTIN, &message("a", None, "¿estás?")));
+        assert!(loud.sound);
+    }
+
+    #[test]
+    fn badge_count_names_round_trip() {
+        for badge in BadgeCount::ALL {
+            assert_eq!(BadgeCount::from_name(badge.as_str()), Some(badge));
+        }
+        assert_eq!(BadgeCount::from_name("muted"), None);
+        assert_eq!(Prefs::default().badge, BadgeCount::Messages);
     }
 }

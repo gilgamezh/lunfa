@@ -76,6 +76,7 @@ struct Item {
     author: u64,
     sent: u64,
     expires_in: Option<u64>,
+    sms: bool,
     /// 8 incoming (read flag in `read`), 9 outgoing (with `status` tag), 10 directionless.
     direction: u32,
     read: bool,
@@ -92,6 +93,7 @@ impl Item {
             author,
             sent,
             expires_in: None,
+            sms: false,
             direction: 8,
             read: false,
             status: None,
@@ -115,6 +117,9 @@ impl Item {
         number(&mut i, 3, self.sent);
         if let Some(ms) = self.expires_in {
             number(&mut i, 5, ms);
+        }
+        if self.sms {
+            number(&mut i, 7, 1);
         }
         let mut details = Vec::new();
         match self.direction {
@@ -244,6 +249,15 @@ fn sample() -> Vec<u8> {
     update.write(&mut f);
     Item::incoming(13, 5, 6300, standard("release notes", &[], &[])).write(&mut f);
     Item::incoming(10, 2, 6400, standard("", &[], &[])).write(&mut f);
+    let mut sms = Item::incoming(10, 2, 6500, standard("sms", &[], &[]));
+    sms.sms = true;
+    sms.write(&mut f);
+    // A frame whose chat id has the wrong wire type: it alone is skipped.
+    let mut bad = Vec::new();
+    field(&mut bad, 1, b"not a number");
+    frame(&mut f, 4, &bad);
+    // History after the bad frame still arrives.
+    Item::incoming(10, 2, 7000, standard("después", &[], &[])).write(&mut f);
     archive(&f)
 }
 
@@ -268,16 +282,18 @@ async fn an_archive_becomes_chats_and_messages() {
     let report = import(&sample(), me(), &db).await.unwrap();
 
     assert_eq!(report.chats, 3);
-    assert_eq!(report.messages_inserted, 6);
+    assert_eq!(report.messages_inserted, 7);
     assert_eq!(report.messages_merged, 0);
     assert_eq!(report.reactions, 1);
     let skipped: Vec<_> = report.skipped.iter().map(|(k, v)| (*k, *v)).collect();
     assert_eq!(
         skipped,
         [
+            ("bad_frame", 1),
             ("disappearing", 1),
             ("empty", 1),
             ("no_chat", 1),
+            ("sms", 1),
             ("update", 1),
             ("view_once", 1)
         ]
@@ -285,7 +301,7 @@ async fn an_archive_becomes_chats_and_messages() {
 
     let chats = db.chats().await.unwrap();
     let titles: Vec<_> = chats.iter().map(|c| c.title.as_str()).collect();
-    assert_eq!(titles, ["Note to Self", "Asado", "Ana"]);
+    assert_eq!(titles, ["Ana", "Note to Self", "Asado"]);
 
     let ana = chat_of(&chats, "Ana");
     assert_eq!(ana.kind, ChatKind::Direct);
@@ -293,9 +309,9 @@ async fn an_archive_becomes_chats_and_messages() {
         ana.id,
         Chat::Direct(Aci::from_uuid_bytes(ANA).into()).id().unwrap()
     );
-    // Read up to the first message; the third is unread.
-    assert_eq!(ana.unread_count, 1);
-    assert_eq!(ana.last_message_preview.as_deref(), Some("sí, ¿vos?"));
+    // Read up to the first message; the last two from Ana are unread.
+    assert_eq!(ana.unread_count, 2);
+    assert_eq!(ana.last_message_preview.as_deref(), Some("después"));
 
     let page = db.messages(&ana.id, None, 10).await.unwrap();
     let rows: Vec<_> = page
@@ -316,6 +332,7 @@ async fn an_archive_becomes_chats_and_messages() {
             ("hola", false, Some("Ana"), None),
             ("¿todo bien?", true, None, Some(MessageStatus::Delivered)),
             ("sí, ¿vos?", false, Some("Ana"), None),
+            ("después", false, Some("Ana"), None),
         ]
     );
     // The same id the presage backend gives the message live.
@@ -404,7 +421,7 @@ async fn importing_twice_changes_nothing() {
 
     let again = import(&sample(), me(), &db).await.unwrap();
     assert_eq!(again.messages_inserted, 0);
-    assert_eq!(again.messages_merged, 6);
+    assert_eq!(again.messages_merged, 7);
     assert_eq!(again.reactions, 0);
     assert_eq!(db.chats().await.unwrap(), chats);
     for (c, before) in chats.iter().zip(&pages) {
@@ -443,9 +460,9 @@ async fn a_message_seen_live_first_merges_with_its_import() {
     .unwrap();
 
     let report = import(&sample(), me(), &db).await.unwrap();
-    assert_eq!((report.messages_inserted, report.messages_merged), (5, 1));
+    assert_eq!((report.messages_inserted, report.messages_merged), (6, 1));
     let page = db.messages(&ana_chat, None, 10).await.unwrap();
-    assert_eq!(page.messages.len(), 3);
+    assert_eq!(page.messages.len(), 4);
     assert_eq!(page.messages.first().unwrap().text, "hola");
     db.close().await;
 }

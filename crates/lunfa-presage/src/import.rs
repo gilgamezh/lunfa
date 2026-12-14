@@ -15,7 +15,8 @@
 //!   attachments' descriptions; reactions; delivery status of our messages; read state.
 //! - **Skipped, and counted:** disappearing messages (their timers are enforced in #38,
 //!   and a message must not outlive its timer), view-once media, stickers, chat updates,
-//!   deleted messages, payments, polls and the rest of `ChatItem.item`.
+//!   deleted messages, payments, polls and the rest of `ChatItem.item`; SMS history;
+//!   frames that don't decode (one bad frame costs only itself).
 //! - **Attachments** are described (type, size, dimensions, blurhash) but not yet
 //!   downloadable: the archive's `FilePointer` is not Signal's `AttachmentPointer`, and
 //!   fetching imported media is #32 and #61.
@@ -106,9 +107,13 @@ pub(crate) async fn import(
         report: ImportReport::default(),
     };
     while let Some(frame) = frames.next_frame()? {
-        let frame = proto::Frame::decode(frame.as_slice())
-            .map_err(|_| ArchiveError::Frames("a frame does not decode"))?;
-        importer.frame(frame).await?;
+        // One frame this reader can't decode (a field from a newer phone with another
+        // wire type, say) costs that frame, not the history after it. Only a broken
+        // stream (gzip, or frame lengths) stops the import.
+        match proto::Frame::decode(frame.as_slice()) {
+            Ok(frame) => importer.frame(frame).await?,
+            Err(_) => importer.report.skip("bad_frame"),
+        }
     }
     for (chat, up_to) in &importer.read_up_to {
         db.mark_read(chat, *up_to).await?;
@@ -204,6 +209,11 @@ impl Importer<'_> {
                 return Ok(());
             }
         };
+        if item.sms {
+            // Android's SMS history: not Signal messages.
+            self.report.skip("sms");
+            return Ok(());
+        }
         if item.expires_in_ms.is_some_and(|ms| ms > 0) {
             self.report.skip("disappearing");
             return Ok(());
@@ -528,6 +538,8 @@ mod proto {
         pub(super) date_sent: u64,
         #[prost(uint64, optional, tag = "5")]
         pub(super) expires_in_ms: Option<u64>,
+        #[prost(bool, tag = "7")]
+        pub(super) sms: bool,
         #[prost(oneof = "chat_item::Direction", tags = "8, 9, 10")]
         pub(super) direction: Option<chat_item::Direction>,
         #[prost(

@@ -17,7 +17,8 @@
 #   merge, on "Run workflow", and on a PR that carries the `all-os` label (from its next
 #   push on). A UI PR that needs Windows or macOS screenshots for review adds the label.
 # - Main has a merge queue (14/12/2026, after the move to the `rosarigasinos` org): main
-#   only moves to a commit that passed CI, on all three OSes when the app's code changed.
+#   only moves to a commit that passed CI, on all three OSes when the app's code changed
+#   (unless GitHub had no macOS runner for it: see `CI passed` at the bottom).
 #   The ruleset caps it at 3 queue builds at once, so it can't use up the 5 macOS runners.
 # - The ruleset on main requires only `CI passed`, the last job. Skipped jobs can't be
 #   required by name: a skipped matrix job reports as `app (${{ matrix.os }})`, never as
@@ -264,19 +265,62 @@ jobs:
   # succeeded or was skipped (jobs the diff didn't need). Anything else fails it, including
   # results not listed here: a macOS job that never got a runner reported `abandoned`, and
   # a gate that only rejected `failure` and `cancelled` let #59 and #65 merge untested.
+  #
+  # One exception (Nico, 14/12/2026), in the merge queue only: a macOS `app` job that
+  # GitHub cancelled because no runner picked it up (no steps ran, no runner name) doesn't
+  # fail the entry. GitHub's macOS capacity ran out that day and threw good PRs out of the
+  # queue. The push run on main tests macOS again after every merge, so a macOS break
+  # still shows up within minutes (#59 and #65 had no such run behind them). A macOS job
+  # that started and failed, or any other job, still fails the gate.
   passed:
     name: CI passed
     if: always()
     needs: [changes, checks, deny, msrv, qt]
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read # to read the app jobs' runners in the merge queue
     steps:
       - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          OTHERS: >-
+            ${{ needs.changes.result }} ${{ needs.checks.result }}
+            ${{ needs.deny.result }} ${{ needs.msrv.result }}
+          QT: ${{ needs.qt.result }}
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
         run: |
-          echo "job results: $RESULTS"
-          for result in $RESULTS; do
+          echo "job results: $OTHERS app=$QT"
+          for result in $OTHERS; do
             case $result in
               success | skipped) ;;
               *) echo "a job ended as '$result'"; exit 1 ;;
             esac
           done
+          case $QT in
+            success | skipped) exit 0 ;;
+          esac
+          if [ "$EVENT" != merge_group ]; then
+            echo "an app job ended as '$QT'"; exit 1
+          fi
+          # Merge queue: look at each app job. Tab-separated: name, conclusion, steps run,
+          # runner name.
+          gh api "$JOBS_URL" --jq '.jobs[] | select(.name | startswith("app (")) |
+            [.name, (.conclusion // "none"), (.steps | length), (.runner_name // "")] | @tsv' |
+          {
+            bad=0 seen=0
+            while IFS=$'\t' read -r name conclusion steps runner; do
+              seen=$((seen + 1))
+              case "$name/$conclusion" in
+                */success | */skipped) ;;
+                "app (macos-"*/cancelled)
+                  if [ "$steps" = 0 ] && [ -z "$runner" ]; then
+                    echo "::warning::$name got no runner; allowed in the merge queue (main's push run tests macOS again)"
+                  else
+                    echo "$name was cancelled after it started"; bad=1
+                  fi ;;
+                *) echo "$name ended as '$conclusion'"; bad=1 ;;
+              esac
+            done
+            if [ "$seen" = 0 ]; then echo "app ended as '$QT' but no app job was found"; bad=1; fi
+            exit $bad
+          }

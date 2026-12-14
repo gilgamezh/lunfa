@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use crate::api::{AccountSummary, ConnectionState, HistoryImport};
+use crate::api::{AccountSummary, ConnectionState, EDIT_WINDOW_MS, HistoryImport};
 use crate::backend::{
     AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, Update,
 };
@@ -52,6 +52,9 @@ pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
 /// A demo message the command examples use: the first of Ana's.
 pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
+/// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
+/// starts: recent enough to edit.
+pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
 /// The demo chat with attachments.
 pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 /// A demo message with a picture: the first of Sofía's.
@@ -904,6 +907,68 @@ impl Backend for FakeBackend {
             }
         }
         Ok(message)
+    }
+
+    async fn edit_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let last = c.messages.len().checked_sub(1);
+        let (index, m) = c
+            .messages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, m)| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if !m.from_me {
+            return Err(BackendError::not_allowed(
+                "only our own messages can be edited",
+            ));
+        }
+        if matches!(
+            m.status,
+            Some(MessageStatus::Sending | MessageStatus::Failed)
+        ) {
+            return Err(BackendError::not_allowed(
+                "a message that wasn't sent can't be edited",
+            ));
+        }
+        if now.saturating_sub(m.sent_at_ms) > EDIT_WINDOW_MS {
+            return Err(BackendError::not_allowed(
+                "Signal allows edits only within 24 hours of sending",
+            ));
+        }
+        text.clone_into(&mut m.text);
+        let edited = m.clone();
+        if Some(index) == last {
+            touch(&mut c.summary, &edited);
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: c.summary.clone(),
+                }),
+            );
+        }
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Update::MessageUpdated {
+                account: account.clone(),
+                message: edited.clone(),
+            }),
+        );
+        Ok(edited)
     }
 
     async fn mark_read(

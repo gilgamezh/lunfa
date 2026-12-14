@@ -26,9 +26,10 @@ pub mod storage;
 
 pub use api::{
     API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, ConnectionState,
-    DEVICE_NAME_MAX_CHARS, ErrorCode, Event, EventKind, HistoryImport, HistoryImportFailure,
-    LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX,
-    LOG_LINES_DEFAULT, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS, registry,
+    DEVICE_NAME_MAX_CHARS, EDIT_WINDOW_MS, ErrorCode, Event, EventKind, HistoryImport,
+    HistoryImportFailure, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_DEFAULT,
+    LOAD_MESSAGES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX, StartupFailure, StartupState,
+    TEXT_MAX_CHARS, registry,
 };
 pub use backend::{
     AttachmentBytes, Backend, BackendError, BackendErrorKind, CatchUp, MessagePage, NewerPage,
@@ -43,8 +44,8 @@ pub use engine::{CommandSender, Core, SubmitError, dispatch};
 pub use error::CoreError;
 pub use fake::{
     DEMO_ACCOUNT, DEMO_ACCOUNT_NAME, DEMO_ATTACHMENT, DEMO_ATTACHMENT_CHAT,
-    DEMO_ATTACHMENT_MESSAGE, DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE, DEMO_SECOND_ACCOUNT,
-    DEMO_SECOND_ACCOUNT_NAME, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend,
+    DEMO_ATTACHMENT_MESSAGE, DEMO_EDITABLE_MESSAGE, DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE,
+    DEMO_SECOND_ACCOUNT, DEMO_SECOND_ACCOUNT_NAME, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend,
 };
 pub use guard::{SEND_ALLOW_LIST_ENV, SendAllowList};
 pub use ids::{AccountId, InvalidAccountId, RequestId};

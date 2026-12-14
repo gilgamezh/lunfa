@@ -1,7 +1,8 @@
 //! The send allow-list: the testing guard from `AGENTS.md`.
 //!
 //! While Lunfa is tested with real Signal accounts, a bug must never message a real
-//! contact. So every [`Command::SendText`](crate::Command::SendText) to a backend that
+//! contact. So every [`Command::SendText`](crate::Command::SendText) and
+//! [`Command::EditText`](crate::Command::EditText) to a backend that
 //! talks to a Signal server goes through this list first, in the core, before the
 //! backend sees it. The list is **empty by default**: nothing can be sent until someone
 //! names a chat. A refused send gets [`ErrorCode::NotAllowed`](crate::ErrorCode::NotAllowed)
@@ -11,7 +12,7 @@
 //! they are not guarded.
 //!
 //! Followed from faro's guard (`crates/faro-core/src/guard.rs`, its D62), reduced to the
-//! one thing Lunfa sends so far: text.
+//! things Lunfa sends so far: text and its edits.
 
 use std::collections::BTreeSet;
 

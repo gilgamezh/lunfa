@@ -18,6 +18,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
 | `send_text` | `message_sent` | Send a text message; progress follows as message_updated. |
+| `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
 
@@ -36,6 +37,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola"}
+{"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"mark_read","request_id":1,"account":"demo-1","chat":"chat-ana","up_to":"chat-ana-0000"}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
 ```

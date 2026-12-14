@@ -23,6 +23,8 @@ pub enum BackendErrorKind {
     /// The attachment is larger than
     /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES).
     TooLarge,
+    /// A rule refuses it, such as editing a message that is not ours or too old.
+    NotAllowed,
 }
 
 /// A failure inside the Signal backend.
@@ -65,6 +67,15 @@ impl BackendError {
 }
 
 impl BackendError {
+    /// Something a rule refuses. Say which rule.
+    #[must_use]
+    pub fn not_allowed(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::NotAllowed,
+            message: message.into(),
+        }
+    }
+
     /// An attachment too large to load in memory.
     #[must_use]
     pub fn too_large(message: impl Into<String>) -> Self {
@@ -255,6 +266,29 @@ pub trait Backend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError>;
+
+    /// Replaces the text of one of our sent messages and returns the message as it is
+    /// now. The core has already checked the text and the send allow-list; the backend
+    /// checks the rest ([`EDIT_WINDOW_MS`](crate::EDIT_WINDOW_MS), ours, sent). The
+    /// default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] for a message that can't be edited; others on
+    /// failure.
+    async fn edit_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message, text);
+        Err(BackendError::unsupported(
+            "this backend can't edit messages yet",
+        ))
+    }
 
     /// Marks a chat's messages as read up to and including `up_to`, then pushes the
     /// chat's new row (its unread count) through [`Backend::next_update`]. A Signal

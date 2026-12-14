@@ -11,7 +11,9 @@
 //! `src/convert.rs`.
 //!
 //! M0 scope, and what is not done yet:
-//! - One account per server, in the slot [`ACCOUNT_SLOT`]. Several accounts come in M1.
+//! - Several accounts per server (#27), one directory each (`acc-1`, `acc-2`, …): each
+//!   has its own presage store, read marks, app database and receive loop, and they all
+//!   push into one update queue, each update naming its account.
 //! - Out: text only. In: texts with their quotes and mentions, stickers (emoji only), story
 //!   replies and group changes (#32). Sending to groups, delivery receipts, reactions,
 //!   edits, deletes and attachments come later.
@@ -48,6 +50,7 @@ pub const BACKFILL_MARKER: &str = "app-db-backfilled";
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -86,8 +89,12 @@ const READ_BATCH: usize = 100;
 #[cfg(windows)]
 use libsqlite3_sys as _;
 
-/// The one account slot used until Lunfa supports several accounts (M1).
+/// The first account slot. Each new link takes the next free one: `acc-2`, `acc-3`, …
 pub const ACCOUNT_SLOT: &str = "acc-1";
+/// What every account slot's name starts with.
+const SLOT_PREFIX: &str = "acc-";
+/// The most accounts one server directory holds.
+pub const MAX_ACCOUNTS: u32 = 16;
 /// The account store's file inside an account directory.
 pub const STORE_FILE: &str = "presage.sqlite";
 
@@ -99,8 +106,10 @@ pub const STORE_FILE: &str = "presage.sqlite";
 pub struct PresageBackend {
     server: Server,
     server_dir: PathBuf,
-    /// The linked account, once loaded; receiving runs while this is set.
-    live: RefCell<Option<Live>>,
+    /// Each linked account, once loaded; its receive loop runs while it is here.
+    live: RefCell<HashMap<AccountId, Live>>,
+    /// Whether every linked account has been loaded and is receiving.
+    all_started: std::cell::Cell<bool>,
     /// The receive loop's end of the update queue (cloned into each loop).
     updates_tx: mpsc::Sender<Update>,
     /// The core's end. A tokio mutex, so [`Backend::next_update`] stays cancellation
@@ -109,17 +118,18 @@ pub struct PresageBackend {
     /// Where to report a Link & Sync transfer; `None` means linking does not ask for
     /// history.
     history: Option<std::sync::mpsc::Sender<HistoryReport>>,
-    /// The running transfer, stopped if the backend goes away first.
-    transfer: RefCell<Option<Transfer>>,
-    /// The account's app database, once the core opens it ([`Backend::attach_app_db`]).
-    /// A watch, so a transfer that started first can wait for it.
-    app_db: watch::Sender<Option<AppDb>>,
-    /// Keeps the app database in step ([`mirror`]) once it and the account are both
-    /// open: a task that copies presage's store, then saves each update queued here.
-    /// Stopped if the backend goes away first.
-    mirror: RefCell<Option<(mpsc::UnboundedSender<mirror::Job>, Transfer)>>,
-    /// The mirror's end of the receive loop's side queue, until the mirror starts.
-    side: RefCell<Option<mpsc::Receiver<mirror::Side>>>,
+    /// Running history transfers, stopped if the backend goes away first.
+    transfers: RefCell<Vec<Transfer>>,
+    /// Each account's app database, once the core opens it ([`Backend::attach_app_db`]).
+    /// Watches, so a transfer that started first can wait for it.
+    app_dbs: RefCell<HashMap<AccountId, watch::Sender<Option<AppDb>>>>,
+    /// Per account, keeps the app database in step ([`mirror`]) once it and the account
+    /// are both open: a task that copies presage's store, then saves each update queued
+    /// here. Stopped if the backend goes away first.
+    mirrors: RefCell<HashMap<AccountId, (mpsc::UnboundedSender<mirror::Job>, Transfer)>>,
+    /// Per account, the mirror's end of the receive loop's side queue, until the mirror
+    /// starts.
+    sides: RefCell<HashMap<AccountId, mpsc::Receiver<mirror::Side>>>,
 }
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
@@ -180,14 +190,15 @@ impl PresageBackend {
         Self {
             server,
             server_dir,
-            live: RefCell::new(None),
+            live: RefCell::new(HashMap::new()),
+            all_started: std::cell::Cell::new(false),
             updates_tx,
             updates_rx: Mutex::new(updates_rx),
             history: None,
-            transfer: RefCell::new(None),
-            app_db: watch::Sender::new(None),
-            mirror: RefCell::new(None),
-            side: RefCell::new(None),
+            transfers: RefCell::new(Vec::new()),
+            app_dbs: RefCell::new(HashMap::new()),
+            mirrors: RefCell::new(HashMap::new()),
+            sides: RefCell::new(HashMap::new()),
         }
     }
 
@@ -220,7 +231,7 @@ impl PresageBackend {
     /// that it offered none.
     fn start_transfer(
         &self,
-        account: AccountId,
+        account: &AccountId,
         manager: &Registered,
         report: std::sync::mpsc::Sender<HistoryReport>,
     ) {
@@ -229,38 +240,37 @@ impl PresageBackend {
             Ok(None) => {
                 tracing::info!("the phone did not offer message history");
                 let ended = Ok(HistoryTransfer::NotOffered);
-                self.push_history_end(account, &ended);
+                self.push_history_end(account.clone(), &ended);
                 send_report(&report, ended);
                 return;
             }
             Err(err) => {
                 let ended = Err(err);
-                self.push_history_end(account, &ended);
+                self.push_history_end(account.clone(), &ended);
                 send_report(&report, ended);
                 return;
             }
         };
-        let app_db = self.app_db.subscribe();
-        let progress = transfer::Progress::new(self.updates_tx.clone(), account);
+        let app_db = self.app_db_watch(account).subscribe();
+        let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
         let task = tokio::task::spawn_local(async move {
             send_report(&report, pending.run(app_db, &progress).await);
         });
-        *self.transfer.borrow_mut() = Some(Transfer(task));
+        self.transfers.borrow_mut().push(Transfer(task));
     }
 
     /// Starts the task that keeps the app database in step, once it and the account are
     /// both open, and only once per run.
-    fn start_mirror(&self, live: &Handle) {
-        if self.mirror.borrow().is_some() {
+    fn start_mirror(&self, account: &AccountId, live: &Handle) {
+        if self.mirrors.borrow().contains_key(account) {
             return;
         }
-        let Some(db) = self.app_db.borrow().clone() else {
+        let Some(db) = self.app_db_watch(account).borrow().clone() else {
             return;
         };
-        let Ok(account) = Self::account() else { return };
         let marker =
-            lunfa_core::storage::account_dir(&self.server_dir, &account).join(BACKFILL_MARKER);
-        let Some(side) = self.side.borrow_mut().take() else {
+            lunfa_core::storage::account_dir(&self.server_dir, account).join(BACKFILL_MARKER);
+        let Some(side) = self.sides.borrow_mut().remove(account) else {
             return;
         };
         let (jobs_tx, jobs) = mpsc::unbounded_channel();
@@ -271,39 +281,61 @@ impl PresageBackend {
             jobs,
             side,
             self.updates_tx.clone(),
+            account.clone(),
         ));
-        *self.mirror.borrow_mut() = Some((jobs_tx, Transfer(task)));
+        self.mirrors
+            .borrow_mut()
+            .insert(account.clone(), (jobs_tx, Transfer(task)));
+    }
+
+    /// The watch holding `account`'s app database, made empty the first time.
+    fn app_db_watch(&self, account: &AccountId) -> watch::Sender<Option<AppDb>> {
+        self.app_dbs
+            .borrow_mut()
+            .entry(account.clone())
+            .or_insert_with(|| watch::Sender::new(None))
+            .clone()
     }
 
     /// The app database, once it holds everything presage's store does: attached, and
     /// one full copy finished ([`BACKFILL_MARKER`]). Until then the chat list and
     /// timeline read presage's store, so nothing disappears while the first copy runs.
     fn readable_db(&self, account: &AccountId) -> Option<AppDb> {
-        let slot = Self::account().ok()?;
-        if &slot != account {
-            return None;
-        }
-        let db = self.app_db.borrow().clone()?;
+        let db = self.app_dbs.borrow().get(account)?.borrow().clone()?;
         let marker =
-            lunfa_core::storage::account_dir(&self.server_dir, &slot).join(BACKFILL_MARKER);
+            lunfa_core::storage::account_dir(&self.server_dir, account).join(BACKFILL_MARKER);
         marker.exists().then_some(db)
     }
 
-    /// Hands a job to the mirror task, if it runs. Never waits.
-    fn queue_mirror(&self, job: mirror::Job) {
-        if let Some((jobs, _)) = self.mirror.borrow().as_ref() {
+    /// Hands a job to `account`'s mirror task, if it runs. Never waits.
+    fn queue_mirror(&self, account: &AccountId, job: mirror::Job) {
+        if let Some((jobs, _)) = self.mirrors.borrow().get(account) {
             // Fails only once the task is gone; the next backfill copies what's missed.
             let _ = jobs.send(job);
         }
     }
 
-    /// The linked account, starting the receive loop the first time. `None` if no
-    /// account is linked. Cancellation safe: nothing is kept until the end.
-    async fn live(&self) -> Result<Option<Handle>, BackendError> {
-        if let Some(live) = self.live.borrow().as_ref() {
+    /// Loads every linked account and starts its receive loop, the first time it's
+    /// called. Cancellation safe: an account is kept only once loaded, and a later call
+    /// loads the rest.
+    async fn start_all(&self) -> Result<(), BackendError> {
+        if self.all_started.get() {
+            return Ok(());
+        }
+        for account in self.accounts().await? {
+            self.live(&account.id).await?;
+        }
+        self.all_started.set(true);
+        Ok(())
+    }
+
+    /// A linked account, starting its receive loop the first time. `None` if it is not
+    /// linked. Cancellation safe: nothing is kept until the end.
+    async fn live(&self, account: &AccountId) -> Result<Option<Handle>, BackendError> {
+        if let Some(live) = self.live.borrow().get(account) {
             return Ok(Some(live.handle.clone()));
         }
-        let account = Self::account()?;
+        let account = account.clone();
         let path = self.store_path(&account);
         if !path.exists() {
             return Ok(None);
@@ -324,7 +356,7 @@ impl PresageBackend {
         // `offline` until the loop starts, so its first `connecting` is pushed.
         let (connection_tx, connection) = watch::channel(ConnectionState::Offline);
         let (side, side_rx) = mpsc::channel(mirror::SIDE_QUEUE);
-        *self.side.borrow_mut() = Some(side_rx);
+        self.sides.borrow_mut().insert(account.clone(), side_rx);
         let handle = Handle {
             manager,
             me,
@@ -342,25 +374,59 @@ impl PresageBackend {
             connection_tx,
         ));
         tracing::info!(%account, server = %self.server, "receiving");
-        *self.live.borrow_mut() = Some(Live {
-            handle: handle.clone(),
-            task,
-        });
+        self.live.borrow_mut().insert(
+            account,
+            Live {
+                handle: handle.clone(),
+                task,
+            },
+        );
         Ok(Some(handle))
     }
 
-    /// Checks the account is the one this backend holds and returns it.
+    /// Checks the account is one of this backend's slots and linked, and returns it.
     async fn linked(&self, account: &AccountId) -> Result<Handle, BackendError> {
-        if *account != Self::account()? {
+        if slot_number(account).is_none() {
             return Err(BackendError::not_found(format!("no account {account}")));
         }
-        self.live()
+        self.live(account)
             .await?
             .ok_or_else(|| BackendError::not_found(format!("{account} is not linked")))
     }
 
-    fn account() -> Result<AccountId, BackendError> {
-        AccountId::try_from(ACCOUNT_SLOT).map_err(|_| BackendError::new("bad account slot"))
+    /// Every slot with an account directory, in slot order.
+    fn slots(&self) -> Result<Vec<AccountId>, BackendError> {
+        let mut slots = Vec::new();
+        for n in 1..=MAX_ACCOUNTS {
+            let id = slot(n)?;
+            if lunfa_core::storage::account_dir(&self.server_dir, &id).exists() {
+                slots.push(id);
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Whether `account`'s store exists and holds a linked account.
+    async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
+        let path = self.store_path(account);
+        if !path.exists() {
+            return Ok(false);
+        }
+        Ok(Self::open_store(&path).await?.is_registered().await)
+    }
+
+    /// The first slot with no linked account, for a new link.
+    async fn free_slot(&self) -> Result<AccountId, BackendError> {
+        for n in 1..=MAX_ACCOUNTS {
+            let id = slot(n)?;
+            if !self.is_linked(&id).await? {
+                return Ok(id);
+            }
+        }
+        Err(BackendError::new(format!(
+            "{} already holds {MAX_ACCOUNTS} accounts, the most Lunfa links per server",
+            self.server
+        )))
     }
 
     fn store_path(&self, account: &AccountId) -> PathBuf {
@@ -378,6 +444,19 @@ impl PresageBackend {
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
     }
+}
+
+/// Account slot `n` (from 1).
+fn slot(n: u32) -> Result<AccountId, BackendError> {
+    AccountId::try_from(format!("{SLOT_PREFIX}{n}"))
+        .map_err(|_| BackendError::new("bad account slot (a bug)"))
+}
+
+/// The slot number of an account id this backend makes, or `None`.
+fn slot_number(account: &AccountId) -> Option<u32> {
+    let n: u32 = account.as_str().strip_prefix(SLOT_PREFIX)?.parse().ok()?;
+    let canonical = format!("{SLOT_PREFIX}{n}");
+    ((1..=MAX_ACCOUNTS).contains(&n) && canonical == account.as_str()).then_some(n)
 }
 
 /// The URL presage's store expects for a database file.
@@ -411,20 +490,13 @@ impl Backend for PresageBackend {
     }
 
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
-        let account = Self::account()?;
-        let path = self.store_path(&account);
-        if !path.exists() {
-            return Ok(Vec::new());
+        let mut accounts = Vec::new();
+        for id in self.slots()? {
+            if self.is_linked(&id).await? {
+                accounts.push(AccountSummary { id, name: None });
+            }
         }
-        let store = Self::open_store(&path).await?;
-        if store.is_registered().await {
-            Ok(vec![AccountSummary {
-                id: account,
-                name: None,
-            }])
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(accounts)
     }
 
     async fn link_device(
@@ -438,18 +510,11 @@ impl Backend for PresageBackend {
                  encrypted until the keyring lands (M1). Use --servers staging.",
             ));
         }
-        let account = Self::account()?;
+        // presage's link_secondary_device starts by wiping the store's registration, so
+        // a new link always takes a slot with no linked account.
+        let account = self.free_slot().await?;
         let path = self.store_path(&account);
         let store = Self::open_store(&path).await?;
-        // presage's link_secondary_device starts by wiping the store's registration, so
-        // relinking would silently drop a working account.
-        if store.is_registered().await {
-            return Err(BackendError::new(format!(
-                "{account} is already linked on {}; Lunfa holds one account per server \
-                 until M1",
-                self.server
-            )));
-        }
 
         let (url_tx, url_rx) = oneshot::channel();
         let link = Manager::link_secondary_device(
@@ -475,7 +540,12 @@ impl Backend for PresageBackend {
             Ok(manager) => {
                 tracing::info!(%account, server = %self.server, "linked");
                 if let Some(report) = &self.history {
-                    self.start_transfer(account.clone(), &manager, report.clone());
+                    self.start_transfer(&account, &manager, report.clone());
+                }
+                // Received from now on, like the accounts linked before it.
+                drop(manager);
+                if let Err(err) = self.live(&account).await {
+                    tracing::warn!(%account, error = %err, "could not start receiving");
                 }
                 Ok(AccountSummary {
                     id: account,
@@ -607,7 +677,7 @@ impl Backend for PresageBackend {
         {
             tracing::warn!(%account, "dropped a chat update: the update queue is full");
         }
-        self.queue_mirror(mirror::Job::Sent(message.clone()));
+        self.queue_mirror(account, mirror::Job::Sent(message.clone()));
         Ok(message)
     }
 
@@ -670,11 +740,19 @@ impl Backend for PresageBackend {
     }
 
     async fn next_update(&self) -> Update {
-        match self.live().await {
-            Ok(Some(live)) => self.start_mirror(&live),
-            Ok(None) => {}
-            Err(err) => tracing::warn!(error = %err, "could not start receiving"),
+        if let Err(err) = self.start_all().await {
+            tracing::warn!(error = %err, "could not start receiving");
         }
+        let live: Vec<(AccountId, Handle)> = self
+            .live
+            .borrow()
+            .iter()
+            .map(|(id, live)| (id.clone(), live.handle.clone()))
+            .collect();
+        for (account, handle) in &live {
+            self.start_mirror(account, handle);
+        }
+        drop(live);
         let mut updates = self.updates_rx.lock().await;
         let update = match updates.recv().await {
             Some(update) => update,
@@ -683,7 +761,16 @@ impl Backend for PresageBackend {
         };
         // Queued, not awaited: nothing may await between taking the update and returning
         // it, or a command arriving would lose it (cancellation safety).
-        self.queue_mirror(mirror::Job::Update(update.clone()));
+        match &update {
+            Update::MessageAdded { account, .. }
+            | Update::MessageUpdated { account, .. }
+            | Update::ChatUpdated { account, .. } => {
+                let account = account.clone();
+                self.queue_mirror(&account, mirror::Job::Update(update.clone()));
+            }
+            // Nothing the app database keeps (an import writes it itself).
+            Update::ConnectionState { .. } | Update::HistoryImport { .. } => {}
+        }
         update
     }
 
@@ -715,9 +802,8 @@ impl Backend for PresageBackend {
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
-        // One account per server until #27.
-        if Self::account().is_ok_and(|slot| &slot == account) {
-            self.app_db.send_replace(Some(db));
+        if slot_number(account).is_some() {
+            self.app_db_watch(account).send_replace(Some(db));
         }
     }
 }
@@ -891,7 +977,7 @@ mod tests {
         use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat, NewMessage, RecipientId};
         let (_root, b) = backend(Server::Staging);
         block_on(async {
-            let account = PresageBackend::account().unwrap();
+            let account = slot(1).unwrap();
             let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
             std::fs::create_dir_all(&dir).unwrap();
             let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
@@ -943,6 +1029,54 @@ mod tests {
     }
 
     #[test]
+    fn account_slots_are_acc_1_to_the_limit_and_nothing_else() {
+        assert_eq!(slot(1).unwrap().as_str(), ACCOUNT_SLOT);
+        assert_eq!(slot_number(&slot(7).unwrap()), Some(7));
+        assert_eq!(
+            slot_number(&slot(MAX_ACCOUNTS).unwrap()),
+            Some(MAX_ACCOUNTS)
+        );
+        for other in ["acc-0", "acc-01", "acc-17", "acc-", "fake-1", "acc-x"] {
+            let id = AccountId::try_from(other).unwrap();
+            assert_eq!(slot_number(&id), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_new_link_takes_the_first_slot_with_no_linked_account() {
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            assert_eq!(b.free_slot().await.unwrap().as_str(), "acc-1");
+            // Directories and stores that hold no linked account are not accounts.
+            for n in [1, 2, 5] {
+                let path = b.store_path(&slot(n).unwrap());
+                PresageBackend::open_store(&path).await.unwrap();
+            }
+            assert_eq!(b.slots().unwrap().len(), 3);
+            assert!(b.accounts().await.unwrap().is_empty());
+            assert_eq!(b.free_slot().await.unwrap().as_str(), "acc-1");
+        });
+    }
+
+    #[test]
+    fn an_account_that_is_not_a_slot_is_not_found() {
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            let err = Box::pin(b.chats(&AccountId::try_from("fake-1").unwrap()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+            assert!(err.message.contains("no account"), "{}", err.message);
+            let err = Box::pin(b.chats(&slot(3).unwrap())).await.unwrap_err();
+            assert!(
+                err.message.contains("acc-3 is not linked"),
+                "{}",
+                err.message
+            );
+        });
+    }
+
+    #[test]
     fn says_which_server_it_uses() {
         let (_root, b) = backend(Server::Staging);
         assert_eq!(b.server(), Some(Server::Staging));
@@ -953,14 +1087,14 @@ mod tests {
     fn a_fresh_data_dir_has_no_accounts_and_creates_no_store() {
         let (_root, b) = backend(Server::Staging);
         assert_eq!(block_on(b.accounts()).unwrap(), Vec::new());
-        let path = b.store_path(&PresageBackend::account().unwrap());
+        let path = b.store_path(&slot(1).unwrap());
         assert!(!path.exists(), "listing accounts must not create a store");
     }
 
     #[test]
     fn an_unregistered_store_opens_and_lists_no_accounts() {
         let (_root, b) = backend(Server::Staging);
-        let path = b.store_path(&PresageBackend::account().unwrap());
+        let path = b.store_path(&slot(1).unwrap());
         block_on(async {
             drop(PresageBackend::open_store(&path).await.unwrap());
             assert!(path.exists());
@@ -975,7 +1109,7 @@ mod tests {
         let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
         assert!(err.message.contains("not encrypted"), "{err}");
         assert!(urls.is_empty());
-        assert!(!b.store_path(&PresageBackend::account().unwrap()).exists());
+        assert!(!b.store_path(&slot(1).unwrap()).exists());
     }
 
     #[test]
@@ -988,7 +1122,7 @@ mod tests {
         let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
         assert!(err.message.contains("not encrypted"), "{err}");
         assert!(urls.is_empty());
-        assert!(b.transfer.borrow().is_none());
+        assert!(b.transfers.borrow().is_empty());
         assert!(report_rx.try_recv().is_err());
     }
 
@@ -1000,15 +1134,14 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_millis(50), b.next_update()).await;
             assert!(waited.is_err(), "nothing can arrive without an account");
         });
-        assert!(!b.store_path(&PresageBackend::account().unwrap()).exists());
+        assert!(!b.store_path(&slot(1).unwrap()).exists());
     }
 
     #[test]
     fn sending_without_a_linked_account_is_not_found() {
         let (_root, b) = backend(Server::Staging);
         let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
-        let err =
-            block_on(b.send_text(&PresageBackend::account().unwrap(), &chat, "x")).unwrap_err();
+        let err = block_on(b.send_text(&slot(1).unwrap(), &chat, "x")).unwrap_err();
         assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
         let other = AccountId::try_from("acc-2").unwrap();
         let err = block_on(b.send_text(&other, &chat, "x")).unwrap_err();
@@ -1018,7 +1151,7 @@ mod tests {
     #[test]
     fn marking_read_without_a_linked_account_is_not_found_and_writes_nothing() {
         let (_root, b) = backend(Server::Staging);
-        let account = PresageBackend::account().unwrap();
+        let account = slot(1).unwrap();
         let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
         let up_to = MessageId::try_from("1:x").unwrap();
         let err = block_on(b.mark_read(&account, &chat, &up_to)).unwrap_err();

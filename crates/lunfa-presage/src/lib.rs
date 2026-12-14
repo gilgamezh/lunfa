@@ -34,12 +34,17 @@ mod convert;
 mod history;
 mod import;
 mod marks;
+mod mirror;
 mod receive;
 mod transfer;
 
 pub use archive::{ArchiveError, ArchiveSummary};
 pub use import::ImportReport;
 pub use marks::MARKS_FILE;
+
+/// Written in the account directory once presage's store has been copied into the app
+/// database in full; after that, startup copies only what's new.
+pub const BACKFILL_MARKER: &str = "app-db-backfilled";
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
@@ -109,6 +114,10 @@ pub struct PresageBackend {
     /// The account's app database, once the core opens it ([`Backend::attach_app_db`]).
     /// A watch, so a transfer that started first can wait for it.
     app_db: watch::Sender<Option<AppDb>>,
+    /// Keeps the app database in step ([`mirror`]) once it and the account are both
+    /// open: a task that copies presage's store, then saves each update queued here.
+    /// Stopped if the backend goes away first.
+    mirror: RefCell<Option<(mpsc::UnboundedSender<mirror::Job>, Transfer)>>,
 }
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
@@ -173,6 +182,7 @@ impl PresageBackend {
             history: None,
             transfer: RefCell::new(None),
             app_db: watch::Sender::new(None),
+            mirror: RefCell::new(None),
         }
     }
 
@@ -209,6 +219,31 @@ impl PresageBackend {
             send_report(&report, pending.run(app_db).await);
         });
         *self.transfer.borrow_mut() = Some(Transfer(task));
+    }
+
+    /// Starts the task that keeps the app database in step, once it and the account are
+    /// both open, and only once per run.
+    fn start_mirror(&self, live: &Handle) {
+        if self.mirror.borrow().is_some() {
+            return;
+        }
+        let Some(db) = self.app_db.borrow().clone() else {
+            return;
+        };
+        let Ok(account) = Self::account() else { return };
+        let marker =
+            lunfa_core::storage::account_dir(&self.server_dir, &account).join(BACKFILL_MARKER);
+        let (jobs_tx, jobs) = mpsc::unbounded_channel();
+        let task = tokio::task::spawn_local(mirror::run(live.clone(), db, marker, jobs));
+        *self.mirror.borrow_mut() = Some((jobs_tx, Transfer(task)));
+    }
+
+    /// Hands a job to the mirror task, if it runs. Never waits.
+    fn queue_mirror(&self, job: mirror::Job) {
+        if let Some((jobs, _)) = self.mirror.borrow().as_ref() {
+            // Fails only once the task is gone; the next backfill copies what's missed.
+            let _ = jobs.send(job);
+        }
     }
 
     /// The linked account, starting the receive loop the first time. `None` if no
@@ -512,6 +547,7 @@ impl Backend for PresageBackend {
         {
             tracing::warn!(%account, "dropped a chat update: the update queue is full");
         }
+        self.queue_mirror(mirror::Job::Sent(message.clone()));
         Ok(message)
     }
 
@@ -563,15 +599,21 @@ impl Backend for PresageBackend {
     }
 
     async fn next_update(&self) -> Update {
-        if let Err(err) = self.live().await {
-            tracing::warn!(error = %err, "could not start receiving");
+        match self.live().await {
+            Ok(Some(live)) => self.start_mirror(&live),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "could not start receiving"),
         }
         let mut updates = self.updates_rx.lock().await;
-        match updates.recv().await {
+        let update = match updates.recv().await {
             Some(update) => update,
             // Never: this backend holds a sender. Nothing more will come.
             None => std::future::pending().await,
-        }
+        };
+        // Queued, not awaited: nothing may await between taking the update and returning
+        // it, or a command arriving would lose it (cancellation safety).
+        self.queue_mirror(mirror::Job::Update(update.clone()));
+        update
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {

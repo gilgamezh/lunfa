@@ -18,7 +18,7 @@ pub const OPAQUE_ID_MAX_LEN: usize = 128;
 )]
 pub struct InvalidId;
 
-fn check_opaque(value: &str) -> Result<(), InvalidId> {
+pub(crate) fn check_opaque(value: &str) -> Result<(), InvalidId> {
     let valid_char =
         |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '=');
     if value.is_empty() || value.len() > OPAQUE_ID_MAX_LEN || !value.chars().all(valid_char) {

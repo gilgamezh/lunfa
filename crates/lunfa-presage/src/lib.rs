@@ -118,6 +118,8 @@ pub struct PresageBackend {
     /// open: a task that copies presage's store, then saves each update queued here.
     /// Stopped if the backend goes away first.
     mirror: RefCell<Option<(mpsc::UnboundedSender<mirror::Job>, Transfer)>>,
+    /// The mirror's end of the receive loop's side queue, until the mirror starts.
+    side: RefCell<Option<mpsc::Receiver<mirror::Side>>>,
 }
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
@@ -146,6 +148,8 @@ struct Handle {
     drained: watch::Receiver<bool>,
     /// The connection state the receive loop last pushed.
     connection: watch::Receiver<ConnectionState>,
+    /// What the receive loop hands the mirror beside the updates (#32).
+    side: mpsc::Sender<mirror::Side>,
     marks: Marks,
     store_path: PathBuf,
 }
@@ -183,6 +187,7 @@ impl PresageBackend {
             transfer: RefCell::new(None),
             app_db: watch::Sender::new(None),
             mirror: RefCell::new(None),
+            side: RefCell::new(None),
         }
     }
 
@@ -233,8 +238,18 @@ impl PresageBackend {
         let Ok(account) = Self::account() else { return };
         let marker =
             lunfa_core::storage::account_dir(&self.server_dir, &account).join(BACKFILL_MARKER);
+        let Some(side) = self.side.borrow_mut().take() else {
+            return;
+        };
         let (jobs_tx, jobs) = mpsc::unbounded_channel();
-        let task = tokio::task::spawn_local(mirror::run(live.clone(), db, marker, jobs));
+        let task = tokio::task::spawn_local(mirror::run(
+            live.clone(),
+            db,
+            marker,
+            jobs,
+            side,
+            self.updates_tx.clone(),
+        ));
         *self.mirror.borrow_mut() = Some((jobs_tx, Transfer(task)));
     }
 
@@ -286,11 +301,14 @@ impl PresageBackend {
         let (drained_tx, drained) = watch::channel(false);
         // `offline` until the loop starts, so its first `connecting` is pushed.
         let (connection_tx, connection) = watch::channel(ConnectionState::Offline);
+        let (side, side_rx) = mpsc::channel(mirror::SIDE_QUEUE);
+        *self.side.borrow_mut() = Some(side_rx);
         let handle = Handle {
             manager,
             me,
             drained,
             connection,
+            side,
             marks,
             store_path: path,
         };

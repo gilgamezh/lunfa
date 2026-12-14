@@ -387,10 +387,6 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
 
 /// A change to a message already sent: a reaction, an edit or a delete for everyone
 /// (#32). The target is named by its author and sent time, as Signal names it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the receive path once #102 lands")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Changed {
     /// Someone reacted, or took their reaction back (`emoji` is `None`).
@@ -413,10 +409,6 @@ pub(crate) enum Changed {
     },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the receive path once #102 lands")
-)]
 impl Changed {
     /// The Lunfa id of the message this changes.
     pub(crate) fn target(&self) -> Option<MessageId> {
@@ -441,10 +433,6 @@ impl Changed {
 
 /// The change in `content`, if it holds a reaction, an edit or a delete. Like [`text`],
 /// it reads what arrives and our own devices' sent syncs, and drops forged syncs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the receive path once #102 lands")
-)]
 pub(crate) fn change(content: &Content, me: Aci) -> Option<Changed> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -491,10 +479,6 @@ pub(crate) fn change(content: &Content, me: Aci) -> Option<Changed> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the receive path once #102 lands")
-)]
 fn data_change(
     data: &DataMessage,
     direct: Chat,
@@ -584,6 +568,7 @@ pub(crate) mod tests {
     pub(crate) fn content_to(sender: Aci, to: Aci, body: ContentBody) -> Content {
         let ms = match &body {
             ContentBody::DataMessage(d) => d.timestamp,
+            ContentBody::EditMessage(e) => e.data_message.as_ref().and_then(|d| d.timestamp),
             ContentBody::SynchronizeMessage(SyncMessage {
                 content: Some(sync_message::Content::Sent(sent)),
                 ..

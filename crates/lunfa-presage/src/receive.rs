@@ -32,7 +32,7 @@ use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
 use crate::convert::{self, Chat, Text};
-use crate::{Handle, history};
+use crate::{Handle, history, mirror};
 
 /// Backoff between reconnection attempts: doubles from the first to the last.
 pub(crate) const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
@@ -87,9 +87,18 @@ pub(crate) async fn run(
                             let delivered = match convert::text(&content, me) {
                                 Some(text) => {
                                     texts += 1;
+                                    hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }
-                                None => apply_read_sync(&live, &account, &updates, &content).await,
+                                None => match convert::change(&content, me) {
+                                    Some(change) => {
+                                        hand_over(&live, mirror::Side::Change(change));
+                                        true
+                                    }
+                                    None => {
+                                        apply_read_sync(&live, &account, &updates, &content).await
+                                    }
+                                },
                             };
                             if !delivered {
                                 return;
@@ -150,6 +159,14 @@ impl Reporter<'_> {
             })
             .await
             .is_ok()
+    }
+}
+
+/// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
+/// (or not running, with no app database), the item is dropped and logged.
+fn hand_over(live: &Handle, item: mirror::Side) {
+    if live.side.try_send(item).is_err() {
+        tracing::debug!("the app database mirror is not taking changes; one was dropped");
     }
 }
 

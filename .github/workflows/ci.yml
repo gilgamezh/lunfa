@@ -136,6 +136,21 @@ jobs:
         # Also when the first smoke run failed, but not when an earlier check did.
         if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
         run: cargo xtask smoke --demo --screenshot target/screenshots/lunfa-demo-ubuntu-24.04.png
+      # Keyring test matrix (#80): `lunfa-cli --diagnose` under each Linux keyring setup,
+      # each in its own private D-Bus session. Last, so a failure here doesn't hide the
+      # smoke runs; also runs when a smoke run failed.
+      - name: Install dbus and gnome-keyring (with retries)
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        id: keyring-deps
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends dbus gnome-keyring && break
+            echo "retry $i"; sleep 15
+          done
+          command -v gnome-keyring-daemon dbus-run-session
+      - name: Keyring test matrix
+        if: ${{ !cancelled() && steps.keyring-deps.outcome == 'success' }}
+        run: make keyring-matrix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -8,8 +8,9 @@
 //!   attachments if it had none. It never overwrites what is there, so an import can't
 //!   undo what this device saw live, and running an import twice changes nothing.
 //! - **Marks only move forward.** A chat's read mark, its last activity, a message's
-//!   delivery status and a person's reaction never go back to an older value, so events
-//!   that arrive out of order (a read sync before the message, say) can't lose state.
+//!   delivery status and a person's reaction (removals included) never go back to an
+//!   older value, so events that arrive out of order (a read sync before the message,
+//!   say) can't lose state.
 //! - **One step, one transaction.** A message and its attachments land together or not at
 //!   all.
 //! - **Nothing is logged.** Bodies, names, attachment pointers and recipient ids stay out
@@ -198,8 +199,8 @@ impl AppDb {
     ///
     /// # Errors
     ///
-    /// - [`DbError::Invalid`] if a time or size does not fit the database, or a message
-    ///   from someone else has a status.
+    /// - [`DbError::Invalid`] if a time or size does not fit the database, a message
+    ///   from someone else has a status, or the same message is saved in another chat.
     /// - [`DbError::Sql`] if the chat is not saved yet, another message already has this
     ///   id, or the database cannot be written. Nothing is saved then.
     pub async fn save_message(&self, message: &NewMessage) -> Result<Saved, DbError> {
@@ -212,12 +213,13 @@ impl AppDb {
         let received_at = to_i64(message.received_at_ms, "received_at_ms")?;
 
         let mut tx = self.pool.begin().await?;
-        let existing: Option<(i64, Option<String>)> =
-            sqlx::query_as("SELECT seq, status FROM messages WHERE author = ? AND sent_at_ms = ?")
-                .bind(message.author.as_str())
-                .bind(sent_at)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing: Option<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT seq, chat, status FROM messages WHERE author = ? AND sent_at_ms = ?",
+        )
+        .bind(message.author.as_str())
+        .bind(sent_at)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let saved = match existing {
             None => {
@@ -239,7 +241,12 @@ impl AppDb {
                 insert_attachments(&mut tx, seq, &message.attachments).await?;
                 Saved::Inserted
             }
-            Some((seq, old_status)) => {
+            Some((_, chat, _)) if chat != message.chat.as_str() => {
+                // The same (author, sent time) can't be two messages; refuse rather than
+                // move it or touch the other chat.
+                return Err(DbError::Invalid("this message is saved in another chat"));
+            }
+            Some((seq, _, old_status)) => {
                 let old_status = old_status.as_deref().and_then(status_from_str);
                 let status = match message.status {
                     Some(new) if message.from_me && status_advances(old_status, new) => Some(new),
@@ -357,12 +364,12 @@ impl AppDb {
 
     /// Saves `author`'s reaction to a message, replacing theirs if this one is newer (one
     /// reaction per person, as in Signal). Returns whether it was saved: false if the
-    /// message is unknown or a newer reaction is already there.
+    /// message is unknown, or a newer reaction or removal is already there.
     ///
     /// # Errors
     ///
-    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
-    /// cannot be written.
+    /// [`DbError::Invalid`] if the emoji is empty or the time does not fit;
+    /// [`DbError::Sql`] if the database cannot be written.
     pub async fn save_reaction(
         &self,
         message: &MessageId,
@@ -370,25 +377,20 @@ impl AppDb {
         emoji: &str,
         sent_at_ms: u64,
     ) -> Result<bool, DbError> {
+        if emoji == REMOVED_REACTION {
+            return Err(DbError::Invalid("emoji"));
+        }
         let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
-        let done = sqlx::query(
-            "INSERT INTO reactions (message, author, emoji, sent_at_ms) \
-                 SELECT seq, ?, ?, ? FROM messages WHERE id = ? \
-             ON CONFLICT (message, author) DO UPDATE \
-                 SET emoji = excluded.emoji, sent_at_ms = excluded.sent_at_ms \
-                 WHERE excluded.sent_at_ms > reactions.sent_at_ms",
-        )
-        .bind(author.as_str())
-        .bind(emoji)
-        .bind(sent_at)
-        .bind(message.as_str())
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let saved = upsert_reaction(&mut tx, message, author, emoji, sent_at).await?;
+        tx.commit().await?;
+        Ok(saved)
     }
 
     /// Removes `author`'s reaction to a message, unless theirs is newer than the removal
-    /// (sent at `sent_at_ms`). Returns whether one was removed.
+    /// (sent at `sent_at_ms`). The removal is kept (as a row with an empty emoji), so the
+    /// same or an older reaction arriving later, from an import say, doesn't come back.
+    /// Returns whether a reaction was removed.
     ///
     /// # Errors
     ///
@@ -401,18 +403,50 @@ impl AppDb {
         sent_at_ms: u64,
     ) -> Result<bool, DbError> {
         let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
-        let done = sqlx::query(
-            "DELETE FROM reactions \
-             WHERE message = (SELECT seq FROM messages WHERE id = ?) \
-                 AND author = ? AND sent_at_ms <= ?",
+        let mut tx = self.pool.begin().await?;
+        let shown: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM reactions \
+                 WHERE message = (SELECT seq FROM messages WHERE id = ?) \
+                     AND author = ? AND emoji != ?)",
         )
         .bind(message.as_str())
         .bind(author.as_str())
-        .bind(sent_at)
-        .execute(&self.pool)
+        .bind(REMOVED_REACTION)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(done.rows_affected() > 0)
+        let applied = upsert_reaction(&mut tx, message, author, REMOVED_REACTION, sent_at).await?;
+        tx.commit().await?;
+        Ok(shown && applied)
     }
+}
+
+/// The emoji stored for a reaction that was removed. Schema 1 has no column for it, and
+/// Signal never sends an empty emoji. Readers skip these rows.
+pub(crate) const REMOVED_REACTION: &str = "";
+
+/// Saves `emoji` (or a removal) as `author`'s reaction if it is newer than the one there.
+/// Returns false if the message is unknown or the one there is as new or newer.
+async fn upsert_reaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    message: &MessageId,
+    author: &RecipientId,
+    emoji: &str,
+    sent_at: i64,
+) -> Result<bool, DbError> {
+    let done = sqlx::query(
+        "INSERT INTO reactions (message, author, emoji, sent_at_ms) \
+             SELECT seq, ?, ?, ? FROM messages WHERE id = ? \
+         ON CONFLICT (message, author) DO UPDATE \
+             SET emoji = excluded.emoji, sent_at_ms = excluded.sent_at_ms \
+             WHERE excluded.sent_at_ms > reactions.sent_at_ms",
+    )
+    .bind(author.as_str())
+    .bind(emoji)
+    .bind(sent_at)
+    .bind(message.as_str())
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 async fn insert_attachments(

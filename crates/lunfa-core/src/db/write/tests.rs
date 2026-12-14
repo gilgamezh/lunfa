@@ -379,13 +379,100 @@ async fn one_reaction_per_person_and_the_newest_wins() {
     // A removal older than the reaction leaves it; a newer one removes it.
     assert!(!db.remove_reaction(&id, &me, 250).await.unwrap());
     assert!(db.remove_reaction(&id, &me, 400).await.unwrap());
-    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM reactions").await, 0);
+    assert_eq!(scalar_i64(&db, LIVE_REACTIONS).await, 0);
+    // Removing again finds nothing shown.
+    assert!(!db.remove_reaction(&id, &me, 450).await.unwrap());
 
     // A reaction to a message we don't have is not saved.
     assert!(
         !db.save_reaction(&msg_id("1:aci:x"), &me, "👍", 500)
             .await
             .unwrap()
+    );
+    db.close().await;
+}
+
+const LIVE_REACTIONS: &str = "SELECT count(*) FROM reactions WHERE emoji != ''";
+
+#[tokio::test]
+async fn a_removed_reaction_stays_removed_when_it_arrives_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    db.save_message(&from_ana(100, Some("hola"))).await.unwrap();
+    let id = msg_id("100:aci:ana");
+    let me = who("aci:me");
+
+    assert!(db.save_reaction(&id, &me, "👍", 200).await.unwrap());
+    assert!(db.remove_reaction(&id, &me, 300).await.unwrap());
+    // The same reaction again: late delivery, or an import after we saw it live.
+    assert!(!db.save_reaction(&id, &me, "👍", 200).await.unwrap());
+    assert_eq!(scalar_i64(&db, LIVE_REACTIONS).await, 0);
+    // A newer one after the removal does show.
+    assert!(db.save_reaction(&id, &me, "🔥", 350).await.unwrap());
+    assert_eq!(scalar_i64(&db, LIVE_REACTIONS).await, 1);
+
+    // A removal that arrives before its reaction still wins over it.
+    let ana = who("aci:ana");
+    assert!(!db.remove_reaction(&id, &ana, 500).await.unwrap());
+    assert!(!db.save_reaction(&id, &ana, "😂", 400).await.unwrap());
+    assert_eq!(scalar_i64(&db, LIVE_REACTIONS).await, 1);
+
+    // An empty emoji would read as a removal: refused.
+    let err = db.save_reaction(&id, &me, "", 900).await.unwrap_err();
+    assert!(matches!(err, DbError::Invalid("emoji")), "{err:?}");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_same_message_in_another_chat_is_refused_and_touches_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    db.save_chat(&NewChat {
+        id: chat_id("group:g"),
+        kind: ChatKind::Group,
+        title: "G".into(),
+    })
+    .await
+    .unwrap();
+    db.save_message(&from_ana(100, Some("hola"))).await.unwrap();
+    let mut elsewhere = from_ana(100, Some("hola"));
+    elsewhere.chat = chat_id("group:g");
+    let err = db.save_message(&elsewhere).await.unwrap_err();
+    assert!(matches!(err, DbError::Invalid(_)), "{err:?}");
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT last_activity_ms FROM chats WHERE id = 'group:g'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM messages WHERE chat = 'aci:ana'").await,
+        1
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_save_that_fails_on_an_attachment_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let mut message = from_ana(100, Some("hola"));
+    message.attachments = vec![
+        photo(),
+        NewAttachment {
+            size_bytes: u64::MAX,
+            ..photo()
+        },
+    ];
+    let err = db.save_message(&message).await.unwrap_err();
+    assert!(matches!(err, DbError::Invalid("size_bytes")), "{err:?}");
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 0);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM attachments").await, 0);
+    assert_eq!(
+        scalar_i64(&db, "SELECT last_activity_ms FROM chats").await,
+        0
     );
     db.close().await;
 }

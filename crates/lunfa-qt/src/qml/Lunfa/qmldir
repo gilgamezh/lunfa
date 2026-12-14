@@ -13,3 +13,4 @@ AttachmentAlbum 1.0 AttachmentAlbum.qml
 AttachmentRow 1.0 AttachmentRow.qml
 PictureViewer 1.0 PictureViewer.qml
 StartupScreen 1.0 StartupScreen.qml
+ShortcutsSheet 1.0 ShortcutsSheet.qml

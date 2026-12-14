@@ -25,6 +25,8 @@ ApplicationWindow {
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
     required property bool trayAvailable
+    // `lunfa --screenshot-shortcuts`: open the cheat sheet for the screenshot.
+    required property bool screenshotShortcuts
 
     width: 1040
     height: 700
@@ -118,6 +120,14 @@ ApplicationWindow {
             problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
             onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
+            onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
+        }
+
+        ShortcutsSheet {
+            id: shortcutsSheet
+            ids: window.hub.shortcutIds
+            labels: window.hub.shortcutLabels
+            keys: window.hub.shortcutKeys
         }
 
         PictureViewer {
@@ -150,6 +160,58 @@ ApplicationWindow {
         }
     }
 
+    // ---------------------------------------------------------------- shortcuts
+    // Every key comes from the hub's registry (shortcuts.rs), overrides included.
+    function keysFor(id) {
+        const i = window.hub.shortcutIds.indexOf(id)
+        if (i < 0)
+            return []
+        const keys = window.hub.shortcutKeys[i]
+        return keys.length > 0 ? keys.split(", ") : []
+    }
+
+    // Typing in a text field: plain keys like "?" are text there, not shortcuts.
+    readonly property bool typing: window.activeFocusItem !== null
+        && window.activeFocusItem.hasOwnProperty("cursorPosition")
+
+    Shortcut {
+        sequences: window.keysFor("next_chat")
+        onActivated: window.hub.openAdjacentChat(1)
+    }
+    Shortcut {
+        sequences: window.keysFor("previous_chat")
+        onActivated: window.hub.openAdjacentChat(-1)
+    }
+    Shortcut {
+        sequences: window.keysFor("recent_chat")
+        onActivated: window.hub.walkRecentChats(false)
+    }
+    Shortcut {
+        sequences: window.keysFor("recent_chat_forward")
+        onActivated: window.hub.walkRecentChats(true)
+    }
+    Shortcut {
+        sequences: window.keysFor("shortcuts")
+        onActivated: shortcutsSheet.opened ? shortcutsSheet.close() : shortcutsSheet.open()
+    }
+    Shortcut {
+        sequence: "?"
+        enabled: !window.typing && !shortcutsSheet.opened
+        onActivated: shortcutsSheet.open()
+    }
+    // Esc closes one layer at a time: the picture viewer, the error bar, then the chat.
+    // The sheet and menus close themselves first.
+    Shortcut {
+        sequences: window.keysFor("close")
+        enabled: !shortcutsSheet.opened
+        onActivated: {
+            if (viewer.open)
+                window.hub.closeViewer()
+            else if (!conversation.closeError())
+                window.hub.closeChat()
+        }
+    }
+
     Timer {
         id: startupDelay
         property bool elapsed: false
@@ -176,6 +238,8 @@ ApplicationWindow {
         }
         // A notification was clicked.
         function onRaiseRequested() { window.bringToFront() }
+        // Another chat opened: its draft comes back.
+        function onDraftRestored(text, cursor) { conversation.restoreDraft(text, cursor) }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or
         // the window manager marks the window urgent. Not while the window is in use.
         function onAttentionRequested(msec) {
@@ -257,7 +321,10 @@ ApplicationWindow {
         interval: window.screenshotDelay
         running: window.screenshotPath.length > 0
         onTriggered: {
-            if (window.screenshotFailedSend.length > 0) {
+            if (window.screenshotShortcuts) {
+                shortcutsSheet.open()
+                Qt.callLater(window.takeScreenshot)
+            } else if (window.screenshotFailedSend.length > 0) {
                 window.hub.sendText(window.screenshotFailedSend)
                 screenshotChecks.start()
             } else if (window.screenshotOpenPicture.length > 0) {

@@ -29,6 +29,7 @@ use crate::models::ModelSink;
 use crate::notify::{
     BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
 };
+use crate::shortcuts::{Recent, Shortcuts};
 use crate::startup::StartupView;
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
@@ -135,8 +136,18 @@ pub(crate) struct UiHub {
     /// The picture the viewer shows, while it is open.
     viewer: Option<ThumbnailKey>,
 
+    /// Chats in the order they were opened, for Ctrl+Tab.
+    recent: Recent,
+    /// A Ctrl+Tab walk is opening a chat: don't count it as opened.
+    walking: bool,
+    /// Each chat's unsent text and cursor (#41).
+    drafts: HashMap<ChatId, (String, i32)>,
+
     version: String,
     backend: String,
+    shortcut_ids: Vec<String>,
+    shortcut_labels: Vec<String>,
+    shortcut_keys: Vec<String>,
     server: String,
     startup_state: String,
     startup: StartupView,
@@ -227,7 +238,13 @@ impl UiHub {
             thumbnails: ThumbnailCache::default(),
             attachment_problems: HashMap::new(),
             viewer: None,
+            recent: Recent::default(),
+            walking: false,
+            drafts: HashMap::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            shortcut_ids: Shortcuts::default().ids(),
+            shortcut_labels: Shortcuts::default().labels(),
+            shortcut_keys: Shortcuts::default().keys(),
             backend: waiting.clone(),
             server: String::new(),
             startup_state: waiting.clone(),
@@ -279,6 +296,13 @@ impl UiHub {
         self.notifier = notifier;
     }
 
+    /// Uses these shortcuts (the defaults with the person's overrides), before QML loads.
+    pub(crate) fn set_shortcuts(&mut self, shortcuts: &Shortcuts) {
+        self.shortcut_ids = shortcuts.ids();
+        self.shortcut_labels = shortcuts.labels();
+        self.shortcut_keys = shortcuts.keys();
+    }
+
     /// Calls `save` whenever the person changes a notification setting.
     pub(crate) fn on_prefs_changed(&mut self, save: Box<dyn FnMut(Prefs)>) {
         self.save_prefs = save;
@@ -303,6 +327,11 @@ impl Notifier for NoNotifier {
 #[qobject(NoQmlElement, ConvertToCamelCase)]
 impl UiHub {
     qproperty!("version", Member = version, Constant);
+    // The shortcut registry (shortcuts.rs): ids, labels and keys, in the same order. Each
+    // keys entry joins an action's key sequences with ", "; "" when turned off.
+    qproperty!("shortcutIds", Member = shortcut_ids, Constant);
+    qproperty!("shortcutLabels", Member = shortcut_labels, Constant);
+    qproperty!("shortcutKeys", Member = shortcut_keys, Constant);
     qproperty!("backend", Member = backend, Notify = backend_changed);
     // "staging", "production", or "" when the backend talks to no servers.
     qproperty!("server", Member = server, Notify = server_changed);
@@ -545,6 +574,10 @@ impl UiHub {
     #[qsignal]
     fn tray_message(&mut self, title: String, body: String);
 
+    /// The open chat changed: show its saved draft, with the cursor at `cursor`.
+    #[qsignal]
+    fn draft_restored(&mut self, text: String, cursor: i32);
+
     /// A command failed. `request_id` matches the id the slot used.
     #[qsignal]
     fn error_occurred(&mut self, request_id: i64, message: String);
@@ -600,6 +633,10 @@ impl UiHub {
         if self.timeline.chat() == Some(&chat) {
             return;
         }
+        if !self.walking {
+            self.recent.opened(&chat);
+        }
+        let (draft, cursor) = self.drafts.get(&chat).cloned().unwrap_or_default();
         let group = self
             .chats
             .get(&chat)
@@ -611,6 +648,57 @@ impl UiHub {
         self.sync_header();
         self.sync_window();
         self.load_latest_of(chat);
+        self.draft_restored(draft, cursor);
+    }
+
+    /// Opens the chat `step` places down the list (up when negative), stopping at the ends;
+    /// the first chat when none is open (Alt+Up/Down).
+    #[qslot]
+    fn open_adjacent_chat(&mut self, step: i32) {
+        let order = self.chats.ids();
+        if let Some(chat) = crate::shortcuts::adjacent(&order, self.timeline.chat(), step) {
+            self.open_chat(chat.as_str().to_owned());
+        }
+    }
+
+    /// Ctrl+Tab: back to the chat opened before; presses in quick succession walk further
+    /// back. `forward` walks the other way (Ctrl+Shift+Tab).
+    #[qslot]
+    fn walk_recent_chats(&mut self, forward: bool) {
+        let ids = self.chats.ids();
+        self.recent.forget(|c| ids.contains(c));
+        if let Some(chat) = self.recent.walk(forward, Instant::now()) {
+            self.walking = true;
+            self.open_chat(chat.as_str().to_owned());
+            self.walking = false;
+        }
+    }
+
+    /// Closes the open chat (Esc, once nothing else is open over it).
+    #[qslot]
+    fn close_chat(&mut self) {
+        if self.timeline.chat().is_none() {
+            return;
+        }
+        let ops = self.timeline.open(None, false);
+        self.sink.messages(ops);
+        self.unseen = false;
+        self.sync_header();
+        self.sync_window();
+        self.draft_restored(String::new(), 0);
+    }
+
+    /// The composer's text and cursor changed: kept as the open chat's draft.
+    #[qslot]
+    fn set_draft(&mut self, text: String, cursor: i32) {
+        let Some(chat) = self.timeline.chat().cloned() else {
+            return;
+        };
+        if text.is_empty() {
+            self.drafts.remove(&chat);
+        } else {
+            self.drafts.insert(chat, (text, cursor));
+        }
     }
 
     /// QML reports whether the open chat's newest messages are on screen: the window is
@@ -2294,6 +2382,56 @@ mod tests {
         assert_eq!(rig.hub.connection, "catching_up");
         rig.hub.apply_events(vec![push(StartupState::Ready)]);
         assert_eq!(rig.hub.connection, "");
+        rig.finish();
+    }
+
+    #[test]
+    fn keyboard_chat_navigation_follows_the_list_and_recent_chats() {
+        let mut rig = Rig::demo();
+        let order = rig.hub.chats.ids();
+        assert!(order.len() >= 3);
+        let at = |i: usize| order.get(i).unwrap().as_str().to_owned();
+        // Alt+Down with nothing open opens the first chat, then walks down; Alt+Up back.
+        rig.hub.open_adjacent_chat(1);
+        assert_eq!(rig.hub.current_chat_id, at(0));
+        rig.hub.open_adjacent_chat(1);
+        rig.hub.open_adjacent_chat(1);
+        assert_eq!(rig.hub.current_chat_id, at(2));
+        rig.hub.open_adjacent_chat(-1);
+        assert_eq!(rig.hub.current_chat_id, at(1));
+        // Ctrl+Tab: back to the chat before (the third), and again further back.
+        rig.hub.walk_recent_chats(false);
+        assert_eq!(rig.hub.current_chat_id, at(2));
+        rig.hub.walk_recent_chats(false);
+        assert_eq!(rig.hub.current_chat_id, at(0), "a quick second press");
+        // Esc's last layer closes the chat.
+        rig.hub.close_chat();
+        assert_eq!(rig.hub.current_chat_id, "");
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn each_chat_keeps_its_draft() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.hub.set_draft("hola, llev".to_owned(), 7);
+        rig.hub.open_chat("chat-sofia".to_owned());
+        // QML clears the field on a switch; that's no draft for the new chat.
+        rig.hub.set_draft(String::new(), 0);
+        rig.hub.open_chat("chat-martin".to_owned());
+        assert_eq!(
+            rig.hub
+                .drafts
+                .get(&ChatId::try_from("chat-martin").unwrap()),
+            Some(&("hola, llev".to_owned(), 7))
+        );
+        assert!(
+            !rig.hub
+                .drafts
+                .contains_key(&ChatId::try_from("chat-sofia").unwrap())
+        );
+        rig.settle();
         rig.finish();
     }
 

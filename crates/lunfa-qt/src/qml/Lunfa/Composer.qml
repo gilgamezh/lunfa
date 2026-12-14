@@ -10,7 +10,15 @@ Rectangle {
     // function(text) -> bool, set by the parent (it calls the hub).
     property var send: function (text) { return false }
 
+    // The text or cursor changed: the hub keeps it as the chat's draft (#41).
+    signal draftEdited(string text, int cursor)
+
     function clear() { field.clear() }
+    // Shows a chat's saved draft.
+    function restore(text, cursor) {
+        field.text = text
+        field.cursorPosition = Math.max(0, Math.min(cursor, field.length))
+    }
     function focusField() { field.forceActiveFocus() }
 
     function submit() {
@@ -47,6 +55,8 @@ Rectangle {
             textFormat: TextArea.PlainText
             font.pixelSize: Theme.fontBody + 1
             selectByMouse: true
+            onTextChanged: composer.draftEdited(text, cursorPosition)
+            onCursorPositionChanged: composer.draftEdited(text, cursorPosition)
 
             Keys.onReturnPressed: (event) => {
                 if (event.modifiers & Qt.ShiftModifier) {

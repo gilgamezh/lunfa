@@ -528,3 +528,118 @@ fn the_furthest_recipient_sets_the_status() {
     assert_eq!(send_status(&[status(None)]), Some(MessageStatus::Sending));
     assert_eq!(send_status(&[status(Some(Delivery::Skipped(o)))]), None);
 }
+
+/// A `BodyRange`: a mention of `aci`, or a style (bold) when `aci` is `None`.
+fn body_range(start: u64, length: u64, aci: Option<[u8; 16]>) -> Vec<u8> {
+    let mut r = Vec::new();
+    number(&mut r, 1, start);
+    number(&mut r, 2, length);
+    match aci {
+        Some(aci) => field(&mut r, 3, &aci),
+        None => number(&mut r, 4, 1),
+    }
+    r
+}
+
+/// `StandardMessage` replying to (`target`, archive author `author`, quoted text), with
+/// body ranges on its text.
+fn reply(
+    text: &str,
+    ranges: &[Vec<u8>],
+    target: Option<u64>,
+    author: u64,
+    quoted: &str,
+    quoted_attachments: usize,
+) -> Vec<u8> {
+    let mut q = Vec::new();
+    if let Some(target) = target {
+        number(&mut q, 1, target);
+    }
+    number(&mut q, 2, author);
+    let mut qt = Vec::new();
+    field(&mut qt, 1, quoted.as_bytes());
+    field(&mut q, 3, &qt);
+    for _ in 0..quoted_attachments {
+        let mut a = Vec::new();
+        field(&mut a, 1, b"image/jpeg");
+        field(&mut q, 4, &a);
+    }
+    let mut t = Vec::new();
+    field(&mut t, 1, text.as_bytes());
+    for r in ranges {
+        field(&mut t, 2, r);
+    }
+    let mut m = Vec::new();
+    field(&mut m, 1, &q);
+    field(&mut m, 2, &t);
+    m
+}
+
+#[tokio::test]
+async fn replies_keep_their_quote_and_mentions() {
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]); // Self
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    recipient(&mut f, 3, 3, &group("Asado"));
+    chat(&mut f, 11, 3);
+    Item::outgoing(11, 1000, 4, standard("¿quién trae el carbón?", &[], &[])).write(&mut f);
+    // "￼ yo, y ￼ la carne": U+FFFC placeholders at UTF-16 offsets 0 and 7.
+    Item::incoming(
+        11,
+        2,
+        2000,
+        reply(
+            "\u{fffc} yo, y \u{fffc} la carne",
+            &[
+                body_range(7, 1, Some(ANA)),
+                body_range(0, 1, Some(ME)),
+                body_range(2, 2, None),
+            ],
+            Some(1000),
+            1,
+            "¿quién trae el carbón?",
+            0,
+        ),
+    )
+    .write(&mut f);
+    // The phone never found this one's target: no quote, the text stays.
+    Item::incoming(11, 2, 3000, reply("dale", &[], None, 2, "algo", 1)).write(&mut f);
+    // A quote of a photo, by Ana.
+    Item::outgoing(11, 4000, 4, reply("qué lindo", &[], Some(500), 2, "", 1)).write(&mut f);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let report = import(&archive(&f), me(), &db).await.unwrap();
+    assert_eq!(report.messages_inserted, 4);
+    let chats = db.chats().await.unwrap();
+    let asado = chat_of(&chats, "Asado");
+    let page = db.messages(&asado.id, None, 10).await.unwrap();
+    let [carbon, yo, dale, lindo] = page.messages.as_slice() else {
+        panic!("{:?}", page.messages.len());
+    };
+
+    let quote = yo.extras.quote.as_ref().unwrap();
+    assert_eq!(quote.message.as_ref(), Some(&carbon.id));
+    assert!(quote.from_me);
+    assert_eq!(quote.text, "¿quién trae el carbón?");
+    assert!(!quote.has_attachments);
+    let mentions: Vec<_> = yo
+        .extras
+        .mentions
+        .iter()
+        .map(|m| (m.start, m.length, m.is_me))
+        .collect();
+    // In order; the bold range is a style, not a mention.
+    assert_eq!(mentions, [(0, 1, true), (7, 1, false)]);
+    assert_eq!(yo.extras.mentions.get(1).unwrap().name, "Ana");
+
+    assert!(dale.extras.quote.is_none());
+    assert_eq!(dale.text, "dale");
+
+    let photo = lindo.extras.quote.as_ref().unwrap();
+    assert!(photo.message.is_none());
+    assert!(!photo.from_me);
+    assert_eq!(photo.sender_name.as_deref(), Some("Ana"));
+    assert!(photo.has_attachments);
+    db.close().await;
+}

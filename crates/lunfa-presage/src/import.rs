@@ -12,7 +12,8 @@
 //! What this first slice imports, and what it leaves out on purpose:
 //!
 //! - **Imported:** one-to-one chats, groups and Note to Self; text messages with their
-//!   attachments' descriptions; reactions; delivery status of our messages; read state.
+//!   attachments' descriptions; replies' quotes; @mentions; reactions; delivery status
+//!   of our messages; read state.
 //! - **Skipped, and counted:** disappearing messages (their timers are enforced in #38,
 //!   and a message must not outlive its timer), view-once media, stickers, chat updates,
 //!   deleted messages, payments, polls and the rest of `ChatItem.item`; SMS history;
@@ -26,9 +27,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lunfa_core::db::{
-    AppDb, DbError, NewAttachment, NewChat, NewExtras, NewMessage, RecipientId, Saved,
+    AppDb, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
+    RecipientId, Saved,
 };
-use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageStatus};
+use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
 use prost::Message as _;
 
@@ -100,6 +102,10 @@ pub(crate) async fn import(
     db: &AppDb,
 ) -> Result<ImportReport, ImportError> {
     let mut frames = FrameReader::new(compressed)?;
+    // Who "me" is, so quotes of our messages and mentions of us read back as ours.
+    if let Some(me) = recipient_id(me.into()) {
+        db.set_me(&me).await?;
+    }
     let mut importer = Importer {
         me,
         db,
@@ -237,10 +243,14 @@ impl Importer<'_> {
             ),
             _ => (item.date_sent, None, false),
         };
-        let body = message
-            .text
-            .map(|text| text.body)
-            .filter(|body| !body.trim().is_empty());
+        let (body, mentions) = match message.text {
+            Some(text) if !text.body.trim().is_empty() => {
+                let mentions = mentions(&text.body_ranges);
+                (Some(text.body), mentions)
+            }
+            _ => (None, Vec::new()),
+        };
+        let quote = message.quote.as_ref().and_then(|quote| self.quote(quote));
         let attachments: Vec<NewAttachment> =
             message.attachments.iter().filter_map(attachment).collect();
         if body.is_none() && attachments.is_empty() {
@@ -270,8 +280,11 @@ impl Importer<'_> {
                 body,
                 status,
                 attachments,
-                // Archive quotes, reactions and edits aren't imported yet: plain messages.
-                extras: NewExtras::default(),
+                extras: NewExtras {
+                    kind: MessageKind::Text,
+                    quote,
+                    mentions,
+                },
             })
             .await?;
         match saved {
@@ -305,6 +318,53 @@ impl Importer<'_> {
         }
         Ok(())
     }
+}
+
+impl Importer<'_> {
+    /// A reply's quote, as the live path saves it: only one that names the quoted
+    /// message's sent time (the archive leaves it out when the phone never found the
+    /// target). An author this importer doesn't know is left out, as a live quote
+    /// without one is.
+    fn quote(&self, quote: &proto::Quote) -> Option<NewQuote> {
+        let sent_at_ms = quote.target_sent_timestamp.filter(|ms| *ms > 0)?;
+        let author = match self.recipients.get(&quote.author_id) {
+            Some(Who::Me) => recipient_id(ServiceId::from(self.me)),
+            Some(Who::Person(id, _)) => recipient_id(*id),
+            _ => None,
+        };
+        Some(NewQuote {
+            author,
+            sent_at_ms,
+            text: quote
+                .text
+                .as_ref()
+                .map(|text| text.body.clone())
+                .unwrap_or_default(),
+            has_attachments: !quote.attachments.is_empty(),
+        })
+    }
+}
+
+/// The @mentions among a body's ranges (the rest are styles), in order. A mention
+/// whose ACI doesn't parse is dropped.
+fn mentions(ranges: &[proto::BodyRange]) -> Vec<NewMention> {
+    use proto::body_range::AssociatedValue;
+    let mut found: Vec<NewMention> = ranges
+        .iter()
+        .filter_map(|range| {
+            let Some(AssociatedValue::MentionAci(bytes)) = &range.associated_value else {
+                return None;
+            };
+            let aci = Aci::from_uuid_bytes(<[u8; 16]>::try_from(bytes.as_slice()).ok()?);
+            Some(NewMention {
+                start: range.start,
+                length: range.length,
+                recipient: recipient_id(aci.into())?,
+            })
+        })
+        .collect();
+    found.sort_by_key(|mention| mention.start);
+    found
 }
 
 /// The recipient id the app database uses for a person: the same text as their chat id.
@@ -635,6 +695,8 @@ mod proto {
 
     #[derive(Clone, PartialEq, prost::Message)]
     pub(super) struct StandardMessage {
+        #[prost(message, optional, tag = "1")]
+        pub(super) quote: Option<Quote>,
         #[prost(message, optional, tag = "2")]
         pub(super) text: Option<Text>,
         #[prost(message, repeated, tag = "3")]
@@ -647,6 +709,40 @@ mod proto {
     pub(super) struct Text {
         #[prost(string, tag = "1")]
         pub(super) body: String,
+        #[prost(message, repeated, tag = "2")]
+        pub(super) body_ranges: Vec<BodyRange>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Quote {
+        #[prost(uint64, optional, tag = "1")]
+        pub(super) target_sent_timestamp: Option<u64>,
+        #[prost(uint64, tag = "2")]
+        pub(super) author_id: u64,
+        #[prost(message, optional, tag = "3")]
+        pub(super) text: Option<Text>,
+        #[prost(message, repeated, tag = "4")]
+        pub(super) attachments: Vec<Opaque>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct BodyRange {
+        #[prost(uint32, tag = "1")]
+        pub(super) start: u32,
+        #[prost(uint32, tag = "2")]
+        pub(super) length: u32,
+        #[prost(oneof = "body_range::AssociatedValue", tags = "3, 4")]
+        pub(super) associated_value: Option<body_range::AssociatedValue>,
+    }
+
+    pub(super) mod body_range {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum AssociatedValue {
+            #[prost(bytes, tag = "3")]
+            MentionAci(Vec<u8>),
+            #[prost(int32, tag = "4")]
+            Style(i32),
+        }
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

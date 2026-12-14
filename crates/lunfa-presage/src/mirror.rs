@@ -12,7 +12,7 @@
 //! harmless, and a failure is logged, never shown: presage's store still has the data,
 //! and the next backfill copies what was missed.
 
-use lunfa_core::db::{AppDb, NewChat, NewMessage, RecipientId, Saved};
+use lunfa_core::db::{AppDb, NewChat, NewExtras, NewMessage, RecipientId, Saved};
 use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus, Update};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage_store_sqlite::SqliteStore;
@@ -95,8 +95,9 @@ pub(crate) async fn run(
                 }
                 saved
             }
-            // Connection state lives in the backend; nothing to keep.
-            Job::Update(Update::ConnectionState { .. }) => Ok(()),
+            // Connection state lives in the backend, and an import writes the app
+            // database itself: nothing to keep.
+            Job::Update(Update::ConnectionState { .. } | Update::HistoryImport { .. }) => Ok(()),
         };
         if let Err(err) = saved {
             tracing::warn!(error = %err, "could not save an update to the app database");
@@ -267,6 +268,12 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             body: Some(message.text.clone()).filter(|t| !t.is_empty()),
             status: message.status.filter(|_| message.from_me),
             attachments: Vec::new(),
+            // Quotes and mentions name people, not ids, in the UI's message: the receive
+            // wiring (#110) saves them from the text itself.
+            extras: NewExtras {
+                kind: message.extras.kind,
+                ..NewExtras::default()
+            },
         })
         .await
         .map_err(db_failed)?;
@@ -310,6 +317,7 @@ async fn save_text(
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: NewExtras::default(),
         })
         .await
         .map_err(db_failed)?;

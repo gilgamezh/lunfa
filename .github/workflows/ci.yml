@@ -76,14 +76,33 @@ jobs:
         # rust-toolchain.toml pins it; without this step rustup installs it lazily on the
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
-      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+      - id: qt1
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
           cache: true
+      - name: Retry Qt install, from download.qt.io
+        if: steps.qt1.outcome == 'failure'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+          # aqt picks a random mirror; the retry uses Qt's own server.
+          extra: --base https://download.qt.io/
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools1
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest,protoc
+      - name: Retry tool install
+        if: steps.tools1.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest,protoc
       - run: make fmt-check
@@ -139,7 +158,15 @@ jobs:
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
       - run: rustup toolchain install 1.95.0 --profile minimal
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools2
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: protoc # presage's Signal crates compile .proto files
+      - name: Retry tool install
+        if: steps.tools2.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc # presage's Signal crates compile .proto files
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -163,17 +190,39 @@ jobs:
         # rust-toolchain.toml pins it; without this step rustup installs it lazily on the
         # first rustc call, and a network hiccup there fails the whole job.
         run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
-      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+      - id: qt2
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
           # The macOS control style draws its spinner from a WebP image: without the
           # image-format plugins QML fails to load it. Bundles must ship them too.
           modules: qtimageformats
           cache: true
+      - name: Retry Qt install, from download.qt.io
+        if: steps.qt2.outcome == 'failure'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          # The macOS control style draws its spinner from a WebP image: without the
+          # image-format plugins QML fails to load it. Bundles must ship them too.
+          modules: qtimageformats
+          cache: true
+          # aqt picks a random mirror; the retry uses Qt's own server.
+          extra: --base https://download.qt.io/
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - id: tools3
+        # Retried once below: a mirror or download hiccup shouldn't fail CI.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: protoc # presage's Signal crates compile .proto files
+      - name: Retry tool install
+        if: steps.tools3.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc # presage's Signal crates compile .proto files
       - name: Point the dynamic linker at this Qt (macOS)

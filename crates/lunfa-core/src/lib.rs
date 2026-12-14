@@ -24,9 +24,10 @@ pub mod startup;
 pub mod storage;
 
 pub use api::{
-    API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, DEVICE_NAME_MAX_CHARS,
-    ErrorCode, Event, EventKind, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS, registry,
+    API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, ConnectionState,
+    DEVICE_NAME_MAX_CHARS, ErrorCode, Event, EventKind, LINK_TIMEOUT_DEFAULT_SECS,
+    LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX, StartupState, TEXT_MAX_CHARS,
+    registry,
 };
 pub use backend::{AttachmentBytes, Backend, BackendError, BackendErrorKind, MessagePage, Update};
 pub use chat::{

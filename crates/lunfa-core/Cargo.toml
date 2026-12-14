@@ -9,6 +9,12 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The passphrase fallback (src/passphrase.rs): AES-256-GCM wraps the database key. The
+# version libsignal already builds.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# The passphrase fallback: Argon2id turns the passphrase into the wrapping key. The
+# version libsignal already builds.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
 directories.workspace = true
 # New app database keys (src/db.rs). The same getrandom oo7 uses.
 getrandom = "0.3.4"

@@ -93,12 +93,16 @@ jobs:
       - id: qt1
         # Retried once below: a mirror or download hiccup shouldn't fail CI.
         continue-on-error: true
+        # A stalled mirror hangs aqt with no error: cut it off so the retry runs.
+        timeout-minutes: 10
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
           cache: true
       - name: Retry Qt install, from download.qt.io
         if: steps.qt1.outcome == 'failure'
+        # A stalled mirror hangs aqt with no error: cut it off so the retry runs.
+        timeout-minutes: 10
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
@@ -211,6 +215,8 @@ jobs:
       - id: qt2
         # Retried once below: a mirror or download hiccup shouldn't fail CI.
         continue-on-error: true
+        # A stalled mirror hangs aqt with no error: cut it off so the retry runs.
+        timeout-minutes: 10
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
@@ -220,6 +226,8 @@ jobs:
           cache: true
       - name: Retry Qt install, from download.qt.io
         if: steps.qt2.outcome == 'failure'
+        # A stalled mirror hangs aqt with no error: cut it off so the retry runs.
+        timeout-minutes: 10
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}

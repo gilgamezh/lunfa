@@ -2,13 +2,14 @@
 source: crates/lunfa-cli/tests/cli.rs
 expression: "run(&[\"commands\"], \"\")"
 ---
-ping                 -> pong           Check that the core is alive and answering.
-get_info             -> info           Ask for the core's version, protocol version and backend.
-get_startup_state    -> startup_state  Ask where startup is (keyring, database, connection, ...).
-list_accounts        -> accounts       List the Signal accounts Lunfa has linked.
-link_device          -> linked         Link to a Signal account as a secondary device (sends link_url first).
-list_chats           -> chats          List an account's chats, most recent activity first.
-load_messages        -> messages       Load a window of a chat's messages, oldest first (pass `before` to scroll up).
-send_text            -> message_sent   Send a text message; progress follows as message_updated.
-mark_read            -> marked_read    Mark a chat read up to a message; the new unread count follows as chat_updated.
-load_attachment      -> attachment_data Load an attachment's thumbnail or whole file, in memory (base64).
+ping                 -> pong             Check that the core is alive and answering.
+get_info             -> info             Ask for the core's version, protocol version and backend.
+get_startup_state    -> startup_state    Ask where startup is (keyring, database, connection, ...).
+get_connection_state -> connection_state Ask whether an account is offline, connecting, catching up or connected.
+list_accounts        -> accounts         List the Signal accounts Lunfa has linked.
+link_device          -> linked           Link to a Signal account as a secondary device (sends link_url first).
+list_chats           -> chats            List an account's chats, most recent activity first.
+load_messages        -> messages         Load a window of a chat's messages, oldest first (pass `before` to scroll up).
+send_text            -> message_sent     Send a text message; progress follows as message_updated.
+mark_read            -> marked_read      Mark a chat read up to a message; the new unread count follows as chat_updated.
+load_attachment      -> attachment_data  Load an attachment's thumbnail or whole file, in memory (base64).

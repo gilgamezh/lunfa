@@ -8,3 +8,8 @@ ChatDelegate 1.0 ChatDelegate.qml
 ConversationPane 1.0 ConversationPane.qml
 MessageDelegate 1.0 MessageDelegate.qml
 Composer 1.0 Composer.qml
+MessageMeta 1.0 MessageMeta.qml
+AttachmentAlbum 1.0 AttachmentAlbum.qml
+AttachmentRow 1.0 AttachmentRow.qml
+PictureViewer 1.0 PictureViewer.qml
+StartupScreen 1.0 StartupScreen.qml

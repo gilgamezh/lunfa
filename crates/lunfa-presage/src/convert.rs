@@ -14,13 +14,15 @@
 //! | A person, by PNI | `pni:<uuid>` |
 //! | A group | `group:<64 hex digits>`: the public group identifier |
 
-use lunfa_core::{ChatId, ChatKind, MessageId};
+use lunfa_core::{ChatId, ChatKind, MessageId, MessageKind};
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
+use presage::libsignal_service::utils::parse_aci_with_fallback;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+use presage::proto::body_range::AssociatedValue;
 use presage::proto::sync_message;
-use presage::proto::{DataMessage, GroupContextV2};
+use presage::proto::{BodyRange, DataMessage, GroupContextV2};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -162,6 +164,42 @@ pub(crate) struct Text {
     /// timestamp, which is also the key presage's store files the message under, so a
     /// message has the same id whether it arrives live or is read back from history.
     pub(crate) sent_at_ms: u64,
+    /// What kind of message (#32). For a sticker `body` is its emoji; for a group change
+    /// it is [`GROUP_UPDATED`].
+    pub(crate) kind: MessageKind,
+    /// The message it replies to.
+    pub(crate) quote: Option<RawQuote>,
+    /// The @mentions in `body`.
+    pub(crate) mentions: Vec<RawMention>,
+}
+
+/// What a group change says until group changes are decrypted (they need the group's
+/// secret params and a server round trip).
+pub(crate) const GROUP_UPDATED: &str = "The group was updated";
+
+/// A reply's quote, as the reply carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawQuote {
+    /// The quoted message's sent time: with `author`, its id.
+    pub(crate) sent_at_ms: u64,
+    /// Who wrote it, if the quote says.
+    pub(crate) author: Option<Aci>,
+    /// Whether we wrote it.
+    pub(crate) from_me: bool,
+    /// Its text as quoted.
+    pub(crate) text: String,
+    /// Whether it had attachments.
+    pub(crate) has_attachments: bool,
+}
+
+/// An @mention, by UTF-16 range (as Signal sends it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawMention {
+    pub(crate) start: u32,
+    pub(crate) length: u32,
+    pub(crate) who: Aci,
+    /// Whether it mentions us.
+    pub(crate) is_me: bool,
 }
 
 impl Text {
@@ -223,8 +261,10 @@ pub(crate) fn thread_of(
 /// It reads both what arrives and what presage's store keeps. The store keeps a text this
 /// device sent as a plain data message from us, addressed to `metadata.destination`.
 ///
-/// Reactions, deletions, edits, receipts, typing, calls, stories and messages with no
-/// text (only attachments or a sticker) give `None` for now.
+/// Texts, stickers, story replies and group changes are messages, with their quotes and
+/// mentions. Reactions, deletions, edits, receipts, typing, calls, stories and messages
+/// with only attachments give `None` for now: the first three change another message,
+/// which needs the app database (#32, slice 3).
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -237,7 +277,7 @@ pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
                 true if to == me => Chat::NoteToSelf,
                 true => Chat::Direct(to),
             };
-            from_data(data, direct, sender, sender == me, sent_at_ms)
+            from_data(data, direct, sender, me, sent_at_ms)
         }
         // Sync messages come only from this account's own devices; one from anyone else
         // is forged (faro's convert.rs notes GHSA-wjhx-4prr-c426), so it is dropped.
@@ -251,7 +291,7 @@ pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
                 Some(to) if to == me => Chat::NoteToSelf,
                 Some(to) => Chat::Direct(to),
             };
-            from_data(data, direct, me, true, sent_at_ms)
+            from_data(data, direct, me, me, sent_at_ms)
         }
         _ => None,
     }
@@ -261,21 +301,82 @@ fn from_data(
     data: &DataMessage,
     direct: Chat,
     author: ServiceId,
-    from_me: bool,
+    me: ServiceId,
     sent_at_ms: u64,
 ) -> Option<Text> {
     if data.reaction.is_some() || data.delete.is_some() {
         return None;
     }
-    let body = data.body.as_deref().filter(|body| !body.is_empty())?;
+    let body = data.body.as_deref().filter(|body| !body.is_empty());
+    let group_change = data
+        .group_v2
+        .as_ref()
+        .is_some_and(|group| group.group_change.as_ref().is_some_and(|c| !c.is_empty()));
+    let (kind, body) = if let Some(sticker) = &data.sticker {
+        (
+            MessageKind::Sticker,
+            sticker.emoji.clone().unwrap_or_default(),
+        )
+    } else if let Some(body) = body {
+        let kind = match data.story_context {
+            Some(_) => MessageKind::StoryReply,
+            None => MessageKind::Text,
+        };
+        (kind, body.to_owned())
+    } else if group_change {
+        (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned())
+    } else {
+        return None;
+    };
     let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
+    let quote = data.quote.as_ref().and_then(|quote| {
+        let author = quote.parse_author_aci();
+        Some(RawQuote {
+            sent_at_ms: quote.id?,
+            author,
+            from_me: author.is_some_and(|a| ServiceId::Aci(a) == me),
+            text: quote.text.clone().unwrap_or_default(),
+            has_attachments: !quote.attachments.is_empty(),
+        })
+    });
+    let mentions = match kind {
+        MessageKind::Text | MessageKind::StoryReply => mentions(&data.body_ranges, me),
+        _ => Vec::new(),
+    };
     Some(Text {
         chat,
         author,
-        from_me,
-        body: body.to_owned(),
+        from_me: author == me,
+        body,
         sent_at_ms,
+        kind,
+        quote,
+        mentions,
     })
+}
+
+/// The mentions among a message's body ranges (the rest are styles), in order.
+fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
+    let mut found: Vec<RawMention> = ranges
+        .iter()
+        .filter_map(|range| {
+            let who = match range.associated_value.as_ref()? {
+                AssociatedValue::MentionAci(text) => parse_aci_with_fallback(None, Some(text)),
+                AssociatedValue::MentionAciBinary(bytes) => {
+                    parse_aci_with_fallback(Some(bytes), None)
+                }
+                AssociatedValue::Style(_) => None,
+            }?;
+            Some(RawMention {
+                start: range.start?,
+                length: range.length?,
+                who,
+                is_me: ServiceId::Aci(who) == me,
+            })
+        })
+        .collect();
+    found.sort_by_key(|mention| mention.start);
+    found
 }
 
 fn master_key(group: Option<&GroupContextV2>) -> Option<GroupMasterKeyBytes> {
@@ -441,6 +542,102 @@ pub(crate) mod tests {
             "the id must not hold the key"
         );
         assert_eq!(parse_chat(&id), Some(Target::Group(group_identifier(key))));
+    }
+
+    #[test]
+    fn a_reply_carries_its_quote_and_knows_when_it_quotes_us() {
+        let mut reply = data("sí, dale", 20);
+        reply.quote = Some(presage::proto::data_message::Quote {
+            id: Some(10),
+            author_aci: Some(aci(ME).service_id_string()),
+            text: Some("¿vamos?".to_owned()),
+            ..Default::default()
+        });
+        let c = content(aci(THEM), ContentBody::DataMessage(reply));
+        let quote = text(&c, aci(ME)).unwrap().quote.unwrap();
+        assert_eq!(quote.sent_at_ms, 10);
+        assert_eq!(quote.author, Some(aci(ME)));
+        assert!(quote.from_me);
+        assert_eq!(quote.text, "¿vamos?");
+        assert!(!quote.has_attachments);
+    }
+
+    #[test]
+    fn mentions_are_read_from_body_ranges_in_order_and_styles_are_skipped() {
+        use presage::proto::body_range::Style;
+        let mut message = data("\u{FFFC} y \u{FFFC}, ¿vienen?", 30);
+        message.body_ranges = vec![
+            BodyRange {
+                start: Some(4),
+                length: Some(1),
+                associated_value: Some(AssociatedValue::MentionAciBinary(
+                    aci(ME).service_id_binary()[..16].to_vec(),
+                )),
+            },
+            BodyRange {
+                start: Some(0),
+                length: Some(1),
+                associated_value: Some(AssociatedValue::MentionAci(aci(THEM).service_id_string())),
+            },
+            BodyRange {
+                start: Some(0),
+                length: Some(3),
+                associated_value: Some(AssociatedValue::Style(Style::Bold.into())),
+            },
+        ];
+        let c = content(aci(THEM), ContentBody::DataMessage(message));
+        let mentions = text(&c, aci(ME)).unwrap().mentions;
+        assert_eq!(
+            mentions,
+            [
+                RawMention {
+                    start: 0,
+                    length: 1,
+                    who: aci(THEM),
+                    is_me: false
+                },
+                RawMention {
+                    start: 4,
+                    length: 1,
+                    who: aci(ME),
+                    is_me: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stickers_story_replies_and_group_changes_are_messages_of_their_kind() {
+        let mut sticker = data("", 40);
+        sticker.body = None;
+        sticker.sticker = Some(presage::proto::data_message::Sticker {
+            emoji: Some("😂".to_owned()),
+            ..Default::default()
+        });
+        let mut story_reply = data("¡qué lindo!", 41);
+        story_reply.story_context = Some(presage::proto::data_message::StoryContext::default());
+        let mut change = data("", 42);
+        change.body = None;
+        change.group_v2 = Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(2),
+            group_change: Some(vec![1, 2, 3]),
+        });
+        let kinds: Vec<_> = [sticker, story_reply, change]
+            .into_iter()
+            .map(|d| {
+                let t = text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+                (t.kind, t.body)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (MessageKind::Sticker, "😂".to_owned()),
+                (MessageKind::StoryReply, "¡qué lindo!".to_owned()),
+                (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned()),
+            ]
+        );
     }
 
     #[test]

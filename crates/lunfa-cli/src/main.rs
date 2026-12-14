@@ -472,7 +472,7 @@ fn commands(out: &mut impl Write, json: bool) -> Result<()> {
         for info in registry() {
             writeln!(
                 out,
-                "{:<20} -> {:<14} {}",
+                "{:<20} -> {:<16} {}",
                 info.name,
                 info.reply.name(),
                 info.summary

@@ -69,6 +69,7 @@ impl Backend for Recorder {
             sent_at_ms: 1,
             status: Some(MessageStatus::Sent),
             attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
         })
     }
 

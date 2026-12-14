@@ -5,6 +5,7 @@
 //! b6c0d91, with one change from research/qt-bridges-best-practices.md §5: the core runs
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
+mod attachments;
 mod chats;
 mod demo;
 mod desktop;
@@ -13,6 +14,7 @@ mod hub;
 mod models;
 mod notify;
 mod settings;
+mod startup;
 mod timeline;
 mod tray;
 
@@ -23,7 +25,9 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use lunfa_core::{ChatId, Core, Event, FakeBackend, SEND_ALLOW_LIST_ENV, SendAllowList, Server};
+use lunfa_core::{
+    ChatId, Core, Event, FakeBackend, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState,
+};
 use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
 use qtbridge::{QApp, QmlObject, include_bytes_qml};
@@ -63,6 +67,10 @@ struct Args {
     /// large window size (`make smoke`, #60).
     #[arg(long, value_name = "TEXT", requires_all = ["screenshot", "demo_fail_sends"], hide = true)]
     screenshot_failed_send: Option<String>,
+    /// With --screenshot: open this picture of the open chat in the viewer first
+    /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`make smoke`, #33).
+    #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_open_picture: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -84,6 +92,37 @@ struct Args {
     /// With the demo backend: every send fails, to see the error path.
     #[arg(long)]
     demo_fail_sends: bool,
+    /// With --screenshot: show this startup state instead of the core's, to look at the
+    /// startup screen and the connection line (`make smoke`).
+    #[arg(long, value_enum, requires = "screenshot", hide = true)]
+    preview_startup: Option<StartupPreview>,
+}
+
+/// The startup states `--preview-startup` can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum StartupPreview {
+    /// Waiting on the keyring: the startup screen.
+    Keyring,
+    /// Chats on screen, connecting: the connection line.
+    Connect,
+    /// An account's database didn't open: the startup screen with the failure.
+    Failed,
+}
+
+/// What `--preview-startup failed` shows. Made up, like the demo's chats.
+const PREVIEW_FAILURE: &str = "account demo: the app database did not open: the keyring \
+                               did not answer within 60 s";
+
+impl StartupPreview {
+    /// The state to show, how long it has run, and what failed.
+    fn state(self) -> (StartupState, u64, Option<String>) {
+        match self {
+            // Long enough for the keyring hint.
+            Self::Keyring => (StartupState::Keyring, 6_200, None),
+            Self::Connect => (StartupState::Connect, 0, None),
+            Self::Failed => (StartupState::Ready, 0, Some(PREVIEW_FAILURE.to_owned())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -200,7 +239,16 @@ fn run(args: &Args) -> Result<ExitCode> {
             let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;
             let dir = lunfa_core::storage::open_server_dir(&root, args.servers)?;
             let server = args.servers;
-            Core::spawn_with(send_allow_list(), move || PresageBackend::new(server, dir))
+            // Opens each account's app database with its key from the OS keyring, as
+            // lunfa-cli does (#29 slice 3). The startup screen shows each step.
+            let plan = lunfa_core::startup::StartupPlan {
+                server,
+                server_dir: dir.clone(),
+                store: lunfa_core::secrets::OsSecretStore::new(),
+            };
+            Core::spawn_with_startup(send_allow_list(), Some(plan), move || {
+                PresageBackend::new(server, dir)
+            })
         }
     }
     .context("could not start the core")?;
@@ -239,6 +287,10 @@ fn run(args: &Args) -> Result<ExitCode> {
         prefs,
     )));
     UiHub::attach_qobject(&hub);
+    if let Some(preview) = args.preview_startup {
+        let (state, elapsed_ms, failure) = preview.state();
+        hub.borrow_mut().preview_startup(state, elapsed_ms, failure);
+    }
     let handle = hub.borrow().get_thread_handle();
     let notifier = desktop_notifier(&hub);
     hub.borrow_mut().set_notifier(notifier);
@@ -270,6 +322,8 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotDelay", &delay);
     let send = args.screenshot_failed_send.as_deref().unwrap_or_default();
     app.set_initial_property("screenshotFailedSend", &QString::from(send));
+    let picture = args.screenshot_open_picture.as_deref().unwrap_or_default();
+    app.set_initial_property("screenshotOpenPicture", &QString::from(picture));
     // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
     let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
         Ok("light") => "light",

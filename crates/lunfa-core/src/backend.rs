@@ -103,6 +103,15 @@ pub struct MessagePage {
     pub has_more: bool,
 }
 
+/// A chat's messages from one message on, for [`Backend::messages_from`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerPage {
+    /// Oldest first; the first is the message asked for.
+    pub messages: Vec<Message>,
+    /// Whether newer messages exist after the last one here.
+    pub has_newer: bool,
+}
+
 /// Something that happened without a command asking: the core pushes it as an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
@@ -211,6 +220,27 @@ pub trait Backend {
         before: Option<&MessageId>,
         limit: u32,
     ) -> Result<MessagePage, BackendError>;
+
+    /// Up to `limit` messages of a chat, oldest first, starting with `from` itself and
+    /// going newer. The core builds `LoadMessages`' `after` and `around` windows from this
+    /// and [`Backend::messages`]. The core has already checked `limit`. The default
+    /// answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or `from` message.
+    async fn messages_from(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        from: &MessageId,
+        limit: u32,
+    ) -> Result<NewerPage, BackendError> {
+        let _ = (account, chat, from, limit);
+        Err(BackendError::unsupported(
+            "this backend can't load messages newer than a given one yet",
+        ))
+    }
 
     /// Sends a text message and returns it as stored. Later progress (delivered, read,
     /// failed) comes through [`Backend::next_update`]. The core has already checked the

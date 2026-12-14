@@ -16,7 +16,7 @@
 //! - **Nothing is logged.** Bodies, names, attachment pointers and recipient ids stay out
 //!   of logs and `Debug` output.
 //!
-//! Reading back (the chat list and timeline) is the read half of #30.
+//! Reading back (the chat list and timeline) is in `read.rs`.
 
 use std::fmt;
 
@@ -501,7 +501,7 @@ fn status_advances(old: Option<MessageStatus>, new: MessageStatus) -> bool {
     }
 }
 
-fn kind_str(kind: ChatKind) -> &'static str {
+pub(super) fn kind_str(kind: ChatKind) -> &'static str {
     match kind {
         ChatKind::Direct => "direct",
         ChatKind::Group => "group",
@@ -519,7 +519,7 @@ fn status_str(status: MessageStatus) -> &'static str {
     }
 }
 
-fn status_from_str(value: &str) -> Option<MessageStatus> {
+pub(super) fn status_from_str(value: &str) -> Option<MessageStatus> {
     [
         MessageStatus::Sending,
         MessageStatus::Sent,
@@ -531,7 +531,7 @@ fn status_from_str(value: &str) -> Option<MessageStatus> {
     .find(|status| status_str(*status) == value)
 }
 
-fn attachment_state_str(state: AttachmentState) -> &'static str {
+pub(super) fn attachment_state_str(state: AttachmentState) -> &'static str {
     match state {
         AttachmentState::NotDownloaded => "not_downloaded",
         AttachmentState::Downloading => "downloading",

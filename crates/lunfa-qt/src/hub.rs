@@ -43,6 +43,8 @@ enum Pending {
     ListChats,
     /// The shown account's connection state.
     ConnectionState,
+    /// Show log.
+    Log,
     /// The newest messages of a chat.
     LoadLatest(ChatId),
     /// A page above the oldest loaded message.
@@ -85,6 +87,9 @@ fn send_failure_text(code: ErrorCode, message: String) -> String {
         _ => message,
     }
 }
+
+/// How many log lines Show log asks for.
+const LOG_LINES_SHOWN: u32 = 200;
 
 /// How long a notification draws attention to the window, as Telegram Desktop does it
 /// (`window/notifications_manager.cpp`): until the window is activated, except on macOS,
@@ -186,6 +191,7 @@ pub(crate) struct UiHub {
     startup_blocking: bool,
     startup_failed: bool,
     startup_error_step: i32,
+    startup_log: String,
     connection: String,
     accounts: String,
     last_ping: String,
@@ -301,6 +307,7 @@ impl UiHub {
             startup_blocking: true,
             startup_failed: false,
             startup_error_step: -1,
+            startup_log: String::new(),
             connection: String::new(),
             accounts: waiting,
             last_ping: String::from("never"),
@@ -458,7 +465,13 @@ impl UiHub {
         Member = startup_error_step,
         Notify = startup_changed
     );
-    // "", "offline", "connecting" or "catching_up": the line in the chat list's header.
+    // This run's newest log lines, once Show log asked for them; "" before.
+    qproperty!(
+        "startupLog",
+        Member = startup_log,
+        Notify = startup_log_changed
+    );
+    // "", "offline", "connecting", "catching_up" or "failed": the line in the chat list's header.
     qproperty!(
         "connection",
         Member = connection,
@@ -632,6 +645,8 @@ impl UiHub {
     #[qsignal]
     fn startup_changed(&mut self);
     #[qsignal]
+    fn startup_log_changed(&mut self);
+    #[qsignal]
     fn connection_changed(&mut self);
     #[qsignal]
     fn history_changed(&mut self);
@@ -736,6 +751,27 @@ impl UiHub {
         if self.startup.tick(Instant::now()) {
             self.sync_startup();
         }
+    }
+
+    /// Runs the startup step that failed again.
+    #[qslot]
+    fn retry_startup(&mut self) {
+        if !self.startup.failed() {
+            return;
+        }
+        let request_id = self.request_id();
+        self.submit(Command::RetryStartup { request_id });
+    }
+
+    /// Asks for this run's newest log lines; they arrive as `startupLog`.
+    #[qslot]
+    fn show_log(&mut self) {
+        let request_id = self.request_id();
+        self.pending.insert(request_id, Pending::Log);
+        self.submit(Command::GetLog {
+            request_id,
+            limit: LOG_LINES_SHOWN,
+        });
     }
 
     /// The person carries on without the accounts that failed to open.
@@ -1282,8 +1318,17 @@ impl UiHub {
                     self.sync_startup();
                 }
             }
-            // Nothing asks for the log yet: Show log is the startup screen's (#29).
-            Event::Log { .. } => {}
+            // Show log, on the startup screen.
+            Event::Log { request_id, lines } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Log)) {
+                    let text = if lines.is_empty() {
+                        String::from("This run has logged nothing yet.")
+                    } else {
+                        lines.join("\n")
+                    };
+                    update!(self.startup_log = text, startup_log_changed);
+                }
+            }
             // The history banner, for the account on screen.
             Event::HistoryImport { account, progress } => {
                 if self.account.as_ref() != Some(&account) {
@@ -1301,7 +1346,12 @@ impl UiHub {
                     self.pending.remove(&request_id);
                 }
             }
-            Event::StartupState { state, .. } => {
+            Event::StartupState {
+                state,
+                elapsed_ms,
+                failure,
+                ..
+            } => {
                 if state == StartupState::Ready {
                     self.notifications.queue_drained();
                 }
@@ -1309,8 +1359,14 @@ impl UiHub {
                     self.startup_state = state.as_str().to_owned(),
                     startup_state_changed
                 );
-                // TODO(#29 slice 2): the core's `elapsed_ms` and `failure`.
-                if self.startup.enter(state, 0, None, Instant::now()) {
+                let failure = failure.map(|f| match f.account {
+                    Some(account) => format!("Account {account}: {}", f.reason),
+                    None => f.reason,
+                });
+                if self
+                    .startup
+                    .enter(state, elapsed_ms, failure, Instant::now())
+                {
                     self.sync_startup();
                 }
             }
@@ -2049,11 +2105,18 @@ impl UiHub {
         error: Option<(StartupState, String)>,
     ) {
         let now = Instant::now();
-        if let Some((during, error)) = error {
-            self.startup.freeze_at(during, 0, None, now);
-            self.startup.fail(error);
+        match error {
+            // An account that didn't open during an earlier step: marked there, and
+            // startup went on.
+            Some((during, error)) if during != state => {
+                self.startup.freeze_at(during, 0, None, now);
+                self.startup.fail(error);
+                self.startup.freeze_at(state, elapsed_ms, None, now);
+            }
+            // The step under way failed: startup stopped there, waiting for Retry.
+            Some((_, error)) => self.startup.freeze_at(state, elapsed_ms, Some(error), now),
+            None => self.startup.freeze_at(state, elapsed_ms, None, now),
         }
-        self.startup.freeze_at(state, elapsed_ms, None, now);
         self.sync_startup();
     }
 
@@ -2089,6 +2152,8 @@ impl UiHub {
         }
         use crate::startup::connection;
         let shown = match self.account_connection {
+            // Startup stopped on a failed step: Retry, whatever the socket says.
+            _ if self.startup.connection() == connection::FAILED => connection::FAILED,
             Some(ConnectionState::Offline) => connection::OFFLINE,
             Some(ConnectionState::Connecting) => connection::CONNECTING,
             Some(ConnectionState::CatchingUp) => connection::CATCHING_UP,
@@ -2887,8 +2952,8 @@ mod tests {
         let mut rig = rig(FakeBackend::demo_static, None);
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
-            state: StartupState::Keyring,
             account: None,
+            state: StartupState::Keyring,
             elapsed_ms: 0,
             failure: None,
         }]);
@@ -2906,8 +2971,8 @@ mod tests {
             },
             Event::StartupState {
                 request_id: None,
-                state: StartupState::Ready,
                 account: None,
+                state: StartupState::Ready,
                 elapsed_ms: 0,
                 failure: None,
             },
@@ -2938,13 +3003,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_shows_its_reason_and_show_log_asks_the_core() {
+        let mut rig = rig(FakeBackend::demo_static, None);
+        let connect = |failure| Event::StartupState {
+            request_id: None,
+            account: None,
+            state: StartupState::Connect,
+            elapsed_ms: 12_000,
+            failure,
+        };
+        rig.hub.apply_events(vec![connect(None)]);
+        assert!(!rig.hub.startup_blocking);
+        rig.hub
+            .apply_events(vec![connect(Some(lunfa_core::api::StartupFailure {
+                code: ErrorCode::Backend,
+                account: Some(Rig::account()),
+                reason: "no network".into(),
+            }))]);
+        assert!(rig.hub.startup_failed);
+        assert!(!rig.hub.startup_blocking, "the chats stay on screen");
+        assert_eq!(rig.hub.connection, "failed");
+        assert_eq!(
+            rig.hub.startup_errors,
+            [format!("Account {}: no network", Rig::account())]
+        );
+        assert_eq!(rig.hub.startup_step_ms[3], 12_000);
+        // Retry: the step starts over, with no failure.
+        rig.hub.apply_events(vec![connect(None)]);
+        assert!(!rig.hub.startup_failed);
+        assert!(rig.hub.startup_errors.is_empty());
+        // Show log: the core answers with this run's lines (none kept in tests).
+        rig.hub.show_log();
+        rig.settle();
+        assert!(!rig.hub.startup_log.is_empty());
+        rig.finish();
+    }
+
+    #[test]
     fn connecting_shows_in_the_header_until_ready() {
         // Nothing applied yet: the core's own startup events wait in the queue.
         let mut rig = rig(FakeBackend::demo_static, None);
         let push = |state| Event::StartupState {
             request_id: None,
-            state,
             account: None,
+            state,
             elapsed_ms: 0,
             failure: None,
         };
@@ -3232,8 +3334,8 @@ mod tests {
         // startup screen instead (startup_steps_and_failures_reach_the_startup_screen).
         rig.hub.apply_events(vec![Event::StartupState {
             request_id: None,
-            state: StartupState::Ready,
             account: None,
+            state: StartupState::Ready,
             elapsed_ms: 0,
             failure: None,
         }]);

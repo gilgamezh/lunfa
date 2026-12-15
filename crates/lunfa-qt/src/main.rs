@@ -161,15 +161,28 @@ impl HistoryPreview {
 enum StartupPreview {
     /// Waiting on the keyring: the startup screen.
     Keyring,
+    /// The keyring didn't answer: startup stopped, with Retry and Show log.
+    KeyringFailed,
     /// Chats on screen, connecting: the connection line.
     Connect,
     /// An account's database didn't open: the startup screen with the failure.
     Failed,
+    /// Connecting failed: the chats stay, and the header offers Retry.
+    ConnectFailed,
 }
 
 /// What `--preview-startup failed` shows. Made up, like the demo's chats.
 const PREVIEW_FAILURE: &str = "account demo: the app database did not open: the keyring \
                                did not answer within 60 s";
+
+/// What `--preview-startup connect-failed` shows. Made up too.
+const PREVIEW_CONNECT_FAILURE: &str = "could not reach Signal's servers: no network. Check the \
+                                       connection, then retry.";
+
+/// What `--preview-startup keyring-failed` shows. Made up too.
+const PREVIEW_KEYRING_FAILURE: &str = "the keyring did not answer within 60 s. If KeePassXC \
+                                       is open, check that a group is exposed to Secret \
+                                       Service, then retry.";
 
 impl StartupPreview {
     /// The state to show, how long it has run, and what failed during which step.
@@ -177,12 +190,22 @@ impl StartupPreview {
         match self {
             // Long enough for the keyring hint.
             Self::Keyring => (StartupState::Keyring, 6_200, None),
+            Self::KeyringFailed => (
+                StartupState::Keyring,
+                60_000,
+                Some((StartupState::Keyring, PREVIEW_KEYRING_FAILURE.to_owned())),
+            ),
             Self::Connect => (StartupState::Connect, 0, None),
             // The core reports a key that didn't come during the keyring step.
             Self::Failed => (
                 StartupState::Ready,
                 0,
                 Some((StartupState::Keyring, PREVIEW_FAILURE.to_owned())),
+            ),
+            Self::ConnectFailed => (
+                StartupState::Connect,
+                12_400,
+                Some((StartupState::Connect, PREVIEW_CONNECT_FAILURE.to_owned())),
             ),
         }
     }
@@ -239,6 +262,7 @@ fn main() -> ExitCode {
 /// whatever `LUNFA_LOG` says: some log message text below that
 /// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -248,12 +272,15 @@ fn init_logging() {
         .with(tracing_subscriber::filter::filter_fn(
             lunfa_core::logging::may_log,
         ))
-        .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                .with_filter(filter),
         )
+        // For Show log (`get_log`): this run's lines at info and above, whatever LUNFA_LOG
+        // says. Kept in memory only.
+        .with(lunfa_core::logging::memory_layer())
         .init();
 }
 

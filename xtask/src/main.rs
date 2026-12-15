@@ -411,8 +411,10 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("shortcuts", DEMO_SMOKE_CHAT, "1500", &["--screenshot-shortcuts"]),
     // The startup screen and the connection line, each held in one state (#29).
     ("startup-connect", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "connect"]),
+    ("startup-connect-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "connect-failed"]),
     ("startup-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "failed"]),
     ("startup-keyring", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring"]),
+    ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
     // One picture in the viewer: the app fails unless the whole picture shows (#33).
     ("viewer", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-open-picture", DEMO_PICTURE]),
 ];

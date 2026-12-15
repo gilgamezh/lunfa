@@ -14,6 +14,7 @@ mod history;
 mod hub;
 mod models;
 mod notify;
+mod save;
 mod settings;
 mod shortcuts;
 mod startup;

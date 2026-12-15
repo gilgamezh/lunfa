@@ -1,8 +1,10 @@
 // QML draws, Rust thinks: everything shown here comes from `hub`, `chats` and `messages`
 // (crates/lunfa-qt/src/hub.rs, models.rs), and every action calls a hub slot that sends a
 // core Command. Only this file talks to the hub; the panes get plain properties.
+import QtCore
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Dialogs
 import Qt.labs.platform as Platform
 
 ApplicationWindow {
@@ -157,6 +159,7 @@ ApplicationWindow {
             problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
             onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
+            onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
             onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
             onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
         }
@@ -181,6 +184,35 @@ ApplicationWindow {
             placeholder: window.hub.viewerColor
             onCloseRequested: window.hub.closeViewer()
             onOpenChanged: if (open) forceActiveFocus()
+            onSaveRequested: {
+                const keys = window.hub.viewerKeys()
+                if (keys.length === 2)
+                    saveDialog.ask(keys[0], keys[1])
+            }
+        }
+
+        // Save as… (#33): asks where, starting in Downloads with the attachment's own
+        // name, then the hub fetches the whole file and writes it there.
+        FileDialog {
+            id: saveDialog
+            property string messageKey: ""
+            property string attachmentKey: ""
+            title: qsTr("Save as")
+            fileMode: FileDialog.SaveFile
+
+            function ask(messageKey, attachmentKey) {
+                const name = window.hub.attachmentSaveName(messageKey, attachmentKey)
+                if (name.length === 0)
+                    return
+                saveDialog.messageKey = messageKey
+                saveDialog.attachmentKey = attachmentKey
+                saveDialog.currentFolder = StandardPaths.writableLocation(StandardPaths.DownloadLocation)
+                saveDialog.selectedFile = saveDialog.currentFolder + "/" + encodeURIComponent(name)
+                saveDialog.open()
+            }
+
+            onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
+                                                  saveDialog.selectedFile.toString())
         }
 
         SettingsScreen {
@@ -297,6 +329,8 @@ ApplicationWindow {
         target: window.hub
         // The conversation pane shows it above the composer, never over a message (#60).
         function onErrorOccurred(requestId, message) { conversation.showError(message) }
+        // A save worked, for one.
+        function onNotice(message) { conversation.showNotice(message) }
         // A thumbnail arrived or failed: the tile showing it takes it.
         function onAttachmentLoaded(message, attachment, url, problem) {
             conversation.attachmentLoaded(message, attachment, url, problem)

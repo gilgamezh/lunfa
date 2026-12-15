@@ -972,6 +972,38 @@ impl Backend for FakeBackend {
         Ok(edited)
     }
 
+    async fn set_draft(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.summary.draft = text.filter(|text| !text.is_empty()).map(str::to_owned);
+        Ok(())
+    }
+
+    async fn set_scroll_anchor(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.summary.scroll_anchor = anchor.map(|(message, offset)| (message.clone(), offset));
+        Ok(())
+    }
+
     async fn mark_read(
         &self,
         account: &AccountId,
@@ -1174,6 +1206,9 @@ fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         last_message_preview: None,
         last_activity_ms: 0,
         unread_count: 0,
+        muted_until_ms: None,
+        draft: None,
+        scroll_anchor: None,
     }
 }
 
@@ -1293,7 +1328,11 @@ fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .build();
     let futbol = ChatBuilder::new(
         account,
-        summary("two-futbol", ChatKind::Group, "Fútbol de los sábados"),
+        // Muted for good, so the UI has a muted chat to draw (#70).
+        ChatSummary {
+            muted_until_ms: Some(crate::chat::MUTED_FOREVER_MS),
+            ..summary("two-futbol", ChatKind::Group, "Fútbol de los sábados")
+        },
         &["Lucas", "Tomi", "Nacho"],
     )
     .say(Some("Nacho"), "Cancha reservada para las 10", ago(60 * 5))

@@ -278,6 +278,9 @@ pub(crate) mod tests {
             last_message_preview: Some(format!("last in {title}")),
             last_activity_ms: activity,
             unread_count: 0,
+            muted_until_ms: None,
+            draft: None,
+            scroll_anchor: None,
         }
     }
 

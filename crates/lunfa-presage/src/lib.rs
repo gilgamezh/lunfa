@@ -1291,7 +1291,8 @@ mod tests {
         let (_root, b) = backend(Server::Staging);
         let path = b.store_path(&slot(1).unwrap());
         block_on(async {
-            drop(PresageBackend::open_store(&path).await.unwrap());
+            let store = PresageBackend::open_store(&path).await.unwrap();
+            presage::store::Store::close(&store).await.unwrap();
             assert!(path.exists());
             assert_eq!(b.accounts().await.unwrap(), Vec::new());
         });

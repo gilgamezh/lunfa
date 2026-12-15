@@ -503,7 +503,7 @@ mod tests {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use lunfa_core::{ChatId, MessageExtras, MessageId};
     use presage::libsignal_service::content::ContentBody;
-    use presage::store::{ContentsStore as _, Thread};
+    use presage::store::{ContentsStore as _, Store as _, Thread};
 
     use super::*;
     use crate::PresageBackend;
@@ -531,6 +531,18 @@ mod tests {
             store,
             marks,
             db,
+        }
+    }
+
+    impl Fixture {
+        /// Closes every pool and waits for its connections. A test must end with this: a
+        /// connection dropped unclosed is closed on sqlx's worker thread, and if the test
+        /// process exits meanwhile, SQLCipher's close races the exit cleanup and the run
+        /// dies with SIGSEGV after the test passed (seen on CI, 14/12/2026).
+        async fn close(self) {
+            self.db.close().await;
+            self.store.close().await.unwrap();
+            self.marks.close().await;
         }
     }
 
@@ -594,7 +606,7 @@ mod tests {
             .unwrap();
         assert_eq!(newer.inserted, 3);
         assert_eq!(all(&f.db).await.len(), 453);
-        f.db.close().await;
+        f.close().await;
     }
 
     #[tokio::test]
@@ -624,7 +636,7 @@ mod tests {
             .unwrap();
         assert_eq!(done.inserted, 250);
         assert_eq!(all(&f.db).await.len(), 450);
-        f.db.close().await;
+        f.close().await;
     }
 
     #[tokio::test]
@@ -679,7 +691,7 @@ mod tests {
         assert_eq!(row.unread_count, 1);
         chat(&f.db, &f.marks, &row).await.unwrap();
         assert_eq!(f.db.chats().await.unwrap().remove(0).unread_count, 0);
-        f.db.close().await;
+        f.close().await;
     }
 
     #[test]
@@ -784,5 +796,6 @@ mod tests {
         assert!(deleted.extras.deleted && deleted.text.is_empty());
         assert!(deleted.extras.reactions.is_empty());
         assert_eq!(deleted.chat, them_chat());
+        f.close().await;
     }
 }

@@ -13,16 +13,6 @@ Rectangle {
     property string server: ""
     property bool demo: false
     property string emptyText: ""
-    property bool notificationsEnabled: true
-    // What notifications say: "name_and_message", "name_only" or "nothing".
-    property string notificationPrivacy: "name_and_message"
-    property bool drawAttention: false
-    property bool notificationSound: false
-    // The desktop's notifications can play a sound Lunfa asks for: only then is the
-    // switch offered.
-    property bool soundAvailable: false
-    // What the tray badge counts: "messages" or "chats".
-    property string badgeCount: "messages"
     // The history import banner (HistoryBanner.qml).
     property string historyKind: ""
     property string historyText: ""
@@ -75,11 +65,8 @@ Rectangle {
     }
 
     signal chatActivated(string chatId)
-    signal notificationsEnabledPicked(bool enabled)
-    signal notificationPrivacyPicked(string level)
-    signal drawAttentionPicked(bool enabled)
-    signal notificationSoundPicked(bool enabled)
-    signal badgeCountPicked(string count)
+    // ⋮ → Settings.
+    signal settingsRequested()
 
     color: Theme.sidebar
 
@@ -148,109 +135,9 @@ Rectangle {
                 x: menuButton.width - width
                 y: menuButton.height
 
-                // Signal Desktop's notification settings, in Telegram Desktop's words.
-                // Each item shows the hub's value: a click asks the hub, which owns it.
-                Menu {
-                    title: qsTr("Notifications")
-                    // As wide as the widest item: the style's fixed width cuts labels
-                    // off with wider fonts ("Draw attention to the wind…").
-                    width: {
-                        let widest = 0
-                        for (let i = 0; i < count; ++i) {
-                            const item = itemAt(i)
-                            if (item)
-                                widest = Math.max(widest, item.implicitWidth)
-                        }
-                        return Math.max(implicitWidth, widest + leftPadding + rightPadding)
-                    }
-
-                    MenuItem {
-                        text: qsTr("Desktop notifications")
-                        checkable: true
-                        checked: pane.notificationsEnabled
-                        onTriggered: {
-                            pane.notificationsEnabledPicked(checked)
-                            checked = Qt.binding(() => pane.notificationsEnabled)
-                        }
-                    }
-
-                    MenuSeparator {}
-
-                    // One of three, like radio buttons. A click on the checked one would
-                    // uncheck it, so every click puts the binding back: the hub's level
-                    // stays checked, whatever was clicked.
-                    Repeater {
-                        model: [
-                            { level: "name_and_message", label: qsTr("Name and message") },
-                            { level: "name_only", label: qsTr("Name only") },
-                            { level: "nothing", label: qsTr("No name or message") }
-                        ]
-                        delegate: MenuItem {
-                            required property var modelData
-                            text: modelData.label
-                            enabled: pane.notificationsEnabled
-                            checkable: true
-                            checked: pane.notificationPrivacy === modelData.level
-                            onTriggered: {
-                                pane.notificationPrivacyPicked(modelData.level)
-                                checked = Qt.binding(() => pane.notificationPrivacy === modelData.level)
-                            }
-                        }
-                    }
-
-                    MenuSeparator {}
-
-                    MenuItem {
-                        // Signal Desktop's "Play notification sounds": the desktop's
-                        // own message sound.
-                        text: qsTr("Play a sound")
-                        enabled: pane.notificationsEnabled
-                        visible: pane.soundAvailable
-                        height: visible ? implicitHeight : 0
-                        checkable: true
-                        checked: pane.notificationSound
-                        onTriggered: {
-                            pane.notificationSoundPicked(checked)
-                            checked = Qt.binding(() => pane.notificationSound)
-                        }
-                    }
-
-                    MenuItem {
-                        text: qsTr("Draw attention to the window")
-                        // Independent of notifications: with them off, the taskbar
-                        // still flashes for a new message.
-                        checkable: true
-                        checked: pane.drawAttention
-                        onTriggered: {
-                            pane.drawAttentionPicked(checked)
-                            checked = Qt.binding(() => pane.drawAttention)
-                        }
-                    }
-
-                    MenuSeparator {}
-
-                    // What the tray badge counts (Signal Desktop's "Badge count").
-                    MenuItem {
-                        text: qsTr("Badge counts")
-                        enabled: false
-                    }
-
-                    Repeater {
-                        model: [
-                            { count: "messages", label: qsTr("Unread messages") },
-                            { count: "chats", label: qsTr("Unread chats") }
-                        ]
-                        delegate: MenuItem {
-                            required property var modelData
-                            text: modelData.label
-                            checkable: true
-                            checked: pane.badgeCount === modelData.count
-                            onTriggered: {
-                                pane.badgeCountPicked(modelData.count)
-                                checked = Qt.binding(() => pane.badgeCount === modelData.count)
-                            }
-                        }
-                    }
+                MenuItem {
+                    text: qsTr("Settings")
+                    onTriggered: pane.settingsRequested()
                 }
             }
         }

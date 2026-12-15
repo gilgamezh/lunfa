@@ -31,7 +31,8 @@ use crate::models::ModelSink;
 use crate::notify::{
     BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
 };
-use crate::shortcuts::{Recent, Shortcuts};
+use crate::settings::Change;
+use crate::shortcuts::{Pressed, Recent, Shortcuts};
 use crate::startup::StartupView;
 use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 
@@ -139,7 +140,9 @@ pub(crate) struct UiHub {
     tray_group: Option<Group>,
     /// Called with the new notification settings when the person changes them, to save
     /// them.
-    save_prefs: Box<dyn FnMut(Prefs)>,
+    save_settings: Box<dyn FnMut(Change)>,
+    /// The shortcuts in use, the person's changes included.
+    shortcuts: Shortcuts,
     /// Thumbnails loaded so far, as `data:` URLs (memory only).
     thumbnails: ThumbnailCache,
     /// Thumbnails that could not be loaded, and why. A retry clears the entry.
@@ -165,6 +168,8 @@ pub(crate) struct UiHub {
     shortcut_ids: Vec<String>,
     shortcut_labels: Vec<String>,
     shortcut_keys: Vec<String>,
+    shortcut_defaults: Vec<String>,
+    shortcut_note: String,
     server: String,
     startup_state: String,
     startup: StartupView,
@@ -264,7 +269,8 @@ impl UiHub {
             notifications: Notifications::new(prefs),
             notifier: Box::new(NoNotifier),
             tray_group: None,
-            save_prefs: Box::new(|_| {}),
+            save_settings: Box::new(|_| {}),
+            shortcuts: Shortcuts::default(),
             thumbnails: ThumbnailCache::default(),
             attachment_problems: HashMap::new(),
             viewer: None,
@@ -278,6 +284,8 @@ impl UiHub {
             shortcut_ids: Shortcuts::default().ids(),
             shortcut_labels: Shortcuts::default().labels(),
             shortcut_keys: Shortcuts::default().keys(),
+            shortcut_defaults: Shortcuts::default_keys(),
+            shortcut_note: String::new(),
             backend: waiting.clone(),
             server: String::new(),
             startup_state: waiting.clone(),
@@ -341,11 +349,32 @@ impl UiHub {
         self.shortcut_ids = shortcuts.ids();
         self.shortcut_labels = shortcuts.labels();
         self.shortcut_keys = shortcuts.keys();
+        self.shortcuts = shortcuts.clone();
     }
 
-    /// Calls `save` whenever the person changes a notification setting.
-    pub(crate) fn on_prefs_changed(&mut self, save: Box<dyn FnMut(Prefs)>) {
-        self.save_prefs = save;
+    /// Calls `save` whenever the person changes a setting.
+    pub(crate) fn on_settings_changed(&mut self, save: Box<dyn FnMut(Change)>) {
+        self.save_settings = save;
+    }
+
+    /// The shortcuts changed: tells QML, which rebinds them, and saves them.
+    fn shortcuts_edited(&mut self, note: String) {
+        self.shortcut_keys = self.shortcuts.keys();
+        self.shortcut_note = note;
+        self.shortcuts_changed();
+        (self.save_settings)(Change::Shortcuts(self.shortcuts.overrides()));
+    }
+
+    /// What the settings screen says after a change took keys from other actions.
+    fn moved_note(keys: &str, moved: &[&str]) -> String {
+        match moved {
+            [] => String::new(),
+            [one] => format!("{keys} was also “{one}”; it's no longer."),
+            _ => format!(
+                "{keys} was also used by {} other actions; it's no longer.",
+                moved.len()
+            ),
+        }
     }
 }
 
@@ -371,7 +400,21 @@ impl UiHub {
     // keys entry joins an action's key sequences with ", "; "" when turned off.
     qproperty!("shortcutIds", Member = shortcut_ids, Constant);
     qproperty!("shortcutLabels", Member = shortcut_labels, Constant);
-    qproperty!("shortcutKeys", Member = shortcut_keys, Constant);
+    qproperty!(
+        "shortcutKeys",
+        Member = shortcut_keys,
+        Notify = shortcuts_changed
+    );
+    // Each action's default keys, joined the same way: the settings screen offers Reset
+    // where they differ.
+    qproperty!("shortcutDefaults", Member = shortcut_defaults, Constant);
+    // What the last change in the settings screen did besides the obvious, or why it was
+    // refused; "" for nothing to say.
+    qproperty!(
+        "shortcutNote",
+        Member = shortcut_note,
+        Notify = shortcuts_changed
+    );
     qproperty!("backend", Member = backend, Notify = backend_changed);
     // "staging", "production", or "" when the backend talks to no servers.
     qproperty!("server", Member = server, Notify = server_changed);
@@ -604,6 +647,8 @@ impl UiHub {
     fn chat_count_changed(&mut self);
     #[qsignal]
     fn chat_filter_changed(&mut self);
+    #[qsignal]
+    fn shortcuts_changed(&mut self);
 
     /// Scroll the open chat back to where it was: row `index` (newest is 0) with its bottom
     /// `offset` pixels below the view's bottom edge.
@@ -956,7 +1001,7 @@ impl UiHub {
             self.notification_privacy = privacy.as_str().to_owned(),
             notification_privacy_changed
         );
-        (self.save_prefs)(self.notifications.prefs());
+        (self.save_settings)(Change::Prefs(self.notifications.prefs()));
     }
 
     /// Turns desktop notifications on or off. Saved for the next start.
@@ -971,7 +1016,7 @@ impl UiHub {
             self.notifications_enabled = enabled,
             notifications_enabled_changed
         );
-        (self.save_prefs)(self.notifications.prefs());
+        (self.save_settings)(Change::Prefs(self.notifications.prefs()));
     }
 
     /// Whether a notification also draws attention to the window. Saved for the next start.
@@ -982,7 +1027,7 @@ impl UiHub {
         }
         self.notifications.set_draw_attention(draw_attention);
         update!(self.draw_attention = draw_attention, draw_attention_changed);
-        (self.save_prefs)(self.notifications.prefs());
+        (self.save_settings)(Change::Prefs(self.notifications.prefs()));
     }
 
     /// Whether notifications ask for the desktop's message sound. Saved for the next start.
@@ -993,7 +1038,7 @@ impl UiHub {
         }
         self.notifications.set_sound(sound);
         update!(self.notification_sound = sound, notification_sound_changed);
-        (self.save_prefs)(self.notifications.prefs());
+        (self.save_settings)(Change::Prefs(self.notifications.prefs()));
     }
 
     /// What the tray badge counts: `messages` or `chats`. Saved for the next start.
@@ -1012,7 +1057,68 @@ impl UiHub {
             badge_count_changed
         );
         self.sync_chat_count();
-        (self.save_prefs)(self.notifications.prefs());
+        (self.save_settings)(Change::Prefs(self.notifications.prefs()));
+    }
+
+    /// A key press in the settings screen, while it waits for action `id`'s new keys
+    /// (`event.key` and `event.modifiers`). Returns whether it's done waiting: false while
+    /// only modifiers are held.
+    #[qslot]
+    fn press_shortcut_keys(&mut self, id: String, key: i32, modifiers: i32) -> bool {
+        match crate::shortcuts::key_text(key, modifiers) {
+            Pressed::Modifier => false,
+            Pressed::Refused(why) => {
+                update!(self.shortcut_note = why.to_owned(), shortcuts_changed);
+                true
+            }
+            Pressed::Keys(keys) => {
+                match self.shortcuts.assign(&id, &keys) {
+                    Some(moved) => {
+                        let note = Self::moved_note(&keys, &moved);
+                        self.shortcuts_edited(note);
+                    }
+                    None => tracing::warn!(id, "no such shortcut action"),
+                }
+                true
+            }
+        }
+    }
+
+    /// Turns action `id`'s shortcut off.
+    #[qslot]
+    fn turn_off_shortcut(&mut self, id: String) {
+        if self.shortcuts.turn_off(&id) {
+            self.shortcuts_edited(String::new());
+        }
+    }
+
+    /// Puts action `id`'s default keys back.
+    #[qslot]
+    fn reset_shortcut(&mut self, id: String) {
+        let Some(moved) = self.shortcuts.reset(&id) else {
+            tracing::warn!(id, "no such shortcut action");
+            return;
+        };
+        let keys = crate::shortcuts::ACTIONS
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.keys.join(crate::shortcuts::KEYS_SEPARATOR))
+            .unwrap_or_default();
+        let note = Self::moved_note(&keys, &moved);
+        self.shortcuts_edited(note);
+    }
+
+    /// Puts every default back.
+    #[qslot]
+    fn reset_all_shortcuts(&mut self) {
+        self.shortcuts = Shortcuts::default();
+        self.shortcuts_edited(String::new());
+    }
+
+    /// Clears the settings screen's note (it closed, or a new change began).
+    #[qslot]
+    fn clear_shortcut_note(&mut self) {
+        update!(self.shortcut_note = String::new(), shortcuts_changed);
     }
 
     /// The tray's message (the fallback notification) was clicked.
@@ -2924,6 +3030,66 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_change_from_the_settings_screen_and_are_saved() {
+        let mut rig = Rig::demo();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&saved);
+        rig.hub.on_settings_changed(Box::new(move |change| {
+            if let Change::Shortcuts(overrides) = change {
+                log.borrow_mut().push(overrides);
+            }
+        }));
+        let (ctrl, shift) = (0x0400_0000, 0x0200_0000);
+        let next = rig
+            .hub
+            .shortcut_ids
+            .iter()
+            .position(|id| id == "next_chat")
+            .unwrap();
+        // Ctrl held alone: still waiting.
+        assert!(
+            !rig.hub
+                .press_shortcut_keys("next_chat".into(), 0x0100_0021, ctrl)
+        );
+        // A plain letter would type: refused, with why.
+        assert!(rig.hub.press_shortcut_keys("next_chat".into(), 0x4b, shift));
+        assert!(rig.hub.shortcut_note.contains("Ctrl or Alt"));
+        assert!(saved.borrow().is_empty());
+        // Ctrl+K: taken from search, which says so.
+        assert!(rig.hub.press_shortcut_keys("next_chat".into(), 0x4b, ctrl));
+        assert_eq!(rig.hub.shortcut_keys[next], "Ctrl+K");
+        assert!(
+            rig.hub.shortcut_note.contains("Search chats"),
+            "{}",
+            rig.hub.shortcut_note
+        );
+        assert_eq!(
+            saved
+                .borrow()
+                .last()
+                .unwrap()
+                .get("next_chat")
+                .map(String::as_str),
+            Some("Ctrl+K")
+        );
+        rig.hub.turn_off_shortcut("close".into());
+        assert_eq!(
+            saved
+                .borrow()
+                .last()
+                .unwrap()
+                .get("close")
+                .map(String::as_str),
+            Some("")
+        );
+        rig.hub.reset_all_shortcuts();
+        assert!(saved.borrow().last().unwrap().is_empty());
+        assert_eq!(rig.hub.shortcut_keys, rig.hub.shortcut_defaults);
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
     fn each_chat_keeps_its_draft() {
         let mut rig = Rig::demo();
         rig.hub.open_chat("chat-martin".to_owned());
@@ -3004,9 +3170,10 @@ mod tests {
     fn ping_records_a_round_trip_only_for_its_own_request() {
         let mut rig = rig(FakeBackend::new, None);
         rig.hub.ping();
-        let _startup = rig.events.blocking_recv().unwrap();
-        let pong = rig.events.blocking_recv().unwrap();
-        assert!(matches!(pong, Event::Pong { .. }));
+        // Startup's steps arrive too, before or after the pong, as the core gets to them.
+        let pong = std::iter::from_fn(|| rig.events.blocking_recv())
+            .find(|event| matches!(event, Event::Pong { .. }))
+            .expect("the core answers the ping");
 
         rig.hub.apply_events(vec![Event::Pong {
             request_id: RequestId(999),
@@ -3257,8 +3424,11 @@ mod tests {
         let mut rig = Rig::demo();
         let saved = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&saved);
-        rig.hub
-            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.privacy)));
+        rig.hub.on_settings_changed(Box::new(move |change| {
+            if let Change::Prefs(p) = change {
+                log.borrow_mut().push(p.privacy);
+            }
+        }));
         assert_eq!(rig.hub.notification_privacy, "name_and_message");
         rig.arrive(from("n-1", "chat-martin", "Martín", "secreto"));
         rig.take_notes();
@@ -3295,8 +3465,11 @@ mod tests {
         let mut rig = Rig::demo();
         let saved = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&saved);
-        rig.hub
-            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p)));
+        rig.hub.on_settings_changed(Box::new(move |change| {
+            if let Change::Prefs(p) = change {
+                log.borrow_mut().push(p);
+            }
+        }));
         assert!(rig.hub.notifications_enabled);
         assert!(
             !rig.hub.draw_attention,
@@ -3369,8 +3542,11 @@ mod tests {
         let mut rig = Rig::demo();
         let saved = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&saved);
-        rig.hub
-            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.badge)));
+        rig.hub.on_settings_changed(Box::new(move |change| {
+            if let Change::Prefs(p) = change {
+                log.borrow_mut().push(p.badge);
+            }
+        }));
         assert_eq!(rig.hub.badge_count, "messages", "Signal Desktop's default");
         let rows = rig.models.chats.borrow().clone();
         let messages: i32 = rows.iter().map(|r| r.unread).sum();
@@ -3400,8 +3576,11 @@ mod tests {
         let mut rig = Rig::demo();
         let saved = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&saved);
-        rig.hub
-            .on_prefs_changed(Box::new(move |p| log.borrow_mut().push(p.sound)));
+        rig.hub.on_settings_changed(Box::new(move |change| {
+            if let Change::Prefs(p) = change {
+                log.borrow_mut().push(p.sound);
+            }
+        }));
         assert!(!rig.hub.notification_sound, "off, as in Signal Desktop");
         assert!(
             !rig.hub.sound_available,

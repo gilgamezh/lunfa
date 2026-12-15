@@ -117,7 +117,7 @@ Item {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
-            text: qsTr("Change them in ui-settings.json, under \"shortcuts\": for example \"next_chat\": \"Ctrl+J\", or \"\" to turn one off. Restart Lunfa to apply.")
+            text: qsTr("Change them in Settings, from the ⋮ menu.")
         }
     }
 }

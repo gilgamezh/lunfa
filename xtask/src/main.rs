@@ -405,6 +405,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).
     ("search", DEMO_SMOKE_CHAT, "1500", &["--screenshot-search", "mar"]),
+    // The settings screen, waiting for new keys.
+    ("settings", DEMO_SMOKE_CHAT, "1500", &["--screenshot-settings"]),
     // The keyboard cheat sheet (#41).
     ("shortcuts", DEMO_SMOKE_CHAT, "1500", &["--screenshot-shortcuts"]),
     // The startup screen and the connection line, each held in one state (#29).

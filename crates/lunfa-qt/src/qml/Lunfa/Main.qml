@@ -27,6 +27,8 @@ ApplicationWindow {
     required property bool trayAvailable
     // `lunfa --screenshot-shortcuts`: open the cheat sheet for the screenshot.
     required property bool screenshotShortcuts
+    // `lunfa --screenshot-settings`: open the settings screen, waiting for search's keys.
+    required property bool screenshotSettings
     // `lunfa --screenshot-scroll-check`: scroll up, switch chats and back, and fail unless
     // the chat opens where it was left (#41).
     required property bool screenshotScrollCheck
@@ -111,9 +113,6 @@ ApplicationWindow {
             emptyText: window.hub.accounts === "none linked"
                 ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
                 : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
-            notificationsEnabled: window.hub.notificationsEnabled
-            notificationPrivacy: window.hub.notificationPrivacy
-            drawAttention: window.hub.drawAttention
             connection: window.hub.connection
             historyKind: window.hub.historyKind
             historyText: window.hub.historyText
@@ -123,14 +122,7 @@ ApplicationWindow {
             filterText: window.hub.chatFilter
             onFilterEdited: (text) => window.hub.setChatFilter(text)
             onFilterAccepted: window.hub.openFirstMatch()
-            onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
-            onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
-            onDrawAttentionPicked: (enabled) => window.hub.setDrawAttention(enabled)
-            notificationSound: window.hub.notificationSound
-            soundAvailable: window.hub.soundAvailable
-            badgeCount: window.hub.badgeCount
-            onNotificationSoundPicked: (enabled) => window.hub.setNotificationSound(enabled)
-            onBadgeCountPicked: (count) => window.hub.setBadgeCount(count)
+            onSettingsRequested: settingsScreen.open()
         }
 
         ConversationPane {
@@ -177,6 +169,11 @@ ApplicationWindow {
             placeholder: window.hub.viewerColor
             onCloseRequested: window.hub.closeViewer()
             onOpenChanged: if (open) forceActiveFocus()
+        }
+
+        SettingsScreen {
+            id: settingsScreen
+            hub: window.hub
         }
 
         // Covers the window while there is nothing to show yet, or startup failed. A fast
@@ -229,24 +226,38 @@ ApplicationWindow {
         onActivated: window.hub.walkRecentChats(true)
     }
     Shortcut {
+        sequences: window.keysFor("settings")
+        onActivated: settingsScreen.opened ? settingsScreen.close() : settingsScreen.open()
+    }
+    Shortcut {
         sequences: window.keysFor("shortcuts")
         onActivated: shortcutsSheet.opened ? shortcutsSheet.close() : shortcutsSheet.open()
     }
     Shortcut {
         sequence: "?"
-        enabled: !window.typing && !shortcutsSheet.opened
+        enabled: !window.typing && !shortcutsSheet.opened && !settingsScreen.opened
         onActivated: shortcutsSheet.open()
     }
     // Esc closes one layer at a time: the picture viewer, the error bar, then the chat.
     // The sheet and menus close themselves first.
     Shortcut {
         sequences: window.keysFor("close")
-        enabled: !shortcutsSheet.opened
+        enabled: !shortcutsSheet.opened && !settingsScreen.opened
         onActivated: {
             if (viewer.open)
                 window.hub.closeViewer()
             else if (!conversation.closeError() && !chatList.clearSearch())
                 window.hub.closeChat()
+        }
+    }
+
+    // `--screenshot-settings`: once the rows have wrapped to their width, show the end.
+    Timer {
+        id: settingsShot
+        interval: 300
+        onTriggered: {
+            settingsScreen.scrollToEnd()
+            Qt.callLater(window.takeScreenshot)
         }
     }
 
@@ -366,6 +377,10 @@ ApplicationWindow {
                 Qt.callLater(window.takeScreenshot)
             } else if (window.screenshotScrollCheck) {
                 scrollCheck.start()
+            } else if (window.screenshotSettings) {
+                settingsScreen.open()
+                settingsScreen.listen("search")
+                settingsShot.start()
             } else if (window.screenshotShortcuts) {
                 shortcutsSheet.open()
                 Qt.callLater(window.takeScreenshot)

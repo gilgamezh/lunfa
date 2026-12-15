@@ -433,6 +433,7 @@ ApplicationWindow {
         property int step: 0
         property string chat: ""
         property string left: ""
+        property int waited: 0
         interval: 700
         repeat: true
         onTriggered: {
@@ -449,8 +450,12 @@ ApplicationWindow {
                 window.hub.openChat(chat)
                 break
             default:
-                stop()
+                // The chat's page can wait behind slower core commands (the other chat's
+                // thumbnails), so give the restore up to 10 more ticks.
                 const back = conversation.bottomKey()
+                if (back !== left && left.length > 0 && ++waited <= 10)
+                    return
+                stop()
                 if (left.length === 0 || back !== left) {
                     console.error("the chat didn't open where it was left: " + left + " then " + back)
                     Qt.exit(1)

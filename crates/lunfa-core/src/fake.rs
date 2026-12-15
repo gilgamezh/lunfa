@@ -27,7 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use crate::api::{AccountSummary, ConnectionState, HistoryImport};
-use crate::backend::{AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, Update};
+use crate::backend::{
+    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, Update,
+};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
@@ -808,6 +810,32 @@ impl Backend for FakeBackend {
         Ok(MessagePage {
             messages: c.messages.get(start..end).unwrap_or_default().to_vec(),
             has_more: start > 0,
+        })
+    }
+
+    async fn messages_from(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        from: &MessageId,
+        limit: u32,
+    ) -> Result<NewerPage, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let c = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let start = c
+            .messages
+            .iter()
+            .position(|m| &m.id == from)
+            .ok_or_else(|| BackendError::not_found(format!("no message {from} in {chat}")))?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let end = start.saturating_add(limit).min(c.messages.len());
+        Ok(NewerPage {
+            messages: c.messages.get(start..end).unwrap_or_default().to_vec(),
+            has_newer: end < c.messages.len(),
         })
     }
 

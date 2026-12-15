@@ -810,6 +810,8 @@ impl UiHub {
             account,
             chat,
             before: Some(before),
+            after: None,
+            around: None,
             limit: LOAD_MESSAGES_DEFAULT,
         });
     }
@@ -1701,6 +1703,8 @@ impl UiHub {
             account,
             chat,
             before: None,
+            after: None,
+            around: None,
             limit: LOAD_MESSAGES_DEFAULT,
         });
     }

@@ -21,6 +21,7 @@ use crate::api::{
 };
 use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
+use crate::chat::{ChatId, Message, MessageId};
 use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
@@ -135,6 +136,8 @@ pub async fn dispatch<B: Backend>(
             account,
             chat,
             before,
+            after,
+            around,
             limit,
         } => {
             if limit == 0 || limit > LOAD_MESSAGES_MAX {
@@ -143,16 +146,26 @@ pub async fn dispatch<B: Backend>(
                     format!("limit must be 1 to {LOAD_MESSAGES_MAX}"),
                 );
             }
-            match backend
-                .messages(&account, &chat, before.as_ref(), limit)
-                .await
-            {
+            let window = match (before, after, around) {
+                (None, None, None) => Window::Newest,
+                (Some(id), None, None) => Window::Before(id),
+                (None, Some(id), None) => Window::After(id),
+                (None, None, Some(id)) => Window::Around(id),
+                _ => {
+                    return invalid(
+                        request_id,
+                        "give at most one of before, after and around".to_owned(),
+                    );
+                }
+            };
+            match load_window(backend, &account, &chat, window, limit).await {
                 Ok(page) => Event::Messages {
                     request_id,
                     account,
                     chat,
                     messages: page.messages,
                     has_more: page.has_more,
+                    has_newer: page.has_newer,
                 },
                 Err(err) => backend_error(request_id, err),
             }
@@ -285,6 +298,83 @@ async fn link_device<B: Backend>(
             code: ErrorCode::Timeout,
             message: format!("no phone scanned the code within {timeout_secs} s"),
         },
+    }
+}
+
+/// Which messages a `LoadMessages` asks for.
+enum Window {
+    Newest,
+    Before(MessageId),
+    After(MessageId),
+    Around(MessageId),
+}
+
+/// A `LoadMessages` answer before it becomes an event.
+struct Loaded {
+    messages: Vec<Message>,
+    has_more: bool,
+    has_newer: bool,
+}
+
+/// Builds the window from the backend's two primitives: [`Backend::messages`] (newest,
+/// or older than a message) and [`Backend::messages_from`] (a message and newer ones).
+async fn load_window<B: Backend>(
+    backend: &B,
+    account: &AccountId,
+    chat: &ChatId,
+    window: Window,
+    limit: u32,
+) -> Result<Loaded, BackendError> {
+    match window {
+        Window::Newest | Window::Before(_) => {
+            let before = match &window {
+                Window::Before(id) => Some(id),
+                _ => None,
+            };
+            let page = backend.messages(account, chat, before, limit).await?;
+            Ok(Loaded {
+                messages: page.messages,
+                has_more: page.has_more,
+                // `before` itself is newer than this page.
+                has_newer: before.is_some(),
+            })
+        }
+        Window::After(id) => {
+            let page = backend
+                .messages_from(account, chat, &id, limit.saturating_add(1))
+                .await?;
+            let mut messages = page.messages;
+            if messages.first().is_some_and(|m| m.id == id) {
+                messages.remove(0);
+            }
+            Ok(Loaded {
+                messages,
+                // `after` itself is older than this page.
+                has_more: true,
+                has_newer: page.has_newer,
+            })
+        }
+        Window::Around(id) => {
+            let older_wanted = limit / 2;
+            let newer = backend
+                .messages_from(account, chat, &id, limit - older_wanted)
+                .await?;
+            // With a limit of 1 no older message fits, but has_more still needs an answer.
+            let older = backend
+                .messages(account, chat, Some(&id), older_wanted.max(1))
+                .await?;
+            let (mut messages, has_more) = if older_wanted == 0 {
+                (Vec::new(), !older.messages.is_empty())
+            } else {
+                (older.messages, older.has_more)
+            };
+            messages.extend(newer.messages);
+            Ok(Loaded {
+                messages,
+                has_more,
+                has_newer: newer.has_newer,
+            })
+        }
     }
 }
 

@@ -31,7 +31,8 @@ pub use api::{
     LOG_LINES_DEFAULT, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS, registry,
 };
 pub use backend::{
-    AttachmentBytes, Backend, BackendError, BackendErrorKind, CatchUp, MessagePage, Update,
+    AttachmentBytes, Backend, BackendError, BackendErrorKind, CatchUp, MessagePage, NewerPage,
+    Update,
 };
 pub use chat::{
     ATTACHMENT_DATA_MAX_BYTES, AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant,

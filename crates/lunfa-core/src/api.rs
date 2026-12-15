@@ -120,9 +120,11 @@ pub enum Command {
         /// Whose chats.
         account: AccountId,
     },
-    /// Load a window of a chat's messages, oldest first: the newest `limit` messages, or
-    /// the `limit` messages just before `before`. Scroll up by passing the oldest id you
-    /// have.
+    /// Load a window of a chat's messages, oldest first. With none of `before`, `after`
+    /// and `around`: the newest `limit` messages. Scroll up by passing the oldest id you
+    /// have as `before`, and down (after a jump) by passing the newest as `after`. Jump to
+    /// a message, such as the one a reply quotes, with `around`. Give at most one of the
+    /// three; more answers `invalid_command`.
     LoadMessages {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -130,9 +132,16 @@ pub enum Command {
         account: AccountId,
         /// Which chat.
         chat: ChatId,
-        /// Load messages older than this one; `None` for the newest.
+        /// Load messages older than this one.
         #[serde(default)]
         before: Option<MessageId>,
+        /// Load messages newer than this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<MessageId>,
+        /// Load this message with messages on both sides of it: up to half of `limit`
+        /// older ones, the rest this one and newer ones.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        around: Option<MessageId>,
         /// How many, 1 to [`LOAD_MESSAGES_MAX`].
         #[serde(default = "default_load_limit")]
         limit: u32,
@@ -204,6 +213,14 @@ pub const LOG_LINES_MAX: u32 = 2000;
 
 fn default_log_limit() -> u32 {
     LOG_LINES_DEFAULT
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The default for [`Command::LinkDevice`]'s `timeout_secs`.
@@ -373,6 +390,10 @@ pub enum Event {
         messages: Vec<Message>,
         /// Whether older messages exist before the first one here.
         has_more: bool,
+        /// Whether newer messages exist after the last one here. Only `before`, `after`
+        /// and `around` windows can have them; absent means `false`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_newer: bool,
     },
     /// Answer to [`Command::SendText`]: the message as stored.
     MessageSent {
@@ -712,7 +733,7 @@ impl CommandKind {
                 EventKind::Chats,
             ),
             Self::LoadMessages => (
-                "Load a window of a chat's messages, oldest first (pass `before` to scroll up).",
+                "Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps).",
                 EventKind::Messages,
             ),
             Self::SendText => (
@@ -771,6 +792,8 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 before: None,
+                after: None,
+                around: None,
                 limit: 20,
             },
             Self::SendText => Command::SendText {

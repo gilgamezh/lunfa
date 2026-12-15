@@ -16,7 +16,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
-| `load_messages` | `messages` | Load a window of a chat's messages, oldest first (pass `before` to scroll up). |
+| `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
 | `send_text` | `message_sent` | Send a text message; progress follows as message_updated. |
 | `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |

@@ -9,6 +9,7 @@ use lunfa_core::{AccountId, ChatId, Command, Core, Event, FakeBackend, RequestId
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const TEXT: &str = "the-secret-message-text";
+const PASSPHRASE: &str = "the-secret-passphrase";
 
 #[test]
 fn the_memory_log_keeps_lunfa_lines_but_no_text_or_key() {
@@ -59,6 +60,12 @@ fn the_memory_log_keeps_lunfa_lines_but_no_text_or_key() {
         })
         .unwrap();
     sender
+        .submit_blocking(Command::UsePassphrase {
+            request_id: RequestId(3),
+            passphrase: lunfa_core::passphrase::Passphrase::new(PASSPHRASE.into()),
+        })
+        .unwrap();
+    sender
         .submit_blocking(Command::GetLog {
             request_id: RequestId(2),
             limit: lunfa_core::LOG_LINES_MAX,
@@ -77,7 +84,13 @@ fn the_memory_log_keeps_lunfa_lines_but_no_text_or_key() {
     let all = lines.join("\n");
     // The capture has teeth: the core's own info lines are there.
     assert!(all.contains("core started"), "{all}");
-    for needle in [TEXT, "ABABABABABABABAB", "ababababababab", "PRAGMA key"] {
+    for needle in [
+        TEXT,
+        PASSPHRASE,
+        "ABABABABABABABAB",
+        "ababababababab",
+        "PRAGMA key",
+    ] {
         assert!(!all.contains(needle), "Show log shows {needle:?}:\n{all}");
     }
 }

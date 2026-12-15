@@ -68,8 +68,22 @@ const MAX_PASSES: u32 = 16;
 /// The most lanes a file may ask for.
 const MAX_LANES: u32 = 16;
 
-/// A passphrase. Wiped on drop; never printed.
+/// A passphrase. Wiped on drop; never printed. On the wire (the `use_passphrase`
+/// command) it is a plain JSON string.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Passphrase(Zeroizing<String>);
+
+impl serde::Serialize for Passphrase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Passphrase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
 
 impl Passphrase {
     /// Takes the passphrase by value, so the caller's copy is the one wiped.

@@ -15,6 +15,7 @@ use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::ids::{AccountId, RequestId};
+use crate::passphrase::Passphrase;
 use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -63,6 +64,19 @@ pub enum Command {
     RetryStartup {
         /// Echoed back in the answer.
         request_id: RequestId,
+    },
+    /// Open the accounts' databases with a passphrase instead of the keyring (the Use
+    /// passphrase button), when startup stopped at `keyring` or `open_database`. An
+    /// account protected by a passphrase opens with it; a new account gets its key
+    /// protected by it (at least [`PASSPHRASE_MIN_CHARS`](crate::passphrase::PASSPHRASE_MIN_CHARS)
+    /// characters). The answer is [`Event::StartupState`] as the step starts over, like
+    /// [`Command::RetryStartup`]; when startup is not waiting on a key it changes nothing.
+    /// The passphrase is never logged or echoed.
+    UsePassphrase {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The passphrase.
+        passphrase: Passphrase,
     },
     /// Read this run's most recent log lines (the Show log button). Lines hold no message
     /// text, phone numbers or keys ([`crate::logging`]).
@@ -212,6 +226,7 @@ impl Command {
             | Self::GetInfo { request_id }
             | Self::GetStartupState { request_id }
             | Self::RetryStartup { request_id }
+            | Self::UsePassphrase { request_id, .. }
             | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
@@ -631,6 +646,10 @@ pub enum ErrorCode {
     /// The send allow-list (the testing guard in `AGENTS.md`) does not name this chat.
     /// Nothing was sent.
     NotAllowed,
+    /// The account's key is protected by a passphrase: send [`Command::UsePassphrase`].
+    PassphraseNeeded,
+    /// The passphrase does not open the account's key (or its key file was changed).
+    WrongPassphrase,
 }
 
 /// What the registry says about one command.
@@ -666,6 +685,10 @@ impl CommandKind {
             ),
             Self::RetryStartup => (
                 "Run the startup step that failed again; progress follows as startup_state.",
+                EventKind::StartupState,
+            ),
+            Self::UsePassphrase => (
+                "Open the databases with a passphrase instead of the keyring; progress follows as startup_state.",
                 EventKind::StartupState,
             ),
             Self::GetLog => (
@@ -721,6 +744,10 @@ impl CommandKind {
             Self::GetInfo => Command::GetInfo { request_id },
             Self::GetStartupState => Command::GetStartupState { request_id },
             Self::RetryStartup => Command::RetryStartup { request_id },
+            Self::UsePassphrase => Command::UsePassphrase {
+                request_id,
+                passphrase: Passphrase::new("correct horse battery".to_owned()),
+            },
             Self::GetLog => Command::GetLog {
                 request_id,
                 limit: 50,

@@ -816,4 +816,191 @@ mod startup {
         assert!(dir.path().join("fake-2").join(APP_DB_FILE).exists());
         core.shutdown().unwrap();
     }
+
+    /// A keyring that never works: nothing provides one.
+    #[derive(Debug, Default)]
+    struct NoKeyring;
+
+    impl SecretStore for NoKeyring {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+
+        async fn unlock(&self) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("no keyring in this test".into()))
+        }
+
+        async fn get(&self, _: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            Err(StoreError::Unavailable("no keyring in this test".into()))
+        }
+
+        async fn set(&self, _: &SecretName, _: &[u8]) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("no keyring in this test".into()))
+        }
+    }
+
+    fn use_passphrase(id: u64, text: &str) -> Command {
+        Command::UsePassphrase {
+            request_id: RequestId(id),
+            passphrase: lunfa_core::passphrase::Passphrase::new(text.to_owned()),
+        }
+    }
+
+    fn failure_code(events: &[Event]) -> Option<ErrorCode> {
+        match events.last() {
+            Some(Event::StartupState {
+                failure: Some(failure),
+                ..
+            }) => Some(failure.code),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn with_no_keyring_a_passphrase_protects_a_new_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let account_dir = dir.path().join("acc-1");
+        let (core, events, mut rx) = start(dir.path(), NoKeyring);
+        assert_eq!(
+            failure_code(&events),
+            Some(ErrorCode::Backend),
+            "{events:?}"
+        );
+
+        let mut pushed = Vec::new();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        let rest = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&rest),
+            [
+                StartupState::OpenDatabase,
+                StartupState::ShowCachedUi,
+                StartupState::Ready
+            ],
+            "{rest:?}"
+        );
+        assert!(account_dir.join(APP_DB_FILE).exists());
+        assert!(
+            account_dir
+                .join(lunfa_core::passphrase::WRAPPED_KEY_FILE)
+                .exists()
+        );
+        core.shutdown().unwrap();
+
+        // Next start: the keyring is not asked (even a working one), the passphrase is.
+        let (core, events, mut rx) = start(dir.path(), MemorySecretStore::new());
+        assert_eq!(
+            failure_code(&events),
+            Some(ErrorCode::PassphraseNeeded),
+            "{events:?}"
+        );
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(2, "correct hors3"),
+            &mut pushed,
+        );
+        let wrong = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            failure_code(&wrong),
+            Some(ErrorCode::WrongPassphrase),
+            "{wrong:?}"
+        );
+        // A plain retry does not try the wrong passphrase again.
+        let _ = ask(&core, &mut rx, retry(3), &mut pushed);
+        let again = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            failure_code(&again),
+            Some(ErrorCode::PassphraseNeeded),
+            "{again:?}"
+        );
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(4, "correct horse"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        core.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_passphrase_cannot_open_a_database_whose_key_is_in_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _, _rx) = start(dir.path(), MemorySecretStore::new());
+        core.shutdown().unwrap();
+        let (core, events, mut rx) = start(dir.path(), NoKeyring);
+        assert!(failure_code(&events).is_some(), "{events:?}");
+        let mut pushed = Vec::new();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        let rest = until_ready_or_failed(&mut rx);
+        let Some(Event::StartupState {
+            failure: Some(failure),
+            ..
+        }) = rest.last()
+        else {
+            panic!("{rest:?}");
+        };
+        assert!(
+            failure.reason.contains("kept in the keyring"),
+            "{}",
+            failure.reason
+        );
+        assert!(
+            !dir.path()
+                .join("acc-1")
+                .join(lunfa_core::passphrase::WRAPPED_KEY_FILE)
+                .exists(),
+            "no second key is made"
+        );
+        core.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_passphrase_when_no_key_is_needed_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events, mut rx) = start(dir.path(), MemorySecretStore::new());
+        assert_eq!(states(&events).last(), Some(&StartupState::Ready));
+        let mut pushed = Vec::new();
+        let answer = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        assert!(
+            matches!(
+                answer,
+                Event::StartupState {
+                    state: StartupState::Ready,
+                    failure: None,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        assert!(pushed.is_empty(), "{pushed:?}");
+        assert!(
+            !dir.path()
+                .join("acc-1")
+                .join(lunfa_core::passphrase::WRAPPED_KEY_FILE)
+                .exists()
+        );
+        core.shutdown().unwrap();
+    }
 }

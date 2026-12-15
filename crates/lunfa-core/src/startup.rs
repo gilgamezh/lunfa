@@ -13,8 +13,11 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::StartupState;
-use crate::db::{APP_DB_FILE, AppDb, DbError};
+use crate::db::{APP_DB_FILE, AppDb, DbError, DbKey};
 use crate::ids::AccountId;
+use crate::passphrase::{
+    Passphrase, PassphraseError, WRAPPED_KEY_FILE, read_wrapped_key, write_wrapped_key,
+};
 use crate::secrets::{KeyError, SecretName, SecretStore, app_db_key};
 use crate::server::Server;
 use crate::storage::{ACCOUNT_LOCK_WAIT, AccountLock, StorageError, account_dir};
@@ -44,12 +47,29 @@ pub enum OpenError {
     /// The database.
     #[error(transparent)]
     Db(#[from] DbError),
+    /// The passphrase-protected key file ([`crate::passphrase`]).
+    #[error(transparent)]
+    Passphrase(#[from] PassphraseError),
+    /// The account's key is protected by a passphrase, and none was given.
+    #[error("this account's key is protected by a passphrase: enter it to open the database")]
+    NeedsPassphrase,
+    /// A passphrase was given, but the account's key is only in the keyring.
+    #[error(
+        "this account's key is kept in the keyring, not by a passphrase: the keyring has to \
+         work to open it"
+    )]
+    KeyringOnly,
     /// Shutdown began before the database opened.
     #[error("cancelled: Lunfa is shutting down")]
     Cancelled,
 }
 
 /// Opens `account`'s app database, creating it and its key if this is a new account.
+///
+/// The key comes from the passphrase-protected [`WRAPPED_KEY_FILE`] when the account has
+/// one (then `passphrase` is needed and the keyring is never asked), otherwise from the
+/// keyring. With `passphrase`, a new account's key is protected by it instead of being
+/// stored in the keyring.
 ///
 /// Calls `on_step` with [`StartupState::Keyring`] before asking the keyring and
 /// [`StartupState::OpenDatabase`] before opening the file.
@@ -73,6 +93,7 @@ pub async fn open_app_db(
     server: Server,
     server_dir: &Path,
     account: &AccountId,
+    passphrase: Option<&Passphrase>,
     cancel: &CancellationToken,
     on_step: &mut dyn FnMut(StartupState),
 ) -> Result<AppDb, OpenError> {
@@ -88,6 +109,33 @@ pub async fn open_app_db(
         source,
     })?;
     on_step(StartupState::Keyring);
+    let wrapped = dir.join(WRAPPED_KEY_FILE);
+    let has_wrapped = wrapped.try_exists().map_err(|source| StorageError::Io {
+        path: wrapped.clone(),
+        source,
+    })?;
+    if has_wrapped || passphrase.is_some() {
+        let Some(passphrase) = passphrase else {
+            return Err(OpenError::NeedsPassphrase);
+        };
+        let key = if has_wrapped {
+            // Argon2id runs on the blocking pool; not raced against `cancel` (a second or
+            // so, and nothing is written).
+            read_wrapped_key(&dir, passphrase.clone()).await?
+        } else if exists {
+            return Err(OpenError::KeyringOnly);
+        } else {
+            let key = DbKey::random().map_err(PassphraseError::Random)?;
+            let copy = DbKey::from_slice(key.as_bytes())
+                .ok_or(PassphraseError::BadFile("the new key has the wrong length"))?;
+            write_wrapped_key(&dir, copy, passphrase.clone()).await?;
+            key
+        };
+        on_step(StartupState::OpenDatabase);
+        let db = AppDb::open(&path, &key).await?;
+        drop(lock);
+        return Ok(db);
+    }
     let name = SecretName::app_db(server, account);
     let key = tokio::select! {
         biased;
@@ -138,6 +186,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut on_step,
         )
@@ -152,6 +201,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )
@@ -169,6 +219,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )
@@ -180,6 +231,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )
@@ -202,6 +254,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )
@@ -261,6 +314,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )
@@ -290,6 +344,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account,
+            None,
             &cancel,
             &mut on_step,
         );
@@ -314,6 +369,7 @@ mod tests {
             Server::Staging,
             root.path(),
             &account(),
+            None,
             &CancellationToken::new(),
             &mut |_| {},
         )

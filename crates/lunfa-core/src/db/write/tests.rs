@@ -516,3 +516,74 @@ fn recipient_ids_reject_phone_numbers() {
     assert!(RecipientId::try_from("+31612345678").is_err());
     assert!(RecipientId::try_from("aci:1b3c5f2e-0a6d-4c55-9f0e-7d2a1c9b8e44").is_ok());
 }
+
+#[tokio::test]
+async fn a_batch_saves_on_commit_and_a_refused_message_costs_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut batch = db.batch().await.unwrap();
+    batch
+        .save_chat(&NewChat {
+            id: chat_id("aci:ana"),
+            kind: ChatKind::Direct,
+            title: "Ana".into(),
+        })
+        .await
+        .unwrap();
+    batch.save_recipient(&who("aci:ana"), "Ana").await.unwrap();
+    assert_eq!(
+        batch
+            .save_message(&from_ana(100, Some("hola")))
+            .await
+            .unwrap(),
+        Saved::Inserted
+    );
+    // Fails on its second attachment, after the message row went in: the savepoint
+    // takes it back, and the batch goes on.
+    let mut broken = from_ana(200, Some("chau"));
+    broken.attachments = vec![
+        photo(),
+        NewAttachment {
+            size_bytes: u64::MAX,
+            ..photo()
+        },
+    ];
+    assert!(batch.save_message(&broken).await.is_err());
+    assert!(
+        batch
+            .save_reaction(&msg_id("100:aci:ana"), &who("aci:me"), "👍", 150)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        batch
+            .save_message(&from_ana(100, Some("hola")))
+            .await
+            .unwrap(),
+        Saved::Merged
+    );
+    batch.commit().await.unwrap();
+
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 1);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM attachments").await, 0);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM reactions").await, 1);
+    assert_eq!(
+        scalar_i64(&db, "SELECT last_activity_ms FROM chats").await,
+        100
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_batch_dropped_without_commit_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let mut batch = db.batch().await.unwrap();
+    batch
+        .save_message(&from_ana(100, Some("hola")))
+        .await
+        .unwrap();
+    drop(batch);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 0);
+    db.close().await;
+}

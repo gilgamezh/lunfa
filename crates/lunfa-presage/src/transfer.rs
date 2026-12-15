@@ -17,13 +17,18 @@
 //! 4. It downloads the archive from the CDN and decrypts it with keys made from that
 //!    one-time key and the account's ACI (`src/archive.rs`).
 //!
-//! M0 spike: the archive is only counted ([`ArchiveSummary`]), nothing is imported. Logs
-//! carry counts, never content, numbers or keys.
+//! 5. It imports the archive into the account's app database (`src/import.rs`).
+//!
+//! The transfer is kept in the app database (the one-time key, then where the archive
+//! is, then the encrypted archive as [`ARCHIVE_FILE`]) until the import commits, so a
+//! quit or a crash resumes it at the next start. Logs carry counts, never content,
+//! numbers or keys.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::AsyncReadExt as _;
-use lunfa_core::db::AppDb;
+use lunfa_core::db::{AppDb, PendingHistory};
 use lunfa_core::{AccountId, BackendError, HistoryImport, HistoryImportFailure, Update};
 use presage::libsignal_service::configuration::{Endpoint, ServiceCredentials};
 use presage::libsignal_service::prelude::PushService;
@@ -167,12 +172,35 @@ pub(crate) fn offer_history(url: &Url) -> Url {
     out
 }
 
-/// Everything a transfer needs from a freshly linked account; the manager itself stays
-/// behind.
+/// The encrypted archive's file in the account directory, kept from download until the
+/// import commits. Still encrypted under the phone's one-time key, which only the app
+/// database holds.
+pub(crate) const ARCHIVE_FILE: &str = "history-archive.enc";
+/// Runs of a kept transfer before it gives up: each start of Lunfa retries a transfer
+/// that stopped on a network or database error.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// How far a transfer got.
+enum Stage {
+    /// The phone offered history and has not uploaded yet.
+    Offered,
+    /// The phone uploaded the archive here: CDN number and key.
+    Uploaded(u32, String),
+    /// The encrypted archive is in [`ARCHIVE_FILE`].
+    Downloaded,
+}
+
+/// Everything a transfer needs from a linked account; the manager itself stays behind.
 pub(crate) struct Pending {
     push: PushService,
     aci: Aci,
     key: Zeroizing<[u8; 32]>,
+    offered_at_ms: u64,
+    stage: Stage,
+    /// Where the encrypted archive is kept.
+    archive_path: PathBuf,
+    /// The app database already holds this transfer (it is a resumed one).
+    kept: bool,
 }
 
 impl std::fmt::Debug for Pending {
@@ -181,88 +209,178 @@ impl std::fmt::Debug for Pending {
     }
 }
 
+/// Why a transfer stopped early, and whether a later start should try again.
+struct Stop {
+    err: BackendError,
+    retry: bool,
+}
+
+impl From<BackendError> for Stop {
+    /// Network and database failures: worth another try.
+    fn from(err: BackendError) -> Self {
+        Self { err, retry: true }
+    }
+}
+
 impl Pending {
     /// The transfer the phone offered when linking `manager`, or `None` if it offered
-    /// none.
+    /// none. `archive_path` is where the downloaded archive is kept.
     ///
     /// # Errors
     ///
     /// If the account's credentials cannot be read.
-    pub(crate) fn from_linked(manager: &Registered) -> Result<Option<Self>, BackendError> {
-        let data = manager.registration_data();
-        let Some(key) = data.ephemeral_backup_key() else {
+    pub(crate) fn from_linked(
+        manager: &Registered,
+        archive_path: PathBuf,
+    ) -> Result<Option<Self>, BackendError> {
+        let Some(key) = manager.registration_data().ephemeral_backup_key() else {
             return Ok(None);
         };
-        let key = Zeroizing::new(key);
-        let phonenumber = (&data.phone_number)
-            .try_into_e164()
-            .map_err(|_| BackendError::new("the account's phone number is not valid"))?;
-        let mut password = device_password(data)?;
-        let credentials = ServiceCredentials {
-            aci: Some(data.service_ids.aci),
-            pni: Some(data.service_ids.pni),
-            phonenumber,
-            // Moved, not copied: libsignal-service keeps it in a plain `String` we cannot
-            // wipe (#58), so at least there is only that one copy.
-            password: Some(std::mem::take(&mut *password)),
-            device_id: data.device_id.and_then(|id| id.try_into().ok()),
-        };
-        let push = PushService::new(data.signal_servers, Some(credentials), USER_AGENT);
+        let (push, aci) = connect(manager)?;
         Ok(Some(Self {
             push,
-            aci: data.service_ids.aci(),
-            key,
+            aci,
+            key: Zeroizing::new(key),
+            offered_at_ms: now_ms(),
+            stage: Stage::Offered,
+            archive_path,
+            kept: false,
         }))
+    }
+
+    /// A transfer an earlier run kept in the app database, picked up where it stopped.
+    ///
+    /// # Errors
+    ///
+    /// If the account's credentials cannot be read.
+    pub(crate) fn resume(
+        manager: &Registered,
+        kept: PendingHistory,
+        archive_path: PathBuf,
+    ) -> Result<Self, BackendError> {
+        let (push, aci) = connect(manager)?;
+        let PendingHistory {
+            key,
+            offered_at_ms,
+            location,
+            downloaded,
+            ..
+        } = kept;
+        let stage = stage_for(location, downloaded, &archive_path);
+        Ok(Self {
+            push,
+            aci,
+            key,
+            offered_at_ms,
+            stage,
+            archive_path,
+            kept: true,
+        })
     }
 
     /// Waits for the archive, downloads it, reads it and imports it, reporting each step
     /// to `progress`, then the end state.
+    ///
+    /// Once the account's app database is open, it keeps the transfer (the key, then
+    /// where the archive is, then the archive itself) until the import commits, so a
+    /// quit or a crash resumes it at the next start ([`Pending::resume`]). An ending
+    /// that can't get better (the phone said no, the archive doesn't decrypt) forgets
+    /// it; a network or database failure keeps it for the next start, up to
+    /// [`MAX_ATTEMPTS`] runs.
     pub(crate) async fn run(
         self,
         app_db: watch::Receiver<Option<AppDb>>,
         progress: &Progress,
     ) -> HistoryReport {
         let mut last = None;
-        let report = self.steps(app_db, progress, &mut last).await;
+        let mut keeper = Keeper {
+            app_db,
+            key: Zeroizing::new(*self.key),
+            offered_at_ms: self.offered_at_ms,
+            archive_path: self.archive_path.clone(),
+            kept: self.kept,
+        };
+        let stopped = if self.kept {
+            keeper.count_attempt().await
+        } else {
+            Ok(())
+        };
+        let outcome = match stopped {
+            Ok(()) => self.steps(&mut keeper, progress, &mut last).await,
+            Err(stop) => Err(stop),
+        };
+        let retry = matches!(&outcome, Err(Stop { retry: true, .. }));
+        keeper.finish(retry).await;
+        let report = outcome.map_err(|stop| stop.err);
         progress.report(end_state(&report, last.as_ref())).await;
         report
     }
 
     /// [`Pending::run`] without the end state; `last` keeps the latest step reported.
-    ///
-    /// # Errors
-    ///
-    /// On a network failure, a refused request, or an archive that fails to decrypt or
-    /// parse.
     async fn steps(
         self,
-        mut app_db: watch::Receiver<Option<AppDb>>,
+        keeper: &mut Keeper,
         progress: &Progress,
         last: &mut Option<HistoryImport>,
-    ) -> HistoryReport {
+    ) -> Result<HistoryTransfer, Stop> {
         let step = async |last: &mut Option<HistoryImport>, state: HistoryImport| {
             *last = Some(state);
             progress.report(state).await;
         };
-        let Self { mut push, aci, key } = self;
-        step(last, HistoryImport::WaitingForPhone).await;
-        tracing::info!("waiting for the phone to upload the history archive");
-        let (cdn, cdn_key) = match wait_for_archive(&push, Instant::now() + UPLOAD_WAIT).await? {
-            Offer::Archive { cdn, key } => (cdn, key),
-            Offer::ContinueWithoutUpload => {
-                tracing::info!("the phone continued without uploading history");
-                return Ok(HistoryTransfer::ContinueWithoutUpload);
+        let Self {
+            mut push,
+            aci,
+            key,
+            offered_at_ms,
+            stage,
+            ..
+        } = self;
+        let (cdn, cdn_key) = match stage {
+            Stage::Offered => {
+                step(last, HistoryImport::WaitingForPhone).await;
+                tracing::info!("waiting for the phone to upload the history archive");
+                let waited = Duration::from_millis(now_ms().saturating_sub(offered_at_ms));
+                let until = Instant::now() + UPLOAD_WAIT.saturating_sub(waited);
+                // Keep the offer as soon as the database opens, not only once the phone
+                // has uploaded: quitting while the phone works must not lose it.
+                let mut early = keeper.app_db.clone();
+                let keep_early = async {
+                    if let Some(db) = early
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|db| db.clone())
+                    {
+                        keeper.keep_offer(&db).await;
+                    }
+                    std::future::pending::<()>().await;
+                };
+                let offer = tokio::select! {
+                    offer = wait_for_archive(&push, until) => offer?,
+                    () = keep_early => unreachable!("keep_early never ends"),
+                };
+                match offer {
+                    Offer::Archive { cdn, key } => {
+                        keeper.keep_location(cdn, &key).await;
+                        (Some(cdn), Some(key))
+                    }
+                    Offer::ContinueWithoutUpload => {
+                        tracing::info!("the phone continued without uploading history");
+                        return Ok(HistoryTransfer::ContinueWithoutUpload);
+                    }
+                    Offer::RelinkRequested => {
+                        tracing::info!("the phone asked to link again");
+                        return Ok(HistoryTransfer::RelinkRequested);
+                    }
+                    Offer::TimedOut => {
+                        tracing::warn!("the phone did not upload the history archive in time");
+                        return Ok(HistoryTransfer::TimedOut);
+                    }
+                }
             }
-            Offer::RelinkRequested => {
-                tracing::info!("the phone asked to link again");
-                return Ok(HistoryTransfer::RelinkRequested);
-            }
-            Offer::TimedOut => {
-                tracing::warn!("the phone did not upload the history archive in time");
-                return Ok(HistoryTransfer::TimedOut);
-            }
+            Stage::Uploaded(cdn, cdn_key) => (Some(cdn), Some(cdn_key)),
+            Stage::Downloaded => (None, None),
         };
-        tracing::info!(cdn, "downloading the history archive");
         step(
             last,
             HistoryImport::Downloading {
@@ -271,9 +389,25 @@ impl Pending {
             },
         )
         .await;
-        let encrypted = tokio::time::timeout(DOWNLOAD_WAIT, download(&mut push, cdn, cdn_key))
-            .await
-            .map_err(|_| BackendError::new("downloading the history archive took too long"))??;
+        let encrypted = match (cdn, cdn_key) {
+            (Some(cdn), Some(cdn_key)) => {
+                tracing::info!(cdn, "downloading the history archive");
+                let encrypted =
+                    tokio::time::timeout(DOWNLOAD_WAIT, download(&mut push, cdn, cdn_key))
+                        .await
+                        .map_err(|_| {
+                            BackendError::new("downloading the history archive took too long")
+                        })??;
+                keeper.keep_archive(&encrypted).await;
+                encrypted
+            }
+            _ => {
+                tracing::info!("reading the history archive kept by an earlier run");
+                tokio::fs::read(&keeper.archive_path).await.map_err(|err| {
+                    BackendError::new(format!("could not read the kept history archive: {err}"))
+                })?
+            }
+        };
         let keys = ArchiveKeys::derive(&key, &aci, None);
         drop(key);
         let encrypted_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
@@ -293,7 +427,11 @@ impl Pending {
         })
         .await
         .map_err(|_| BackendError::new("reading the history archive stopped unexpectedly"))?
-        .map_err(|err| BackendError::new(format!("could not read the history archive: {err}")))?;
+        .map_err(|err| Stop {
+            // The same bytes and key fail the same way next time.
+            err: BackendError::new(format!("could not read the history archive: {err}")),
+            retry: false,
+        })?;
         summary.encrypted_bytes = encrypted_bytes;
         tracing::info!(
             bytes = summary.encrypted_bytes,
@@ -303,7 +441,9 @@ impl Pending {
         );
         // The core opens the new account's database right after linking; it is usually
         // open long before the phone has uploaded.
-        let db = match tokio::time::timeout(APP_DB_WAIT, app_db.wait_for(Option::is_some)).await {
+        let db = match tokio::time::timeout(APP_DB_WAIT, keeper.app_db.wait_for(Option::is_some))
+            .await
+        {
             Ok(Ok(db)) => db.clone(),
             _ => None,
         };
@@ -324,6 +464,139 @@ impl Pending {
         );
         Ok(HistoryTransfer::Imported(summary, report))
     }
+}
+
+/// Keeps a transfer in the account's app database, once it is open, until it ends.
+/// Failing to keep it is logged and otherwise ignored: the transfer itself goes on, and
+/// only a later resume is lost.
+struct Keeper {
+    app_db: watch::Receiver<Option<AppDb>>,
+    key: Zeroizing<[u8; 32]>,
+    offered_at_ms: u64,
+    archive_path: PathBuf,
+    /// The database holds this transfer.
+    kept: bool,
+}
+
+impl Keeper {
+    /// The app database if it is open, keeping the offer in it first if it isn't yet.
+    async fn db(&mut self) -> Option<AppDb> {
+        let db = self.app_db.borrow().clone()?;
+        self.keep_offer(&db).await;
+        self.kept.then_some(db)
+    }
+
+    async fn keep_offer(&mut self, db: &AppDb) {
+        if self.kept {
+            return;
+        }
+        match db.save_history_offer(&self.key, self.offered_at_ms).await {
+            Ok(()) => self.kept = true,
+            Err(err) => tracing::warn!(error = %err, "could not keep the history transfer"),
+        }
+    }
+
+    async fn keep_location(&mut self, cdn: u32, cdn_key: &str) {
+        if let Some(db) = self.db().await
+            && let Err(err) = db.set_history_location(cdn, cdn_key).await
+        {
+            tracing::warn!(error = %err, "could not keep where the history archive is");
+        }
+    }
+
+    /// Saves the encrypted archive next to the database, then notes it there.
+    async fn keep_archive(&mut self, encrypted: &[u8]) {
+        let Some(db) = self.db().await else {
+            return;
+        };
+        let partial = self.archive_path.with_extension("partial");
+        let saved = async {
+            tokio::fs::write(&partial, encrypted).await?;
+            tokio::fs::rename(&partial, &self.archive_path).await
+        };
+        if let Err(err) = saved.await {
+            tracing::warn!(error = %err, "could not keep the history archive");
+            let _ = tokio::fs::remove_file(&partial).await;
+            return;
+        }
+        if let Err(err) = db.set_history_downloaded().await {
+            tracing::warn!(error = %err, "could not note the kept history archive");
+        }
+    }
+
+    /// Counts a resumed run; a transfer past [`MAX_ATTEMPTS`] stops for good.
+    async fn count_attempt(&mut self) -> Result<(), Stop> {
+        let Some(db) = self.db().await else {
+            return Ok(());
+        };
+        match db.count_history_attempt().await {
+            Ok(attempts) if attempts > MAX_ATTEMPTS => Err(Stop {
+                err: BackendError::new(format!(
+                    "gave up on the history transfer after {MAX_ATTEMPTS} tries"
+                )),
+                retry: false,
+            }),
+            Ok(_) => Ok(()),
+            Err(err) => Err(Stop::from(BackendError::new(format!(
+                "could not read the kept history transfer: {err}"
+            )))),
+        }
+    }
+
+    /// Forgets the transfer unless it should be tried again.
+    async fn finish(self, retry: bool) {
+        if retry || !self.kept {
+            return;
+        }
+        let Some(db) = self.app_db.borrow().clone() else {
+            return;
+        };
+        if let Err(err) = db.clear_history().await {
+            tracing::warn!(error = %err, "could not forget the finished history transfer");
+        }
+        match tokio::fs::remove_file(&self.archive_path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(error = %err, "could not remove the history archive"),
+        }
+    }
+}
+
+/// Where a kept transfer picks up.
+fn stage_for(location: Option<(u32, String)>, downloaded: bool, archive: &Path) -> Stage {
+    match location {
+        // A file that is gone (removed by hand, say) is downloaded again.
+        Some(_) if downloaded && archive.is_file() => Stage::Downloaded,
+        Some((cdn, cdn_key)) => Stage::Uploaded(cdn, cdn_key),
+        None => Stage::Offered,
+    }
+}
+
+/// The push service and ACI for `manager`'s account.
+fn connect(manager: &Registered) -> Result<(PushService, Aci), BackendError> {
+    let data = manager.registration_data();
+    let phonenumber = (&data.phone_number)
+        .try_into_e164()
+        .map_err(|_| BackendError::new("the account's phone number is not valid"))?;
+    let mut password = device_password(data)?;
+    let credentials = ServiceCredentials {
+        aci: Some(data.service_ids.aci),
+        pni: Some(data.service_ids.pni),
+        phonenumber,
+        // Moved, not copied: libsignal-service keeps it in a plain `String` we cannot
+        // wipe (#58), so at least there is only that one copy.
+        password: Some(std::mem::take(&mut *password)),
+        device_id: data.device_id.and_then(|id| id.try_into().ok()),
+    };
+    let push = PushService::new(data.signal_servers, Some(credentials), USER_AGENT);
+    Ok((push, data.service_ids.aci()))
+}
+
+/// Now, in ms since the Unix epoch (0 if the clock is before it).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// What the transfer-archive endpoint said.
@@ -732,5 +1005,132 @@ mod tests {
         let json = serialise_wiped(&data).unwrap();
         assert_eq!(json.capacity(), json.len());
         assert_eq!(&json[..], serde_json::to_vec(&data).unwrap());
+    }
+
+    async fn keeper_for(
+        dir: &tempfile::TempDir,
+        open: bool,
+    ) -> (Keeper, watch::Sender<Option<AppDb>>) {
+        let db = if open {
+            Some(
+                AppDb::open(
+                    &dir.path().join(lunfa_core::db::APP_DB_FILE),
+                    &lunfa_core::db::DbKey::from_bytes([4; 32]),
+                )
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let (tx, rx) = watch::channel(db);
+        let keeper = Keeper {
+            app_db: rx,
+            key: Zeroizing::new([8; 32]),
+            offered_at_ms: 1_000,
+            archive_path: dir.path().join(ARCHIVE_FILE),
+            kept: false,
+        };
+        (keeper, tx)
+    }
+
+    async fn close(tx: watch::Sender<Option<AppDb>>) {
+        if let Some(db) = tx.send_replace(None) {
+            db.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_is_kept_step_by_step_and_forgotten_once_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut keeper, tx) = keeper_for(&dir, true).await;
+        let db = tx.borrow().clone().unwrap();
+
+        keeper.keep_location(2, "cdn-key").await;
+        let kept = db.pending_history().await.unwrap().unwrap();
+        assert_eq!(*kept.key, [8; 32]);
+        assert_eq!(kept.offered_at_ms, 1_000);
+        assert_eq!(kept.location, Some((2, "cdn-key".to_owned())));
+
+        keeper.keep_archive(b"encrypted bytes").await;
+        assert!(db.pending_history().await.unwrap().unwrap().downloaded);
+        assert_eq!(
+            std::fs::read(dir.path().join(ARCHIVE_FILE)).unwrap(),
+            b"encrypted bytes"
+        );
+        assert!(
+            !dir.path()
+                .join(ARCHIVE_FILE)
+                .with_extension("partial")
+                .exists()
+        );
+
+        keeper.finish(false).await;
+        assert!(db.pending_history().await.unwrap().is_none());
+        assert!(!dir.path().join(ARCHIVE_FILE).exists());
+        drop(db);
+        close(tx).await;
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_can_retry_stays_until_it_runs_out_of_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut keeper, tx) = keeper_for(&dir, true).await;
+        let db = tx.borrow().clone().unwrap();
+        keeper.keep_location(2, "cdn-key").await;
+        keeper.keep_archive(b"x").await;
+        keeper.finish(true).await;
+        assert!(db.pending_history().await.unwrap().is_some());
+        assert!(dir.path().join(ARCHIVE_FILE).exists());
+
+        // The next runs resume it, until MAX_ATTEMPTS.
+        for _ in 0..MAX_ATTEMPTS {
+            let (mut keeper, _) = keeper_for(&dir, false).await;
+            keeper.app_db = tx.subscribe();
+            keeper.kept = true;
+            assert!(keeper.count_attempt().await.is_ok());
+        }
+        let (mut keeper, _) = keeper_for(&dir, false).await;
+        keeper.app_db = tx.subscribe();
+        keeper.kept = true;
+        let stop = keeper.count_attempt().await.err().unwrap();
+        assert!(!stop.retry);
+        keeper.finish(stop.retry).await;
+        assert!(db.pending_history().await.unwrap().is_none());
+        assert!(!dir.path().join(ARCHIVE_FILE).exists());
+        drop(db);
+        close(tx).await;
+    }
+
+    #[tokio::test]
+    async fn without_an_open_database_nothing_is_kept_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut keeper, tx) = keeper_for(&dir, false).await;
+        keeper.keep_location(2, "cdn-key").await;
+        keeper.keep_archive(b"encrypted bytes").await;
+        assert!(!dir.path().join(ARCHIVE_FILE).exists());
+        assert!(!keeper.kept);
+        keeper.finish(false).await;
+        close(tx).await;
+    }
+
+    #[test]
+    fn a_kept_transfer_resumes_at_its_furthest_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ARCHIVE_FILE);
+        let at = |location: Option<(u32, String)>, downloaded| match stage_for(
+            location, downloaded, &file,
+        ) {
+            Stage::Offered => "offered",
+            Stage::Uploaded(..) => "uploaded",
+            Stage::Downloaded => "downloaded",
+        };
+        let here = || Some((1, "k".to_owned()));
+        assert_eq!(at(None, false), "offered");
+        assert_eq!(at(here(), false), "uploaded");
+        // The file went missing: download again.
+        assert_eq!(at(here(), true), "uploaded");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(at(here(), true), "downloaded");
     }
 }

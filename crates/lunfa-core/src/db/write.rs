@@ -24,7 +24,8 @@
 
 use std::fmt;
 
-use sqlx::{Sqlite, Transaction};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{Connection as _, Sqlite, Transaction};
 
 use super::{AppDb, DbError};
 use crate::chat::{
@@ -247,16 +248,7 @@ impl AppDb {
     ///
     /// [`DbError::Sql`] if the database cannot be written.
     pub async fn save_chat(&self, chat: &NewChat) -> Result<(), DbError> {
-        sqlx::query(
-            "INSERT INTO chats (id, kind, title) VALUES (?, ?, ?) \
-             ON CONFLICT (id) DO UPDATE SET title = excluded.title",
-        )
-        .bind(chat.id.as_str())
-        .bind(kind_str(chat.kind))
-        .bind(&chat.title)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        save_chat(&mut *self.pool.acquire().await?, chat).await
     }
 
     /// Saves the name to show for a person or group, replacing any older one.
@@ -265,15 +257,7 @@ impl AppDb {
     ///
     /// [`DbError::Sql`] if the database cannot be written.
     pub async fn save_recipient(&self, id: &RecipientId, name: &str) -> Result<(), DbError> {
-        sqlx::query(
-            "INSERT INTO recipients (id, name) VALUES (?, ?) \
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name",
-        )
-        .bind(id.as_str())
-        .bind(name)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        save_recipient(&mut *self.pool.acquire().await?, id, name).await
     }
 
     /// Saves a message and its attachments, or fills the gaps of the same message already
@@ -286,93 +270,8 @@ impl AppDb {
     /// - [`DbError::Sql`] if the chat is not saved yet, another message already has this
     ///   id, or the database cannot be written. Nothing is saved then.
     pub async fn save_message(&self, message: &NewMessage) -> Result<Saved, DbError> {
-        if !message.from_me && message.status.is_some() {
-            return Err(DbError::Invalid(
-                "a message from someone else has no status",
-            ));
-        }
-        let sent_at = to_i64(message.sent_at_ms, "sent_at_ms")?;
-        let received_at = to_i64(message.received_at_ms, "received_at_ms")?;
-
-        let mut tx = self.pool.begin().await?;
-        let existing: Option<(i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT seq, chat, status FROM messages WHERE author = ? AND sent_at_ms = ?",
-        )
-        .bind(message.author.as_str())
-        .bind(sent_at)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let saved = match existing {
-            None => {
-                let seq: i64 = sqlx::query_scalar(
-                    "INSERT INTO messages \
-                         (id, chat, author, from_me, sent_at_ms, received_at_ms, body, status) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
-                )
-                .bind(message.id.as_str())
-                .bind(message.chat.as_str())
-                .bind(message.author.as_str())
-                .bind(message.from_me)
-                .bind(sent_at)
-                .bind(received_at)
-                .bind(message.body.as_deref())
-                .bind(message.status.map(status_str))
-                .fetch_one(&mut *tx)
-                .await?;
-                insert_attachments(&mut tx, seq, &message.attachments).await?;
-                write_extras(&mut tx, seq, &message.extras).await?;
-                apply_pending(&mut tx, seq, &message.id, &message.author).await?;
-                Saved::Inserted
-            }
-            Some((_, chat, _)) if chat != message.chat.as_str() => {
-                // The same (author, sent time) can't be two messages; refuse rather than
-                // move it or touch the other chat.
-                return Err(DbError::Invalid("this message is saved in another chat"));
-            }
-            Some((seq, _, old_status)) => {
-                let old_status = old_status.as_deref().and_then(status_from_str);
-                let status = match message.status {
-                    Some(new) if message.from_me && status_advances(old_status, new) => Some(new),
-                    _ => old_status,
-                };
-                sqlx::query(
-                    "UPDATE messages \
-                     SET body = CASE deleted WHEN 1 THEN NULL ELSE coalesce(body, ?) END, \
-                         status = ?, received_at_ms = min(received_at_ms, ?) \
-                     WHERE seq = ?",
-                )
-                .bind(message.body.as_deref())
-                .bind(status.map(status_str))
-                .bind(received_at)
-                .bind(seq)
-                .execute(&mut *tx)
-                .await?;
-                // A deleted message takes no attachments back either.
-                let has_attachments: bool = sqlx::query_scalar(
-                    "SELECT deleted OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
-                     FROM messages WHERE seq = ?",
-                )
-                .bind(seq)
-                .fetch_one(&mut *tx)
-                .await?;
-                if !has_attachments {
-                    insert_attachments(&mut tx, seq, &message.attachments).await?;
-                }
-                fill_extras(&mut tx, seq, &message.extras).await?;
-                Saved::Merged
-            }
-        };
-
-        sqlx::query("UPDATE chats SET last_activity_ms = max(last_activity_ms, ?) WHERE id = ?")
-            .bind(sent_at)
-            .bind(message.chat.as_str())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(saved)
+        save_message(&mut *self.pool.acquire().await?, message).await
     }
-
     /// Moves one of our messages' delivery status forward: sending, sent, delivered, read.
     /// `Failed` replaces only `Sending`; a failed message can be sent again (`Sending`) or
     /// turn out to have arrived. Returns whether the status changed.
@@ -466,17 +365,14 @@ impl AppDb {
         emoji: &str,
         sent_at_ms: u64,
     ) -> Result<bool, DbError> {
-        if emoji == REMOVED_REACTION {
-            return Err(DbError::Invalid("emoji"));
-        }
-        let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
-        let mut tx = self.pool.begin().await?;
-        let saved = upsert_reaction(&mut tx, message, author, emoji, sent_at).await?;
-        if !saved {
-            park_reaction(&mut tx, message, author, emoji, sent_at).await?;
-        }
-        tx.commit().await?;
-        Ok(saved)
+        save_reaction(
+            &mut *self.pool.acquire().await?,
+            message,
+            author,
+            emoji,
+            sent_at_ms,
+        )
+        .await
     }
 
     /// Removes `author`'s reaction to a message, unless theirs is newer than the removal
@@ -684,6 +580,232 @@ struct Parked<'a> {
 }
 
 /// Keeps a change for a message not saved yet. The same change twice is kept once.
+/// [`AppDb::save_chat`] on one connection (or inside a [`Batch`]).
+async fn save_chat(conn: &mut SqliteConnection, chat: &NewChat) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO chats (id, kind, title) VALUES (?, ?, ?) \
+         ON CONFLICT (id) DO UPDATE SET title = excluded.title",
+    )
+    .bind(chat.id.as_str())
+    .bind(kind_str(chat.kind))
+    .bind(&chat.title)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// [`AppDb::save_recipient`] on one connection.
+async fn save_recipient(
+    conn: &mut SqliteConnection,
+    id: &RecipientId,
+    name: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO recipients (id, name) VALUES (?, ?) \
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+    )
+    .bind(id.as_str())
+    .bind(name)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// [`AppDb::save_message`] on one connection. Inside a [`Batch`] its transaction is a
+/// savepoint, so a refused message still leaves nothing behind.
+async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Result<Saved, DbError> {
+    if !message.from_me && message.status.is_some() {
+        return Err(DbError::Invalid(
+            "a message from someone else has no status",
+        ));
+    }
+    let sent_at = to_i64(message.sent_at_ms, "sent_at_ms")?;
+    let received_at = to_i64(message.received_at_ms, "received_at_ms")?;
+
+    let mut tx = conn.begin().await?;
+    let existing: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT seq, chat, status FROM messages WHERE author = ? AND sent_at_ms = ?",
+    )
+    .bind(message.author.as_str())
+    .bind(sent_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let saved = match existing {
+        None => {
+            let seq: i64 = sqlx::query_scalar(
+                "INSERT INTO messages \
+                     (id, chat, author, from_me, sent_at_ms, received_at_ms, body, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+            )
+            .bind(message.id.as_str())
+            .bind(message.chat.as_str())
+            .bind(message.author.as_str())
+            .bind(message.from_me)
+            .bind(sent_at)
+            .bind(received_at)
+            .bind(message.body.as_deref())
+            .bind(message.status.map(status_str))
+            .fetch_one(&mut *tx)
+            .await?;
+            insert_attachments(&mut tx, seq, &message.attachments).await?;
+            write_extras(&mut tx, seq, &message.extras).await?;
+            apply_pending(&mut tx, seq, &message.id, &message.author).await?;
+            Saved::Inserted
+        }
+        Some((_, chat, _)) if chat != message.chat.as_str() => {
+            // The same (author, sent time) can't be two messages; refuse rather than
+            // move it or touch the other chat.
+            return Err(DbError::Invalid("this message is saved in another chat"));
+        }
+        Some((seq, _, old_status)) => {
+            let old_status = old_status.as_deref().and_then(status_from_str);
+            let status = match message.status {
+                Some(new) if message.from_me && status_advances(old_status, new) => Some(new),
+                _ => old_status,
+            };
+            sqlx::query(
+                "UPDATE messages \
+                 SET body = CASE deleted WHEN 1 THEN NULL ELSE coalesce(body, ?) END, \
+                     status = ?, received_at_ms = min(received_at_ms, ?) \
+                 WHERE seq = ?",
+            )
+            .bind(message.body.as_deref())
+            .bind(status.map(status_str))
+            .bind(received_at)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+            // A deleted message takes no attachments back either.
+            let has_attachments: bool = sqlx::query_scalar(
+                "SELECT deleted OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
+                 FROM messages WHERE seq = ?",
+            )
+            .bind(seq)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_attachments {
+                insert_attachments(&mut tx, seq, &message.attachments).await?;
+            }
+            fill_extras(&mut tx, seq, &message.extras).await?;
+            Saved::Merged
+        }
+    };
+
+    sqlx::query("UPDATE chats SET last_activity_ms = max(last_activity_ms, ?) WHERE id = ?")
+        .bind(sent_at)
+        .bind(message.chat.as_str())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+/// [`AppDb::save_reaction`] on one connection (a savepoint inside a [`Batch`]).
+async fn save_reaction(
+    conn: &mut SqliteConnection,
+    message: &MessageId,
+    author: &RecipientId,
+    emoji: &str,
+    sent_at_ms: u64,
+) -> Result<bool, DbError> {
+    if emoji == REMOVED_REACTION {
+        return Err(DbError::Invalid("emoji"));
+    }
+    let sent_at = to_i64(sent_at_ms, "sent_at_ms")?;
+    let mut tx = conn.begin().await?;
+    let saved = upsert_reaction(&mut tx, message, author, emoji, sent_at).await?;
+    if !saved {
+        park_reaction(&mut tx, message, author, emoji, sent_at).await?;
+    }
+    tx.commit().await?;
+    Ok(saved)
+}
+
+/// Many writes in one transaction, for the Link & Sync importer: one commit (and one
+/// fsync) per batch instead of per message. Each message or reaction is still all or
+/// nothing on its own (a savepoint), so a refused one costs only itself.
+///
+/// While a batch is open it holds the database's only connection, so every other read
+/// and write waits: keep batches small and [`Batch::commit`] them promptly. Dropping a
+/// batch without committing rolls all of it back.
+pub struct Batch {
+    tx: Transaction<'static, Sqlite>,
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Batch(..)")
+    }
+}
+
+impl AppDb {
+    /// Opens a [`Batch`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the transaction cannot start.
+    pub async fn batch(&self) -> Result<Batch, DbError> {
+        Ok(Batch {
+            tx: self.pool.begin().await?,
+        })
+    }
+}
+
+impl Batch {
+    /// [`AppDb::save_chat`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::save_chat`].
+    pub async fn save_chat(&mut self, chat: &NewChat) -> Result<(), DbError> {
+        save_chat(&mut self.tx, chat).await
+    }
+
+    /// [`AppDb::save_recipient`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::save_recipient`].
+    pub async fn save_recipient(&mut self, id: &RecipientId, name: &str) -> Result<(), DbError> {
+        save_recipient(&mut self.tx, id, name).await
+    }
+
+    /// [`AppDb::save_message`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::save_message`]; the batch stays usable.
+    pub async fn save_message(&mut self, message: &NewMessage) -> Result<Saved, DbError> {
+        save_message(&mut self.tx, message).await
+    }
+
+    /// [`AppDb::save_reaction`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::save_reaction`]; the batch stays usable.
+    pub async fn save_reaction(
+        &mut self,
+        message: &MessageId,
+        author: &RecipientId,
+        emoji: &str,
+        sent_at_ms: u64,
+    ) -> Result<bool, DbError> {
+        save_reaction(&mut self.tx, message, author, emoji, sent_at_ms).await
+    }
+
+    /// Commits everything saved in this batch.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the commit fails; nothing in the batch is saved then.
+    pub async fn commit(self) -> Result<(), DbError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+
 async fn park(tx: &mut Transaction<'_, Sqlite>, change: &Parked<'_>) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO pending_changes \

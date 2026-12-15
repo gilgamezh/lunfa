@@ -571,44 +571,6 @@ mod tests {
         assert!(allow_list_from(Some("not a chat!")).is_empty());
     }
 
-    #[test]
-    fn file_urls() {
-        assert_eq!(file_url(Path::new("/a/b.qml")), "file:///a/b.qml");
-        assert_eq!(file_url(Path::new(r"C:\a\b.qml")), "file:///C:/a/b.qml");
-    }
-
-    /// qmldir lists every QML file once, sorted by file name, one per line: UI PRs that
-    /// each add a file then add their line in different places and don't conflict.
-    #[test]
-    fn qmldir_lists_every_qml_file_sorted() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qml/Lunfa");
-        let qmldir = std::fs::read_to_string(dir.join("qmldir")).unwrap();
-        let mut lines = qmldir.lines();
-        assert_eq!(lines.next(), Some("module Lunfa"));
-        let listed: Vec<String> = lines
-            .map(|line| {
-                line.split_whitespace()
-                    .last()
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-            .collect();
-        let mut sorted = listed.clone();
-        sorted.sort_by_key(|name| name.to_lowercase());
-        sorted.dedup();
-        assert_eq!(
-            listed, sorted,
-            "keep qmldir sorted by file name, one line each"
-        );
-        let mut files: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".qml"))
-            .collect();
-        files.sort_by_key(|name| name.to_lowercase());
-        assert_eq!(listed, files, "every .qml file needs its qmldir line");
-    }
-
     /// Text in both looks is readable: every pair the UI draws text on reaches WCAG AA,
     /// 4.5:1 for text and 3:1 for icons and avatar initials (large and bold). Colours
     /// come from Theme.qml itself, so a new shade can't slip under.
@@ -726,5 +688,43 @@ mod tests {
         };
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn file_urls() {
+        assert_eq!(file_url(Path::new("/a/b.qml")), "file:///a/b.qml");
+        assert_eq!(file_url(Path::new(r"C:\a\b.qml")), "file:///C:/a/b.qml");
+    }
+
+    /// qmldir lists every QML file once, sorted by file name, one per line: UI PRs that
+    /// each add a file then add their line in different places and don't conflict.
+    #[test]
+    fn qmldir_lists_every_qml_file_sorted() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qml/Lunfa");
+        let qmldir = std::fs::read_to_string(dir.join("qmldir")).unwrap();
+        let mut lines = qmldir.lines();
+        assert_eq!(lines.next(), Some("module Lunfa"));
+        let listed: Vec<String> = lines
+            .map(|line| {
+                line.split_whitespace()
+                    .last()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        let mut sorted = listed.clone();
+        sorted.sort_by_key(|name| name.to_lowercase());
+        sorted.dedup();
+        assert_eq!(
+            listed, sorted,
+            "keep qmldir sorted by file name, one line each"
+        );
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".qml"))
+            .collect();
+        files.sort_by_key(|name| name.to_lowercase());
+        assert_eq!(listed, files, "every .qml file needs its qmldir line");
     }
 }

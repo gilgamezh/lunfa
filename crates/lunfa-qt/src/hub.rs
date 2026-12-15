@@ -491,8 +491,8 @@ impl UiHub {
         Notify = history_changed
     );
     qproperty!("accounts", Member = accounts, Notify = accounts_changed);
-    // The accounts, for the switcher: a JSON array of {id, label, initials, unread,
-    // current}, in the core's order.
+    // The accounts, for the switcher and the tray menu: a JSON array of {id, label,
+    // menuText, initials, unread, current}, in the core's order.
     qproperty!(
         "accountList",
         Member = account_list,

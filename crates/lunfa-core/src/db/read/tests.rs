@@ -576,3 +576,52 @@ async fn group_changes_and_calls_do_not_count_as_unread() {
     assert_eq!(chats.first().unwrap().unread_count, 1);
     db.close().await;
 }
+
+#[tokio::test]
+async fn messages_read_between_two_marks_are_others_newest_first_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "group:asado", ChatKind::Group, "Asado").await;
+    for (author, sent) in [
+        ("aci:ana", 10),
+        ("aci:me", 20),
+        ("aci:beto", 30),
+        ("aci:ana", 40),
+        ("aci:beto", 50),
+    ] {
+        db.save_message(&text("group:asado", author, sent, "x"))
+            .await
+            .unwrap();
+    }
+    let mut call = text("group:asado", "aci:ana", 45, "");
+    call.extras.kind = MessageKind::Call;
+    call.body = Some("Incoming voice call".into());
+    db.save_message(&call).await.unwrap();
+    let ids = |v: Vec<MessageId>| {
+        v.iter()
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let group = chat_id("group:asado");
+    assert_eq!(
+        ids(db.incoming_between(&group, 10, 40, 100).await.unwrap()),
+        ["30:aci:beto", "40:aci:ana"]
+    );
+    // Capped to the newest.
+    assert_eq!(
+        ids(db.incoming_between(&group, 0, 50, 2).await.unwrap()),
+        ["40:aci:ana", "50:aci:beto"]
+    );
+    assert!(
+        db.incoming_between(&group, 50, 50, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let row = db.chat(&group).await.unwrap().unwrap();
+    assert_eq!(row.title, "Asado");
+    assert!(db.chat(&chat_id("aci:nadie")).await.unwrap().is_none());
+    db.close().await;
+}

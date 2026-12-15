@@ -2946,9 +2946,10 @@ mod tests {
     fn ping_records_a_round_trip_only_for_its_own_request() {
         let mut rig = rig(FakeBackend::new, None);
         rig.hub.ping();
-        let _startup = rig.events.blocking_recv().unwrap();
-        let pong = rig.events.blocking_recv().unwrap();
-        assert!(matches!(pong, Event::Pong { .. }));
+        // Startup's steps arrive too, before or after the pong, as the core gets to them.
+        let pong = std::iter::from_fn(|| rig.events.blocking_recv())
+            .find(|event| matches!(event, Event::Pong { .. }))
+            .expect("the core answers the ping");
 
         rig.hub.apply_events(vec![Event::Pong {
             request_id: RequestId(999),

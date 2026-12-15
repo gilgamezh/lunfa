@@ -1,0 +1,376 @@
+//! The core's events: each one lands in the property or model it changes.
+
+use super::*;
+
+/// What the window says when a send fails. A send the allow-list refused never left the
+/// computer, and the core's own text names `lunfa-cli`'s flag, so the window says it in
+/// its own words.
+pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
+    match code {
+        ErrorCode::NotAllowed => {
+            format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
+        }
+        _ => message,
+    }
+}
+
+impl UiHub {
+    /// Applies a batch of core events. Runs on the Qt thread.
+    pub(crate) fn apply_events(&mut self, events: Vec<Event>) {
+        for event in events {
+            self.apply(event);
+        }
+    }
+
+    pub(super) fn apply(&mut self, event: Event) {
+        match event {
+            Event::Pong { request_id } => {
+                if let Some(Pending::Ping(sent)) = self.pending.remove(&request_id) {
+                    let micros = sent.elapsed().as_micros();
+                    self.last_ping = format!("answered in {micros} µs");
+                    self.last_ping_changed();
+                }
+            }
+            Event::Info {
+                backend, server, ..
+            } => {
+                update!(self.backend = backend, backend_changed);
+                let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
+                update!(self.server = server, server_changed);
+            }
+            // The window cannot link yet (M1); lunfa-cli can.
+            Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            Event::AttachmentData {
+                request_id,
+                account,
+                variant,
+                content_type,
+                data,
+                ..
+            } => {
+                let Some(Pending::Attachment { key, .. }) = self.pending.remove(&request_id) else {
+                    return;
+                };
+                if self.account.as_ref() != Some(&account) {
+                    return;
+                }
+                let url = crate::attachments::picture_url(&content_type, &data);
+                self.attachment_arrived(key, variant, url);
+            }
+            Event::ConnectionState {
+                request_id,
+                account,
+                state,
+            } => {
+                if let Some(id) = request_id {
+                    self.pending.remove(&id);
+                }
+                if self.account.as_ref() == Some(&account) {
+                    self.account_connection = Some(state);
+                    self.notifications.connection_changed(state);
+                    self.sync_startup();
+                }
+            }
+            // Show log, on the startup screen.
+            Event::Log { request_id, lines } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Log)) {
+                    let text = if lines.is_empty() {
+                        String::from("This run has logged nothing yet.")
+                    } else {
+                        lines.join("\n")
+                    };
+                    update!(self.startup_log = text, startup_log_changed);
+                }
+            }
+            // The history banner, for the account on screen.
+            Event::HistoryImport { account, progress } => {
+                if self.account.as_ref() != Some(&account) {
+                    return;
+                }
+                if self.history.update(progress) {
+                    // The imported chats aren't pushed one by one: read the list again.
+                    self.list_chats(account);
+                }
+                self.sync_history();
+            }
+            // Only the account count shows yet; the account rail (#112) draws names.
+            Event::AccountUpdated { .. } => {}
+            // The new unread count arrives as chat_updated: the badge changes only then.
+            Event::MarkedRead { request_id, .. } => {
+                if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
+                    self.pending.remove(&request_id);
+                }
+            }
+            Event::StartupState {
+                state,
+                elapsed_ms,
+                failure,
+                ..
+            } => {
+                if state == StartupState::Ready {
+                    self.notifications.queue_drained();
+                }
+                update!(
+                    self.startup_state = state.as_str().to_owned(),
+                    startup_state_changed
+                );
+                let failure = failure.map(|f| match f.account {
+                    Some(account) => format!("Account {account}: {}", f.reason),
+                    None => f.reason,
+                });
+                if self
+                    .startup
+                    .enter(state, elapsed_ms, failure, Instant::now())
+                {
+                    self.sync_startup();
+                }
+            }
+            Event::Accounts { accounts, .. } => {
+                let text = match accounts.len() {
+                    0 => String::from("none linked"),
+                    n => n.to_string(),
+                };
+                update!(self.accounts = text, accounts_changed);
+                self.account_names = accounts
+                    .iter()
+                    .filter_map(|a| Some((a.id.clone(), a.name.clone()?)))
+                    .filter(|(_, name)| !name.trim().is_empty())
+                    .collect();
+                self.accounts_listed(accounts.into_iter().map(|a| a.id).collect());
+            }
+            Event::Chats {
+                request_id,
+                account,
+                chats,
+            } => {
+                let asked = matches!(self.pending.remove(&request_id), Some(Pending::ListChats));
+                if !asked {
+                    return;
+                }
+                if self.account.as_ref() != Some(&account) {
+                    if let Some(list) = self.others.get_mut(&account) {
+                        // Not shown: only its counts matter.
+                        let _ = list.replace(&*self.clock, chats);
+                        let wanted = self
+                            .open_on_start
+                            .as_ref()
+                            .is_some_and(|c| list.get(c).is_some());
+                        self.sync_chat_count();
+                        if wanted {
+                            // `--open-chat` names a chat of this account: show it. The
+                            // chat opens when this account's list arrives again.
+                            self.use_account(Some(account));
+                        }
+                    }
+                    return;
+                }
+                let ops = self.chats.replace(&*self.clock, chats);
+                self.sink.chats(ops);
+                self.sync_chat_count();
+                self.sync_header();
+                if let Some(chat) = self.open_on_start.clone() {
+                    if self.chats.get(&chat).is_some() {
+                        self.open_on_start = None;
+                        self.open_chat(chat.as_str().to_owned());
+                    } else if self.account_ids.len() < 2 {
+                        // With more accounts, another one may have it.
+                        self.open_on_start = None;
+                        tracing::warn!("--open-chat: no such chat");
+                    }
+                }
+            }
+            Event::Messages {
+                request_id,
+                messages,
+                has_more,
+                has_newer,
+                ..
+            } => match self.pending.remove(&request_id) {
+                Some(Pending::LoadLatest(chat)) if self.timeline.chat() == Some(&chat) => {
+                    let ops = self.timeline.show_latest(&*self.clock, messages, has_more);
+                    self.sink.messages(ops);
+                    self.sync_window();
+                    // Back to where the person left this chat, if it's in the page. Not
+                    // marked read here: QML reports what's on screen once it has scrolled.
+                    let place = self.restore_scroll.take().and_then(|(id, offset)| {
+                        let row = self.timeline.position(&id)?;
+                        Some((i32::try_from(row).ok()?, offset))
+                    });
+                    match place {
+                        Some((row, offset)) => self.scroll_restore(row, offset),
+                        None => self.maybe_mark_read(),
+                    }
+                }
+                Some(Pending::LoadOlder(chat)) => {
+                    update!(self.loading_older = false, loading_older_changed);
+                    if self.timeline.chat() == Some(&chat) {
+                        let ops = self.timeline.add_older(&*self.clock, messages, has_more);
+                        self.sink.messages(ops);
+                        self.sync_window();
+                    }
+                }
+                Some(Pending::LoadNewer(chat)) => {
+                    self.loading_newer = false;
+                    if self.timeline.chat() == Some(&chat) {
+                        let ops = self.timeline.add_newer(&*self.clock, messages, has_newer);
+                        self.sink.messages(ops);
+                        self.sync_window();
+                        self.maybe_mark_read();
+                    }
+                }
+                Some(Pending::LoadAround { chat, target })
+                    if self.timeline.chat() == Some(&chat) =>
+                {
+                    self.loading_newer = false;
+                    let ops =
+                        self.timeline
+                            .show_around(&*self.clock, messages, has_more, has_newer);
+                    self.sink.messages(ops);
+                    self.sync_window();
+                    match self.timeline.position(&target) {
+                        Some(row) => self.message_jump(i32::try_from(row).unwrap_or(i32::MAX)),
+                        None => self.report_error(
+                            Some(request_id),
+                            String::from("That message is no longer in this chat."),
+                        ),
+                    }
+                }
+                // An answer for a chat that is no longer open.
+                _ => {}
+            },
+            Event::MessageSent {
+                request_id,
+                account,
+                message,
+            } => {
+                if let Some(Pending::Send { local }) = self.pending.remove(&request_id)
+                    && self.account.as_ref() == Some(&account)
+                {
+                    let ops = self.timeline.replace(&*self.clock, &local, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::MessageAdded { account, message } => {
+                if self.account.as_ref() != Some(&account) {
+                    // Another account: a notification, if it's someone else's message.
+                    if self.others.contains_key(&account) {
+                        self.maybe_notify(&account, &message);
+                    }
+                } else {
+                    let incoming = !message.from_me && self.timeline.chat() == Some(&message.chat);
+                    self.maybe_notify(&account, &message);
+                    let ops = self.timeline.add_newest(&*self.clock, message);
+                    self.sink.messages(ops);
+                    if incoming {
+                        self.unseen = true;
+                        self.maybe_mark_read();
+                    }
+                }
+            }
+            // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
+            Event::MessageEdited {
+                request_id,
+                account,
+                message,
+            } => {
+                self.pending.remove(&request_id);
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::MessageUpdated { account, message } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            Event::ChatUpdated { account, chat } => {
+                if self.account.as_ref() != Some(&account) {
+                    if self.others.contains_key(&account) {
+                        if let Some(op) =
+                            self.notifications
+                                .unread_changed(&account, &chat.id, chat.unread_count)
+                        {
+                            self.notifier.apply(vec![op]);
+                        }
+                        if let Some(list) = self.others.get_mut(&account) {
+                            let _ = list.upsert(&*self.clock, chat);
+                        }
+                        self.sync_chat_count();
+                    }
+                } else {
+                    let open = self.timeline.chat() == Some(&chat.id);
+                    if let Some(op) =
+                        self.notifications
+                            .unread_changed(&account, &chat.id, chat.unread_count)
+                    {
+                        self.notifier.apply(vec![op]);
+                    }
+                    let ops = self.chats.upsert(&*self.clock, chat);
+                    self.sink.chats(ops);
+                    self.sync_chat_count();
+                    self.sync_header();
+                    if open {
+                        self.maybe_mark_read();
+                    }
+                }
+            }
+            Event::Error {
+                request_id,
+                code,
+                message,
+            } => {
+                // Pushed with no request id while starting: an account that didn't open.
+                if request_id.is_none() && self.startup.in_progress() {
+                    tracing::warn!("startup failed for an account");
+                    self.startup.fail(message);
+                    self.sync_startup();
+                    return;
+                }
+                let message = match request_id.and_then(|id| self.pending.remove(&id)) {
+                    Some(Pending::LoadOlder(_)) => {
+                        update!(self.loading_older = false, loading_older_changed);
+                        message
+                    }
+                    Some(Pending::LoadNewer(_)) => {
+                        self.loading_newer = false;
+                        message
+                    }
+                    Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
+                        String::from("That message is no longer in this chat.")
+                    }
+                    Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
+                        format!("Couldn't edit the message: {message}")
+                    }
+                    Some(Pending::Send { local }) => {
+                        let ops = self.timeline.fail(&*self.clock, &local);
+                        self.sink.messages(ops);
+                        send_failure_text(code, message)
+                    }
+                    // A backend with no connection to report (a test one): startup's
+                    // steps go on telling.
+                    Some(Pending::ConnectionState) if code == ErrorCode::Unsupported => return,
+                    Some(Pending::MarkRead { chat, up_to }) => {
+                        if self.mark_read_failed(code, chat, &up_to) {
+                            return;
+                        }
+                        message
+                    }
+                    // The tile or the viewer says so, where it happened: no error bar.
+                    Some(Pending::Attachment { key, variant }) => {
+                        tracing::debug!(?code, ?variant, "an attachment could not be loaded");
+                        self.attachment_failed(
+                            key,
+                            variant,
+                            attachments::attachment_problem_text(code),
+                        );
+                        return;
+                    }
+                    _ => message,
+                };
+                self.report_error(request_id, message);
+            }
+        }
+    }
+}

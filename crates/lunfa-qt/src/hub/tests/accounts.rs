@@ -1,0 +1,149 @@
+use super::*;
+
+fn second() -> AccountId {
+    AccountId::try_from(DEMO_SECOND_ACCOUNT).unwrap()
+}
+
+fn two_accounts() -> Rig {
+    let mut rig = rig(FakeBackend::demo_static_two_accounts, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig
+}
+
+fn account_list(rig: &Rig) -> Vec<serde_json::Value> {
+    serde_json::from_str(&rig.hub.account_list).unwrap()
+}
+
+#[test]
+fn one_account_lists_one_entry_and_no_label() {
+    let rig = Rig::demo();
+    let list = account_list(&rig);
+    assert_eq!(list.len(), 1, "QML shows the rail only from two");
+    assert_eq!(list[0]["id"], DEMO_ACCOUNT);
+    assert_eq!(list[0]["current"], true);
+    assert_eq!(rig.hub.account_label(&Rig::account()), None);
+    rig.finish();
+}
+
+#[test]
+fn every_account_s_unread_count_shows_and_the_tray_sums_them() {
+    let rig = two_accounts();
+    let list = account_list(&rig);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["current"], true, "the first is shown");
+    assert_eq!(list[1]["label"], "Club", "the profile name (#109)");
+    assert_eq!(list[1]["initials"], "C");
+    assert_eq!(list[1]["unread"], 8);
+    let first: i64 = rig
+        .models
+        .chats
+        .borrow()
+        .iter()
+        .map(|r| i64::from(r.unread))
+        .sum();
+    assert_eq!(list[0]["unread"], first);
+    assert_eq!(i64::from(rig.hub.unread_total), first + 8);
+    assert_eq!(rig.hub.current_account, DEMO_ACCOUNT);
+    rig.finish();
+}
+
+#[test]
+fn switching_shows_the_other_account_s_chats_at_once_and_back() {
+    let mut rig = two_accounts();
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    let firsts = rig.models.chat_titles();
+    rig.hub.switch_account(DEMO_SECOND_ACCOUNT.to_owned());
+    assert_eq!(
+        rig.models.chat_titles(),
+        ["Fútbol de los sábados", "Lucas", "Note to Self"],
+        "from what was already loaded, before any answer"
+    );
+    assert_eq!(rig.models.message_count(), 0, "no chat open");
+    assert!(rig.hub.current_chat_id.is_empty());
+    assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+    rig.settle();
+    rig.hub.open_chat("two-lucas".to_owned());
+    rig.settle();
+    assert!(rig.models.message_count() > 0);
+    rig.hub.switch_account(DEMO_ACCOUNT.to_owned());
+    assert_eq!(rig.models.chat_titles(), firsts);
+    rig.hub.switch_account("nobody".to_owned());
+    assert_eq!(
+        rig.hub.current_account, DEMO_ACCOUNT,
+        "unknown ids are ignored"
+    );
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn a_message_to_the_other_account_notifies_and_its_click_switches_there() {
+    let mut rig = two_accounts();
+    rig.take_notes();
+    let shown_before = rig.models.chat_titles();
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: second(),
+        message: from("w-1", "two-lucas", "Lucas", "¿Y?"),
+    }]);
+    let notes = rig.take_notes();
+    let [NotifyOp::Show(toast)] = notes.as_slice() else {
+        panic!("one notification, got {notes:?}");
+    };
+    assert_eq!(toast.title, "Lucas · Club");
+    assert_eq!(toast.body, "¿Y?");
+    assert_eq!(
+        rig.models.chat_titles(),
+        shown_before,
+        "the shown list is untouched"
+    );
+    rig.hub.notification_activated(&toast.group);
+    assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+    assert_eq!(rig.hub.current_chat_title, "Lucas");
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn the_other_account_s_reads_update_its_badge_and_close_its_notification() {
+    let mut rig = two_accounts();
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: second(),
+        message: from("w-1", "two-lucas", "Lucas", "¿Y?"),
+    }]);
+    rig.take_notes();
+    let mut lucas = rig
+        .hub
+        .others
+        .get(&second())
+        .and_then(|l| l.get(&ChatId::try_from("two-lucas").unwrap()))
+        .cloned()
+        .unwrap();
+    lucas.unread_count = 0;
+    rig.hub.apply_events(vec![Event::ChatUpdated {
+        account: second(),
+        chat: lucas,
+    }]);
+    assert_eq!(
+        account_list(&rig)[1]["unread"],
+        5,
+        "only the group's 5 are left"
+    );
+    let notes = rig.take_notes();
+    assert!(
+        matches!(notes.as_slice(), [NotifyOp::Close(Group::Chat(a, c))] if *a == second() && c.as_str() == "two-lucas"),
+        "{notes:?}"
+    );
+    rig.finish();
+}
+
+#[test]
+fn open_chat_finds_a_chat_in_any_account() {
+    let mut rig = rig(FakeBackend::demo_static_two_accounts, Some("two-futbol"));
+    rig.hub.refresh();
+    rig.settle();
+    assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+    assert_eq!(rig.hub.current_chat_title, "Fútbol de los sábados");
+    rig.finish();
+}

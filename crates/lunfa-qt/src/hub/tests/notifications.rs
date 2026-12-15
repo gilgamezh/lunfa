@@ -1,0 +1,355 @@
+use super::*;
+
+#[test]
+fn nothing_notifies_before_the_queue_is_drained() {
+    let mut rig = rig(FakeBackend::demo_static, None);
+    // By hand, before the core's own events: the account is known, `ready` is not.
+    rig.hub.apply_events(vec![Event::Accounts {
+        request_id: RequestId(999),
+        accounts: vec![AccountSummary {
+            id: Rig::account(),
+            name: None,
+        }],
+    }]);
+    rig.arrive(from("n-1", "chat-martin", "Martín", "backlog"));
+    assert_eq!(rig.take_notes(), Vec::new(), "still draining");
+    rig.hub.apply_events(vec![Event::StartupState {
+        request_id: None,
+        state: StartupState::DrainQueue,
+        account: None,
+        elapsed_ms: 0,
+        failure: None,
+    }]);
+    rig.arrive(from("n-2", "chat-martin", "Martín", "backlog"));
+    assert_eq!(rig.take_notes(), Vec::new(), "still draining");
+    rig.hub.apply_events(vec![Event::StartupState {
+        request_id: None,
+        state: StartupState::Ready,
+        account: None,
+        elapsed_ms: 0,
+        failure: None,
+    }]);
+    rig.arrive(from("n-3", "chat-martin", "Martín", "¿venís?"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
+    rig.finish();
+}
+
+#[test]
+fn a_reconnect_shows_in_the_header_and_its_backlog_does_not_notify() {
+    let mut rig = rig(FakeBackend::demo_static, None);
+    rig.hub.apply_events(vec![
+        Event::Accounts {
+            request_id: RequestId(999),
+            accounts: vec![AccountSummary {
+                id: Rig::account(),
+                name: None,
+            }],
+        },
+        Event::StartupState {
+            request_id: None,
+            state: StartupState::Ready,
+            account: None,
+            elapsed_ms: 0,
+            failure: None,
+        },
+    ]);
+    assert_eq!(rig.hub.connection, "");
+    let connection = |state| Event::ConnectionState {
+        request_id: None,
+        account: Rig::account(),
+        state,
+    };
+    rig.hub
+        .apply_events(vec![connection(ConnectionState::Offline)]);
+    assert_eq!(rig.hub.connection, "offline");
+    rig.hub
+        .apply_events(vec![connection(ConnectionState::Connecting)]);
+    assert_eq!(rig.hub.connection, "connecting");
+    rig.hub
+        .apply_events(vec![connection(ConnectionState::CatchingUp)]);
+    assert_eq!(rig.hub.connection, "catching_up");
+    rig.arrive(from("r-1", "chat-martin", "Martín", "backlog"));
+    assert_eq!(rig.take_notes(), Vec::new(), "the reconnect's backlog");
+    rig.hub
+        .apply_events(vec![connection(ConnectionState::Connected)]);
+    assert_eq!(rig.hub.connection, "");
+    rig.arrive(from("r-2", "chat-martin", "Martín", "¿venís?"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "¿venís?".into())]);
+    // Another account's connection isn't this window's.
+    rig.hub.apply_events(vec![Event::ConnectionState {
+        request_id: None,
+        account: AccountId::try_from("someone-else").unwrap(),
+        state: ConnectionState::Offline,
+    }]);
+    assert_eq!(rig.hub.connection, "");
+    rig.finish();
+}
+
+#[test]
+fn messages_notify_unless_ours_or_on_screen() {
+    let mut rig = Rig::demo();
+    assert!(rig.hub.notifications.live(), "the demo core reported ready");
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    rig.take_notes();
+
+    // Ours (sent from the phone, say): never.
+    let mine = Message {
+        from_me: true,
+        sender_name: None,
+        ..incoming("n-1", "group-asado")
+    };
+    rig.arrive(mine);
+    assert_eq!(rig.take_notes(), Vec::new());
+
+    // The open chat while it's on screen: no; scrolled up or the window inactive: yes.
+    rig.hub.set_viewing(true);
+    rig.arrive(from("n-2", "chat-martin", "Martín", "uno"));
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    rig.hub.set_viewing(false);
+    rig.arrive(from("n-3", "chat-martin", "Martín", "dos"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "dos".into())]);
+
+    // Another chat: yes, titled from the chat list, with the sender in groups.
+    rig.hub.set_viewing(true);
+    rig.arrive(from("n-4", "group-asado", "Lucía", "Llevo el vino"));
+    assert_eq!(
+        rig.take_shown(),
+        [("Asado del domingo".into(), "Lucía: Llevo el vino".into())]
+    );
+    rig.finish();
+}
+
+#[test]
+fn reading_the_chat_closes_its_notification() {
+    let mut rig = Rig::demo();
+    rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+    rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+    assert_eq!(
+        rig.take_shown(),
+        [
+            ("Martín".into(), "uno".into()),
+            ("Martín (2)".into(), "dos".into())
+        ]
+    );
+    // Read here: open it on screen; the core marks it read and sends unread 0.
+    rig.hub.set_viewing(true);
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    assert_eq!(rig.badge("chat-martin"), (0, String::new()));
+    let martin = ChatId::try_from("chat-martin").unwrap();
+    assert_eq!(
+        rig.take_notes(),
+        [NotifyOp::Close(Group::Chat(Rig::account(), martin))]
+    );
+    rig.finish();
+}
+
+#[test]
+fn clicking_a_notification_opens_its_chat_and_restarts_the_count() {
+    let mut rig = Rig::demo();
+    rig.arrive(from("n-1", "group-asado", "Lucía", "uno"));
+    let asado = Group::Chat(Rig::account(), ChatId::try_from("group-asado").unwrap());
+    rig.take_notes();
+    rig.hub.notification_activated(&asado);
+    assert_eq!(rig.hub.current_chat_title, "Asado del domingo");
+    assert_eq!(rig.take_notes(), [NotifyOp::Close(asado.clone())]);
+    rig.settle();
+    rig.take_notes();
+    rig.arrive(from("n-2", "group-asado", "Lucía", "dos"));
+    assert_eq!(
+        rig.take_shown(),
+        [("Asado del domingo".into(), "Lucía: dos".into())],
+        "not (2): the clicked one is gone"
+    );
+    rig.finish();
+}
+
+#[test]
+fn the_privacy_level_changes_the_text_and_is_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut().push(p.privacy);
+        }
+    }));
+    assert_eq!(rig.hub.notification_privacy, "name_and_message");
+    rig.arrive(from("n-1", "chat-martin", "Martín", "secreto"));
+    rig.take_notes();
+
+    rig.hub.set_notification_privacy("name_only".into());
+    assert_eq!(rig.hub.notification_privacy, "name_only");
+    let martin = ChatId::try_from("chat-martin").unwrap();
+    assert_eq!(
+        rig.take_notes(),
+        [NotifyOp::Close(Group::Chat(Rig::account(), martin))],
+        "the old text goes"
+    );
+    rig.arrive(from("n-2", "chat-martin", "Martín", "secreto"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "New message".into())]);
+
+    rig.hub.set_notification_privacy("nothing".into());
+    rig.take_notes();
+    rig.arrive(from("n-3", "chat-martin", "Martín", "secreto"));
+    assert_eq!(rig.take_shown(), [("Lunfa".into(), "New message".into())]);
+
+    rig.hub.set_notification_privacy("loud".into());
+    rig.hub.set_notification_privacy("nothing".into());
+    assert_eq!(rig.hub.notification_privacy, "nothing");
+    assert_eq!(
+        *saved.borrow(),
+        [Privacy::NameOnly, Privacy::Nothing],
+        "saved once per real change"
+    );
+    rig.finish();
+}
+
+#[test]
+fn notifications_can_be_turned_off_and_the_switches_are_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut().push(p);
+        }
+    }));
+    assert!(rig.hub.notifications_enabled);
+    assert!(
+        !rig.hub.draw_attention,
+        "off by default, as in Signal Desktop"
+    );
+    rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+    rig.take_notes();
+
+    rig.hub.set_notifications_enabled(false);
+    rig.hub.set_notifications_enabled(false);
+    assert!(!rig.hub.notifications_enabled);
+    let martin = ChatId::try_from("chat-martin").unwrap();
+    assert_eq!(
+        rig.take_notes(),
+        [NotifyOp::Close(Group::Chat(Rig::account(), martin))],
+        "what was shown goes"
+    );
+    rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+    assert_eq!(rig.take_notes(), [], "nothing new shows");
+
+    rig.hub.set_draw_attention(true);
+    rig.arrive(from("n-2b", "chat-martin", "Martín", "dos y medio"));
+    assert_eq!(
+        rig.take_notes(),
+        [],
+        "attention alone shows no notification"
+    );
+    rig.hub.set_notifications_enabled(true);
+    rig.arrive(from("n-3", "chat-martin", "Martín", "tres"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "tres".into())]);
+    let on = Prefs {
+        draw_attention: true,
+        ..Prefs::default()
+    };
+    assert_eq!(
+        *saved.borrow(),
+        [
+            Prefs {
+                enabled: false,
+                ..Prefs::default()
+            },
+            Prefs {
+                enabled: false,
+                ..on
+            },
+            on
+        ],
+        "saved once per real change"
+    );
+    rig.finish();
+}
+
+#[test]
+fn the_badge_can_count_chats_and_the_choice_is_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut().push(p.badge);
+        }
+    }));
+    assert_eq!(rig.hub.badge_count, "messages", "Signal Desktop's default");
+    let rows = rig.models.chats.borrow().clone();
+    let messages: i32 = rows.iter().map(|r| r.unread).sum();
+    let chats = i32::try_from(rows.iter().filter(|r| r.unread > 0).count()).unwrap();
+    assert!(messages > chats, "the demo has a chat with several unread");
+    rig.hub.set_badge_count("chats".into());
+    assert_eq!(rig.hub.badge_count, "chats");
+    assert_eq!(rig.hub.unread_total, chats);
+    assert_eq!(
+        rig.hub.tray_icon,
+        crate::tray::icon_file(u32::try_from(chats).unwrap())
+    );
+    rig.hub.set_badge_count("muted".into());
+    rig.hub.set_badge_count("chats".into());
+    rig.hub.set_badge_count("messages".into());
+    assert_eq!(rig.hub.unread_total, messages);
+    assert_eq!(
+        *saved.borrow(),
+        [BadgeCount::Chats, BadgeCount::Messages],
+        "saved once per real change"
+    );
+    rig.finish();
+}
+
+#[test]
+fn the_sound_switch_reaches_the_notifications_and_is_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut().push(p.sound);
+        }
+    }));
+    assert!(!rig.hub.notification_sound, "off, as in Signal Desktop");
+    assert!(
+        !rig.hub.sound_available,
+        "the test notifier can't play sounds"
+    );
+    let sounds = |rig: &Rig| -> Vec<bool> {
+        rig.take_notes()
+            .into_iter()
+            .filter_map(|op| match op {
+                NotifyOp::Show(t) => Some(t.sound),
+                NotifyOp::Close(_) => None,
+            })
+            .collect()
+    };
+    rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+    assert_eq!(sounds(&rig), [false]);
+    rig.hub.set_notification_sound(true);
+    rig.hub.set_notification_sound(true);
+    rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
+    assert_eq!(sounds(&rig), [true]);
+    assert_eq!(*saved.borrow(), [true]);
+    rig.finish();
+}
+
+#[test]
+fn the_sound_switch_shows_only_with_a_notifier_that_controls_sound() {
+    #[derive(Debug)]
+    struct Loud;
+    impl Notifier for Loud {
+        fn apply(&self, _ops: Vec<NotifyOp>) {}
+        fn controls_sound(&self) -> bool {
+            true
+        }
+    }
+    let mut rig = Rig::demo();
+    rig.hub.set_notifier(Box::new(Loud));
+    assert!(rig.hub.sound_available);
+    rig.hub.set_notifier(Box::new(NoNotifier));
+    assert!(!rig.hub.sound_available);
+    rig.finish();
+}

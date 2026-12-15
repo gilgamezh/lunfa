@@ -28,9 +28,11 @@ use sqlx::sqlite::{
 use sqlx::{ConnectOptions as _, Connection as _};
 use zeroize::Zeroizing;
 
+mod history;
 mod read;
 mod write;
 
+pub use history::PendingHistory;
 pub use read::PREVIEW_MAX_CHARS;
 pub use write::{
     Batch, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
@@ -317,7 +319,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_214_120_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_215_120_000);
         sample(&db).await;
         db.close().await;
     }
@@ -339,7 +341,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 2);
+        assert_eq!(applied, 3);
         db.close().await;
     }
 

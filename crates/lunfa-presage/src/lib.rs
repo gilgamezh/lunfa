@@ -50,7 +50,7 @@ pub const BACKFILL_MARKER: &str = "app-db-backfilled";
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -120,6 +120,9 @@ pub struct PresageBackend {
     history: Option<std::sync::mpsc::Sender<HistoryReport>>,
     /// Running history transfers, stopped if the backend goes away first.
     transfers: RefCell<Vec<Transfer>>,
+    /// Accounts whose history transfer this run started, or whose app database was
+    /// checked for one to resume ([`Self::resume_transfer`]).
+    history_checked: RefCell<HashSet<AccountId>>,
     /// Each account's app database, once the core opens it ([`Backend::attach_app_db`]).
     /// Watches, so a transfer that started first can wait for it.
     app_dbs: RefCell<HashMap<AccountId, watch::Sender<Option<AppDb>>>>,
@@ -196,6 +199,7 @@ impl PresageBackend {
             updates_rx: Mutex::new(updates_rx),
             history: None,
             transfers: RefCell::new(Vec::new()),
+            history_checked: RefCell::new(HashSet::new()),
             app_dbs: RefCell::new(HashMap::new()),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
@@ -235,7 +239,9 @@ impl PresageBackend {
         manager: &Registered,
         report: std::sync::mpsc::Sender<HistoryReport>,
     ) {
-        let pending = match transfer::Pending::from_linked(manager) {
+        // This run owns the account's transfer: no resume of an older one.
+        self.history_checked.borrow_mut().insert(account.clone());
+        let pending = match transfer::Pending::from_linked(manager, self.archive_path(account)) {
             Ok(Some(pending)) => pending,
             Ok(None) => {
                 tracing::info!("the phone did not offer message history");
@@ -254,7 +260,55 @@ impl PresageBackend {
         let app_db = self.app_db_watch(account).subscribe();
         let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
         let task = tokio::task::spawn_local(async move {
-            send_report(&report, pending.run(app_db, &progress).await);
+            send_report(&report, Box::pin(pending.run(app_db, &progress)).await);
+        });
+        self.transfers.borrow_mut().push(Transfer(task));
+    }
+
+    /// Where `account`'s downloaded history archive is kept until its import commits.
+    fn archive_path(&self, account: &AccountId) -> PathBuf {
+        lunfa_core::storage::account_dir(&self.server_dir, account).join(transfer::ARCHIVE_FILE)
+    }
+
+    /// Resumes a history transfer an earlier run kept in `account`'s app database (a
+    /// quit or crash before its import committed), once the database and the account
+    /// are both open, and only once per run.
+    fn resume_transfer(&self, account: &AccountId, live: &Handle) {
+        if self.history_checked.borrow().contains(account) {
+            return;
+        }
+        let watch = self.app_db_watch(account);
+        let Some(db) = watch.borrow().clone() else {
+            return;
+        };
+        self.history_checked.borrow_mut().insert(account.clone());
+        let manager = live.manager.clone();
+        let archive_path = self.archive_path(account);
+        let app_db = watch.subscribe();
+        let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
+        let report = self.history.clone();
+        let task = tokio::task::spawn_local(async move {
+            let kept = match db.pending_history().await {
+                Ok(Some(kept)) => kept,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read a kept history transfer");
+                    return;
+                }
+            };
+            tracing::info!(?kept, "resuming the history transfer");
+            let pending = match transfer::Pending::resume(&manager, kept, archive_path) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not resume the history transfer");
+                    return;
+                }
+            };
+            drop(manager);
+            let ended = Box::pin(pending.run(app_db, &progress)).await;
+            if let Some(report) = &report {
+                send_report(report, ended);
+            }
         });
         self.transfers.borrow_mut().push(Transfer(task));
     }
@@ -751,6 +805,7 @@ impl Backend for PresageBackend {
             .collect();
         for (account, handle) in &live {
             self.start_mirror(account, handle);
+            self.resume_transfer(account, handle);
         }
         drop(live);
         let mut updates = self.updates_rx.lock().await;

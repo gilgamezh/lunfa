@@ -221,8 +221,12 @@ What B means in practice:
   stays a counting spike.
 - M1 adds a contract change (a command to accept history at link time, events for its
   progress) in its own PR, with the demo version in `fake.rs`.
-- M1 keeps the encrypted archive and its one-time key in the encrypted app database
-  until the import commits, so a crash or a quit can resume instead of losing the offer.
+- M1 keeps the one-time key in the encrypted app database (`history_import`) and the
+  downloaded archive, still encrypted under that key, as `history-archive.enc` next to
+  it, until the import commits, so a crash or a quit can resume instead of losing the
+  offer (done 15/12/2026; the archive is a file because SQLite caps a blob at 1 GB and
+  archives go up to 2 GiB). A transfer that stopped on a network or database error is
+  retried at each start, 3 runs at most.
 
 ## Live test on Nico's machine (staging)
 

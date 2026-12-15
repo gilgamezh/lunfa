@@ -399,6 +399,7 @@ mod tests {
                 assert_eq!(find(them, 20).await, Some(Chat::Group(key)));
                 assert_eq!(find(them, 30).await, None, "not stored");
                 assert_eq!(find(me, 10).await, None, "someone else's message");
+                presage::store::Store::close(&store).await.unwrap();
             });
     }
 

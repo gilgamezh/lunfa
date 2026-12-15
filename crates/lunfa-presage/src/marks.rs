@@ -51,6 +51,16 @@ impl Marks {
         Ok(Self { pool })
     }
 
+    /// Closes the connection and waits for it. Call before the process exits: a
+    /// connection still closing on sqlx's worker thread races SQLite's exit cleanup.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests close marks for now")
+    )]
+    pub(crate) async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// The time of the newest message read in `chat`; 0 if none was.
     ///
     /// # Errors
@@ -115,11 +125,12 @@ mod tests {
             assert_eq!(marks.raise(&chat, 100).await.unwrap(), 200);
             assert_eq!(marks.get(&chat).await.unwrap(), 200);
             assert_eq!(marks.raise(&chat, 300).await.unwrap(), 200);
-            drop(marks);
+            marks.close().await;
 
             let marks = Marks::open(&path).await.unwrap();
             assert_eq!(marks.get(&chat).await.unwrap(), 300);
             assert_eq!(marks.get(&other).await.unwrap(), 0);
+            marks.close().await;
         });
     }
 }

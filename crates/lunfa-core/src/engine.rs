@@ -690,7 +690,9 @@ async fn run<B, F, S>(
         )
         .await;
     }
-    // Open databases must be closed before the process exits (see `AppDb`).
+    // Open databases must be closed before the process exits (see `AppDb`): the
+    // backend's first, since its tasks write to the app databases.
+    backend.close().await;
     for (_, db) in startup.databases {
         db.close().await;
     }

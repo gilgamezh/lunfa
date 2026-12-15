@@ -389,4 +389,12 @@ pub trait Backend {
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
         let _ = (account, db);
     }
+
+    /// Stops the backend's own tasks and closes its databases, waiting for them. The
+    /// core calls it once, when it stops, before it closes the app databases; nothing is
+    /// called after it. A pool left to close by itself is closed on sqlx's worker
+    /// threads, and if the process exits meanwhile, SQLCipher's close races the exit
+    /// cleanup and the app crashes on quit. The default does nothing: a backend that
+    /// keeps nothing open.
+    async fn close(&self) {}
 }

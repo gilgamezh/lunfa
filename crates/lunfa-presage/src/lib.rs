@@ -145,6 +145,15 @@ impl Drop for Transfer {
     }
 }
 
+impl Transfer {
+    /// Aborts the task and waits until it is gone, so whatever it held (database
+    /// connections) is dropped.
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
 /// A loaded account and its receive loop.
 #[derive(Debug)]
 struct Live {
@@ -577,6 +586,10 @@ impl Backend for PresageBackend {
                 let name = own_name(&store).await;
                 accounts.push(AccountSummary { id, name });
             }
+            // Closed here, not left to sqlx's worker threads (see `Backend::close`).
+            if let Err(err) = presage::store::Store::close(&store).await {
+                tracing::warn!(error = %err, "could not close the presage store");
+            }
         }
         Ok(accounts)
     }
@@ -901,6 +914,28 @@ impl Backend for PresageBackend {
                 ));
             }
         }
+    }
+
+    async fn close(&self) {
+        // Stop every task first, so none holds a connection, then close the pools.
+        let transfers = std::mem::take(&mut *self.transfers.borrow_mut());
+        for transfer in transfers {
+            transfer.stop().await;
+        }
+        let mirrors = std::mem::take(&mut *self.mirrors.borrow_mut());
+        for (_, (_, task)) in mirrors {
+            task.stop().await;
+        }
+        let live = std::mem::take(&mut *self.live.borrow_mut());
+        for (_, mut live) in live {
+            live.task.abort();
+            let _ = (&mut live.task).await;
+            live.handle.marks.close().await;
+            if let Err(err) = presage::store::Store::close(live.handle.manager.store()).await {
+                tracing::warn!(error = %err, "could not close the presage store");
+            }
+        }
+        tracing::debug!("presage backend closed");
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
@@ -1284,6 +1319,16 @@ mod tests {
         assert_eq!(block_on(b.accounts()).unwrap(), Vec::new());
         let path = b.store_path(&slot(1).unwrap());
         assert!(!path.exists(), "listing accounts must not create a store");
+    }
+
+    #[test]
+    fn closing_a_backend_with_nothing_loaded_is_harmless() {
+        let (_root, b) = backend(Server::Staging);
+        block_on(async {
+            assert_eq!(b.accounts().await.unwrap(), Vec::new());
+            b.close().await;
+            b.close().await;
+        });
     }
 
     #[test]

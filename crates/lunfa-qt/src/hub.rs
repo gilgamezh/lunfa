@@ -15,7 +15,7 @@
 //!   The work is in `hub/`, one module per feature: startup, accounts, chats, messages,
 //!   notifications, shortcuts, attachments, and `events` for the core's events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use lunfa_core::{
@@ -145,6 +145,11 @@ pub(crate) struct UiHub {
     save_settings: Box<dyn FnMut(Change)>,
     /// The shortcuts in use, the person's changes included.
     shortcuts: Shortcuts,
+    /// When this run started (the hub's clock): older reactions never notify.
+    started_ms: u64,
+    /// Reactions to our messages already notified (or seen on screen): message, who and
+    /// when, so a message's next update doesn't notify them again.
+    seen_reactions: HashSet<(MessageId, Option<String>, u64)>,
     /// Thumbnails loaded so far, as `data:` URLs (memory only).
     thumbnails: ThumbnailCache,
     /// Thumbnails that could not be loaded, and why. A retry clears the entry.
@@ -224,6 +229,7 @@ pub(crate) struct UiHub {
     sound_available: bool,
     /// "messages" or "chats".
     badge_count: String,
+    reaction_notifications: bool,
     viewer_open: bool,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
@@ -260,6 +266,7 @@ impl UiHub {
         prefs: Prefs,
     ) -> Self {
         let waiting = String::from("…");
+        let started_ms = clock.now_ms();
         Self {
             commands,
             sink,
@@ -283,6 +290,8 @@ impl UiHub {
             tray_group: None,
             save_settings: Box::new(|_| {}),
             shortcuts: Shortcuts::default(),
+            started_ms,
+            seen_reactions: HashSet::new(),
             thumbnails: ThumbnailCache::default(),
             attachment_problems: HashMap::new(),
             viewer: None,
@@ -342,6 +351,7 @@ impl UiHub {
             notification_sound: prefs.sound,
             sound_available: false,
             badge_count: prefs.badge.as_str().to_owned(),
+            reaction_notifications: prefs.reactions,
             viewer_open: false,
             viewer_source: String::new(),
             viewer_preview: String::new(),
@@ -597,6 +607,12 @@ impl UiHub {
         Member = badge_count,
         Notify = badge_count_changed
     );
+    // Reactions to our messages notify too.
+    qproperty!(
+        "reactionNotifications",
+        Member = reaction_notifications,
+        Notify = reaction_notifications_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -695,6 +711,8 @@ impl UiHub {
     fn sound_available_changed(&mut self);
     #[qsignal]
     fn badge_count_changed(&mut self);
+    #[qsignal]
+    fn reaction_notifications_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
 
@@ -944,6 +962,12 @@ impl UiHub {
     #[qslot]
     fn set_badge_count(&mut self, name: String) {
         notifications::set_badge_count(self, name);
+    }
+
+    /// Whether reactions to our messages notify. Saved for the next start.
+    #[qslot]
+    fn set_reaction_notifications(&mut self, on: bool) {
+        notifications::set_reaction_notifications(self, on);
     }
 
     /// A key press in the settings screen, while it waits for action `id`'s new keys

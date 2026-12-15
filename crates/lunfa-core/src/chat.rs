@@ -123,6 +123,32 @@ pub struct ChatSummary {
     pub last_activity_ms: u64,
     /// Messages not read yet.
     pub unread_count: u32,
+    /// Until when the chat is muted (ms since the epoch), as set on any of the account's
+    /// devices; [`MUTED_FOREVER_MS`] for "always". `None`, or a time in the past: not
+    /// muted. Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_until_ms: Option<u64>,
+    /// The text typed and not sent yet, kept on this device only
+    /// ([`Command::SetDraft`](crate::Command::SetDraft)). Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// Where the timeline was left: a message and the pixel offset of its top from the
+    /// view's top ([`Command::SetScrollAnchor`](crate::Command::SetScrollAnchor)). This
+    /// device only; `None` means at the newest message. Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_anchor: Option<(MessageId, i32)>,
+}
+
+/// [`ChatSummary::muted_until_ms`] for a chat muted until it's unmuted: Signal's
+/// `i64::MAX`.
+pub const MUTED_FOREVER_MS: u64 = 9_223_372_036_854_775_807;
+
+impl ChatSummary {
+    /// Whether the chat is muted at `now_ms`.
+    #[must_use]
+    pub fn is_muted(&self, now_ms: u64) -> bool {
+        self.muted_until_ms.is_some_and(|until| until > now_ms)
+    }
 }
 
 /// Where one of our own messages is on its way.

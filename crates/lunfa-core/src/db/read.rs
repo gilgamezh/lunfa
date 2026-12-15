@@ -19,6 +19,27 @@ use crate::chat::{
     Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction,
 };
 
+/// What [`AppDb::local_state`] reads: the [`ChatSummary`] fields this device keeps
+/// beside a chat's messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatLocalState {
+    /// As [`ChatSummary::muted_until_ms`].
+    pub muted_until_ms: Option<u64>,
+    /// As [`ChatSummary::draft`].
+    pub draft: Option<String>,
+    /// As [`ChatSummary::scroll_anchor`].
+    pub scroll_anchor: Option<(MessageId, i32)>,
+}
+
+impl ChatLocalState {
+    /// Copies this into `row`.
+    pub fn fill(self, row: &mut ChatSummary) {
+        row.muted_until_ms = self.muted_until_ms;
+        row.draft = self.draft;
+        row.scroll_anchor = self.scroll_anchor;
+    }
+}
+
 /// The name shown for someone the database has no name for.
 const UNKNOWN_NAME: &str = "Unknown";
 
@@ -34,7 +55,8 @@ impl AppDb {
     /// allow.
     pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.title, c.last_activity_ms, \
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, c.draft, \
+                 c.scroll_message, c.scroll_offset_px, \
                  (SELECT count(*) FROM messages u \
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
@@ -88,6 +110,52 @@ impl AppDb {
         };
         drop(conn);
         self.page(chat, before_sent, before_seq, limit).await
+    }
+
+    /// Until when `chat` is muted ([`ChatSummary::muted_until_ms`]); `None` if it isn't,
+    /// or is not saved. For a backend that builds a list row elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a negative time.
+    pub async fn muted_until(&self, chat: &ChatId) -> Result<Option<u64>, DbError> {
+        let until: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT muted_until_ms FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        until
+            .flatten()
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()
+    }
+
+    /// What this device keeps about `chat` beside its messages (mute, draft, scroll
+    /// anchor), for a backend that builds a list row elsewhere. All empty for a chat that
+    /// is not saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a value it does not allow.
+    pub async fn local_state(&self, chat: &ChatId) -> Result<ChatLocalState, DbError> {
+        let row = sqlx::query(
+            "SELECT muted_until_ms, draft, scroll_message, scroll_offset_px \
+             FROM chats WHERE id = ?",
+        )
+        .bind(chat.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(ChatLocalState::default());
+        };
+        Ok(ChatLocalState {
+            muted_until_ms: row
+                .try_get::<Option<i64>, _>("muted_until_ms")?
+                .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+                .transpose()?,
+            draft: row.try_get("draft")?,
+            scroll_anchor: scroll_anchor(&row)?,
+        })
     }
 
     /// One chat's list row; `None` if it is not saved.
@@ -297,7 +365,26 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
         last_message_preview,
         last_activity_ms: to_u64(row.try_get("last_activity_ms")?, "chats.last_activity_ms")?,
         unread_count: u32::try_from(row.try_get::<i64, _>("unread")?).unwrap_or(u32::MAX),
+        muted_until_ms: row
+            .try_get::<Option<i64>, _>("muted_until_ms")?
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()?,
+        draft: row.try_get("draft")?,
+        scroll_anchor: scroll_anchor(row)?,
     })
+}
+
+/// A chat row's scroll anchor: both columns, or neither.
+fn scroll_anchor(row: &SqliteRow) -> Result<Option<(MessageId, i32)>, DbError> {
+    let message: Option<String> = row.try_get("scroll_message")?;
+    let offset: Option<i64> = row.try_get("scroll_offset_px")?;
+    match (message, offset) {
+        (Some(message), Some(offset)) => Ok(Some((
+            MessageId::try_from(message).map_err(|_| corrupt("chats.scroll_message"))?,
+            i32::try_from(offset).map_err(|_| corrupt("chats.scroll_offset_px"))?,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// The row's `name`, or [`UNKNOWN_NAME`].

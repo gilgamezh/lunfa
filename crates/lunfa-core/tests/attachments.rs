@@ -201,3 +201,123 @@ fn the_demo_answers_a_png_thumbnail() {
     // "\x89PNG\r\n\x1a\n" in base64.
     assert!(data.starts_with("iVBORw0KGgo"), "not a PNG");
 }
+
+/// Loads that take a while, like a CDN download.
+#[derive(Debug)]
+struct Slow(Sized);
+
+const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
+
+impl Backend for Slow {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn server(&self) -> Option<Server> {
+        None
+    }
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
+        self.0.accounts().await
+    }
+    async fn link_device(
+        &self,
+        name: &str,
+        url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        self.0.link_device(name, url).await
+    }
+    async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        self.0.chats(account).await
+    }
+    async fn messages(
+        &self,
+        a: &AccountId,
+        c: &ChatId,
+        b: Option<&MessageId>,
+        l: u32,
+    ) -> Result<MessagePage, BackendError> {
+        self.0.messages(a, c, b, l).await
+    }
+    async fn send_text(&self, a: &AccountId, c: &ChatId, t: &str) -> Result<Message, BackendError> {
+        self.0.send_text(a, c, t).await
+    }
+    async fn mark_read(
+        &self,
+        a: &AccountId,
+        c: &ChatId,
+        m: &MessageId,
+    ) -> Result<(), BackendError> {
+        self.0.mark_read(a, c, m).await
+    }
+    async fn load_attachment(
+        &self,
+        a: &AccountId,
+        c: &ChatId,
+        m: &MessageId,
+        id: &AttachmentId,
+        v: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        tokio::time::sleep(SLOW_LOAD).await;
+        self.0.load_attachment(a, c, m, id, v).await
+    }
+}
+
+/// Opening a chat must not wait for another chat's thumbnails: attachment loads run beside
+/// the other commands, a few at a time, and every one is still answered.
+#[test]
+fn slow_attachment_loads_do_not_hold_up_other_commands() {
+    let (core, mut events) = lunfa_core::Core::spawn(|| Slow(Sized(8))).unwrap();
+    let sender = core.sender();
+    let started = std::time::Instant::now();
+    let loads = 6_u64;
+    for id in 0..loads {
+        let Command::LoadAttachment {
+            account,
+            chat,
+            message,
+            attachment,
+            variant,
+            ..
+        } = load(AttachmentVariant::Thumbnail)
+        else {
+            unreachable!()
+        };
+        sender
+            .submit_blocking(Command::LoadAttachment {
+                request_id: RequestId(100 + id),
+                account,
+                chat,
+                message,
+                attachment,
+                variant,
+            })
+            .unwrap();
+    }
+    sender
+        .submit_blocking(Command::Ping {
+            request_id: RequestId(1),
+        })
+        .unwrap();
+    let mut answered = Vec::new();
+    let mut pong_after = None;
+    while answered.len() < usize::try_from(loads).unwrap() {
+        match events.blocking_recv().unwrap() {
+            Event::Pong { .. } => {
+                assert!(answered.is_empty(), "the ping waited for {answered:?}");
+                pong_after = Some(started.elapsed());
+            }
+            Event::AttachmentData { request_id, .. } => answered.push(request_id.0),
+            Event::Error {
+                request_id: Some(id),
+                message,
+                ..
+            } if id.0 >= 100 => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(pong_after.unwrap() < SLOW_LOAD, "{pong_after:?}");
+    answered.sort_unstable();
+    assert_eq!(answered, (100..100 + loads).collect::<Vec<_>>());
+    // Four at a time: six loads take two rounds, not six.
+    assert!(started.elapsed() < SLOW_LOAD * 4, "{:?}", started.elapsed());
+    core.shutdown().unwrap();
+}

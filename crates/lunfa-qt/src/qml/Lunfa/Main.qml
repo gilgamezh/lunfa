@@ -348,9 +348,36 @@ ApplicationWindow {
             onMessageClicked: window.hub.trayMessageClicked()
 
             menu: Platform.Menu {
+                id: trayMenu
                 Platform.MenuItem {
                     text: qsTr("Open Lunfa")
                     onTriggered: window.bringToFront()
+                }
+                // Two or more accounts: one line each, with its unread count; picking one
+                // shows its chats (#27). The same list as the account rail.
+                Platform.MenuSeparator { visible: accountRail.parsed.length > 1 }
+                Platform.MenuSeparator {
+                    id: trayAccountsEnd
+                    visible: accountRail.parsed.length > 1
+                }
+                // The accounts' lines, inserted before trayAccountsEnd (a Platform.Menu
+                // takes no repeater of its own).
+                Instantiator {
+                    model: accountRail.parsed.length > 1 ? accountRail.parsed : []
+                    delegate: Platform.MenuItem {
+                        required property var modelData
+                        text: modelData.menuText
+                        checkable: true
+                        checked: modelData.current
+                        onTriggered: {
+                            window.hub.switchAccount(modelData.id)
+                            window.bringToFront()
+                            checked = Qt.binding(() => modelData.current)
+                        }
+                    }
+                    onObjectAdded: (index, item) => trayMenu.insertItem(
+                        trayMenu.items.indexOf(trayAccountsEnd), item)
+                    onObjectRemoved: (index, item) => trayMenu.removeItem(item)
                 }
                 // Telegram Desktop's tray toggle: notifications off without opening
                 // the window.

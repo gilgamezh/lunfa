@@ -1004,3 +1004,71 @@ mod startup {
         core.shutdown().unwrap();
     }
 }
+
+/// Counts `close` calls; everything else is the plain fake's.
+#[derive(Debug)]
+struct Closing(FakeBackend, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl lunfa_core::Backend for Closing {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn server(&self) -> Option<lunfa_core::Server> {
+        self.0.server()
+    }
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, lunfa_core::BackendError> {
+        self.0.accounts().await
+    }
+    async fn link_device(
+        &self,
+        name: &str,
+        url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, lunfa_core::BackendError> {
+        self.0.link_device(name, url).await
+    }
+    async fn chats(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<lunfa_core::ChatSummary>, lunfa_core::BackendError> {
+        self.0.chats(account).await
+    }
+    async fn messages(
+        &self,
+        a: &AccountId,
+        c: &lunfa_core::ChatId,
+        b: Option<&lunfa_core::MessageId>,
+        l: u32,
+    ) -> Result<lunfa_core::MessagePage, lunfa_core::BackendError> {
+        self.0.messages(a, c, b, l).await
+    }
+    async fn send_text(
+        &self,
+        a: &AccountId,
+        c: &lunfa_core::ChatId,
+        t: &str,
+    ) -> Result<lunfa_core::Message, lunfa_core::BackendError> {
+        self.0.send_text(a, c, t).await
+    }
+    async fn mark_read(
+        &self,
+        a: &AccountId,
+        c: &lunfa_core::ChatId,
+        m: &lunfa_core::MessageId,
+    ) -> Result<(), lunfa_core::BackendError> {
+        self.0.mark_read(a, c, m).await
+    }
+    async fn close(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn shutdown_closes_the_backend_once() {
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&closed);
+    let (core, mut events) = Core::spawn(move || Closing(FakeBackend::new(), counter)).unwrap();
+    let _startup = until_ready_or_failed(&mut events);
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    core.shutdown().unwrap();
+    assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

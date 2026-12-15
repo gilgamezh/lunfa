@@ -53,10 +53,6 @@ impl Marks {
 
     /// Closes the connection and waits for it. Call before the process exits: a
     /// connection still closing on sqlx's worker thread races SQLite's exit cleanup.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests close marks for now")
-    )]
     pub(crate) async fn close(&self) {
         self.pool.close().await;
     }

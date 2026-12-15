@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::Handle;
-use crate::convert::{self, Changed, Chat, Text};
+use crate::convert::{self, CallNews, CallSignal, Changed, Chat, Text};
 use crate::history;
 use crate::marks::Marks;
 
@@ -43,6 +43,45 @@ pub(crate) enum Side {
     Text(Text),
     /// A reaction, edit or delete for another message.
     Change(Changed),
+    /// A call to us rang or ended.
+    Call(CallSignal),
+}
+
+/// Calls to us that rang and haven't ended, newest last, so the caller's hangup or our
+/// phone's call event can find the call's row. Kept in memory: a call that ends while
+/// Lunfa is closed keeps its "Incoming" row. Capped, so a lost ending can't pile up.
+#[derive(Debug, Default)]
+pub(crate) struct Ringing(std::collections::VecDeque<Rang>);
+
+#[derive(Debug)]
+struct Rang {
+    caller: ServiceId,
+    call_id: u64,
+    row: lunfa_core::MessageId,
+    video: bool,
+}
+
+impl Ringing {
+    /// How many calls are remembered at once.
+    const MAX: usize = 64;
+
+    fn rang(&mut self, rang: Rang) {
+        if self.0.len() == Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(rang);
+    }
+
+    /// The call's row and whether it was a video call; the call is forgotten, so only its
+    /// first ending counts.
+    fn ended(&mut self, caller: ServiceId, call_id: u64) -> Option<(lunfa_core::MessageId, bool)> {
+        let at = self
+            .0
+            .iter()
+            .position(|r| r.caller == caller && r.call_id == call_id)?;
+        let rang = self.0.remove(at)?;
+        Some((rang.row, rang.video))
+    }
 }
 
 /// How many side items wait for the mirror before the receive loop drops them (the next
@@ -94,6 +133,7 @@ pub(crate) async fn run(
     // the message first), saved once the row arrives.
     let mut waiting: Vec<Message> = Vec::new();
     let mut names = history::Names::default();
+    let mut ringing = Ringing::default();
     loop {
         let job = tokio::select! {
             job = jobs.recv() => match job {
@@ -101,7 +141,7 @@ pub(crate) async fn run(
                 None => break,
             },
             Some(item) = side.recv() => {
-                if let Err(err) = self::side(&db, &live, &mut names, &updates, &account, item).await {
+                if let Err(err) = self::side(&db, &live, &mut names, &mut ringing, &updates, &account, item).await {
                     tracing::warn!(error = %err, "could not save a change to the app database");
                 }
                 continue;
@@ -152,6 +192,7 @@ async fn side(
     db: &AppDb,
     live: &Handle,
     names: &mut history::Names,
+    ringing: &mut Ringing,
     updates: &mpsc::Sender<Update>,
     account: &AccountId,
     item: Side,
@@ -169,20 +210,62 @@ async fn side(
             if !apply_change(db, &target, &change).await? {
                 return Ok(());
             }
-            let Some(message) = db.message(&target).await.map_err(db_failed)? else {
-                return Ok(());
-            };
-            let account = account.clone();
-            // Best effort: the timeline reads the database again when it reopens.
-            if updates
-                .try_send(Update::MessageUpdated { account, message })
-                .is_err()
-            {
-                tracing::warn!("dropped a message update: the update queue is full");
-            }
-            Ok(())
+            push_updated(db, updates, account, &target).await
         }
+        Side::Call(signal) => match call_news(db, ringing, signal).await? {
+            Some(row) => push_updated(db, updates, account, &row).await,
+            None => Ok(()),
+        },
     }
+}
+
+/// Reads `target` back and pushes its new state to the UI.
+async fn push_updated(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    target: &lunfa_core::MessageId,
+) -> Result<(), BackendError> {
+    let Some(message) = db.message(target).await.map_err(db_failed)? else {
+        return Ok(());
+    };
+    let account = account.clone();
+    // Best effort: the timeline reads the database again when it reopens.
+    if updates
+        .try_send(Update::MessageUpdated { account, message })
+        .is_err()
+    {
+        tracing::warn!("dropped a message update: the update queue is full");
+    }
+    Ok(())
+}
+
+/// Remembers a call that rings, or writes how it ended into its row. Returns the row if
+/// its text changed.
+async fn call_news(
+    db: &AppDb,
+    ringing: &mut Ringing,
+    signal: CallSignal,
+) -> Result<Option<lunfa_core::MessageId>, BackendError> {
+    if let CallNews::Ringing { video, sent_at_ms } = signal.what {
+        if let Some(row) = convert::message_id(sent_at_ms, &signal.caller) {
+            ringing.rang(Rang {
+                caller: signal.caller,
+                call_id: signal.call_id,
+                row,
+                video,
+            });
+        }
+        return Ok(None);
+    }
+    let Some((row, video)) = ringing.ended(signal.caller, signal.call_id) else {
+        return Ok(None);
+    };
+    let Some(text) = signal.what.text(video) else {
+        return Ok(None);
+    };
+    let changed = db.set_call_text(&row, text).await.map_err(db_failed)?;
+    Ok(changed.then_some(row))
 }
 
 /// Applies a reaction, edit or delete to `target`. Returns whether it changed now (not
@@ -796,6 +879,70 @@ mod tests {
         assert!(deleted.extras.deleted && deleted.text.is_empty());
         assert!(deleted.extras.reactions.is_empty());
         assert_eq!(deleted.chat, them_chat());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_row_says_missed_or_declined_once_the_call_ends() {
+        use crate::convert::tests::{at, hangup, offer};
+        use presage::proto::call_message::hangup::Type as Hangup;
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut ringing = Ringing::default();
+        let ring = |ms, video| at(content(aci(THEM), offer(video)), ms);
+        let signal = |c: &presage::libsignal_service::content::Content| {
+            convert::call_signal(c, aci(ME)).unwrap()
+        };
+
+        let call = ring(40, true);
+        let row = convert::text(&call, aci(ME)).unwrap();
+        save_chat(&f.db, &f.store, &row.chat).await.unwrap();
+        save_text(&f.db, &f.store, &mut names, &row).await.unwrap();
+        let row = row.id().unwrap();
+        assert_eq!(
+            call_news(&f.db, &mut ringing, signal(&call)).await.unwrap(),
+            None
+        );
+
+        // An ending for a call we never saw ring changes nothing.
+        let mut other = signal(&at(content(aci(THEM), hangup(Hangup::HangupNormal)), 45));
+        other.call_id = 8;
+        assert_eq!(call_news(&f.db, &mut ringing, other).await.unwrap(), None);
+
+        let gave_up = signal(&at(content(aci(THEM), hangup(Hangup::HangupNormal)), 50));
+        assert_eq!(
+            call_news(&f.db, &mut ringing, gave_up).await.unwrap(),
+            Some(row.clone())
+        );
+        let saved = f.db.message(&row).await.unwrap().unwrap();
+        assert_eq!(saved.text, convert::MISSED_VIDEO_CALL);
+        assert_eq!(saved.extras.kind, lunfa_core::MessageKind::Call);
+        assert_eq!(
+            call_news(&f.db, &mut ringing, gave_up).await.unwrap(),
+            None,
+            "only the first ending counts"
+        );
+
+        // Answered on the phone: the caller's later hangup doesn't make it missed.
+        let call = ring(60, false);
+        let answered = convert::text(&call, aci(ME)).unwrap();
+        save_text(&f.db, &f.store, &mut names, &answered)
+            .await
+            .unwrap();
+        call_news(&f.db, &mut ringing, signal(&call)).await.unwrap();
+        let accepted = signal(&at(content(aci(THEM), hangup(Hangup::HangupAccepted)), 70));
+        assert_eq!(
+            call_news(&f.db, &mut ringing, accepted).await.unwrap(),
+            None
+        );
+        assert_eq!(call_news(&f.db, &mut ringing, gave_up).await.unwrap(), None);
+        let answered =
+            f.db.message(&answered.id().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(answered.text, convert::INCOMING_VOICE_CALL);
+
         f.close().await;
     }
 }

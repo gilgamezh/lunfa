@@ -157,6 +157,13 @@ pub(crate) fn matrix(cli: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Shell: wait (up to 10 s) until something owns `org.freedesktop.secrets` on the session
+/// bus, or exit 91.
+const WAIT_FOR_SECRETS: &str = "i=0; until dbus-send --session --print-reply \
+     --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+     string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; do \
+     i=$((i+1)); [ $i -ge 100 ] && exit 91; sleep 0.1; done; ";
+
 fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     let home = dir.join("home");
     let data = dir.join("data");
@@ -184,7 +191,15 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
              || exit 90; "
         }
     };
-    let script = format!("{start}exec \"$0\" --servers staging --diagnose");
+    // gnome-keyring-daemon can return before it owns org.freedesktop.secrets on the
+    // bus; on a slow CI runner the diagnose then finds no Secret Service. Wait up to
+    // 10 s for the name, so the row tests the keyring, not the race.
+    let wait = if start.is_empty() {
+        ""
+    } else {
+        WAIT_FOR_SECRETS
+    };
+    let script = format!("{start}{wait}exec \"$0\" --servers staging --diagnose");
     let started = Instant::now();
     let output = Command::new("timeout")
         .arg(ROW_LIMIT.as_secs().to_string())
@@ -205,6 +220,7 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     match output.status.code() {
         Some(90) => bail!("gnome-keyring-daemon did not start"),
+        Some(91) => bail!("gnome-keyring-daemon started but never took org.freedesktop.secrets"),
         Some(124) => bail!("hung: no answer within {} s", ROW_LIMIT.as_secs()),
         _ => {}
     }

@@ -23,8 +23,8 @@
 use std::time::Duration;
 
 use futures::AsyncReadExt as _;
-use lunfa_core::BackendError;
 use lunfa_core::db::AppDb;
+use lunfa_core::{AccountId, BackendError, HistoryImport, HistoryImportFailure, Update};
 use presage::libsignal_service::configuration::{Endpoint, ServiceCredentials};
 use presage::libsignal_service::prelude::PushService;
 use presage::libsignal_service::protocol::Aci;
@@ -33,7 +33,7 @@ use presage::libsignal_service::utils::TryIntoE164 as _;
 use presage::proto::AttachmentPointer;
 use presage::proto::attachment_pointer::AttachmentIdentifier;
 use reqwest::{Method, StatusCode};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use url::Url;
 use zeroize::Zeroizing;
@@ -87,6 +87,66 @@ pub enum HistoryTransfer {
 
 /// What the backend reports once a history transfer ends.
 pub type HistoryReport = Result<HistoryTransfer, BackendError>;
+
+/// Where a transfer reports its progress: as [`Update::HistoryImport`] for the UI.
+#[derive(Debug, Clone)]
+pub(crate) struct Progress {
+    updates: mpsc::Sender<Update>,
+    account: AccountId,
+}
+
+impl Progress {
+    pub(crate) fn new(updates: mpsc::Sender<Update>, account: AccountId) -> Self {
+        Self { updates, account }
+    }
+
+    /// Pushes one state. Waits for room rather than dropping it: the end state must
+    /// arrive.
+    pub(crate) async fn report(&self, progress: HistoryImport) {
+        let update = Update::HistoryImport {
+            account: self.account.clone(),
+            progress,
+        };
+        if self.updates.send(update).await.is_err() {
+            tracing::debug!("nobody reads updates any more");
+        }
+    }
+}
+
+/// The state that ends a transfer, given how it ended and the last state reported before
+/// that. An error is blamed on the step it happened in.
+pub(crate) fn end_state(report: &HistoryReport, last: Option<&HistoryImport>) -> HistoryImport {
+    let failed = |reason| HistoryImport::Failed { reason };
+    match report {
+        Ok(HistoryTransfer::Imported(_, report)) => HistoryImport::Done {
+            chats: report.chats,
+            messages: report
+                .messages_inserted
+                .saturating_add(report.messages_merged),
+            skipped: report
+                .skipped
+                .values()
+                .fold(0_u64, |sum, n| sum.saturating_add(*n)),
+        },
+        Ok(HistoryTransfer::Read(_)) => failed(HistoryImportFailure::NotSaved),
+        Ok(HistoryTransfer::NotOffered | HistoryTransfer::ContinueWithoutUpload) => {
+            HistoryImport::NoHistory
+        }
+        Ok(HistoryTransfer::RelinkRequested) => failed(HistoryImportFailure::PhoneRelinked),
+        Ok(HistoryTransfer::TimedOut) => failed(HistoryImportFailure::PhoneTimedOut),
+        Err(_) => match last {
+            // Decrypting, reading or saving: the archive is at fault.
+            Some(
+                HistoryImport::Downloading {
+                    total_bytes: Some(_),
+                    ..
+                }
+                | HistoryImport::Importing { .. },
+            ) => failed(HistoryImportFailure::Archive),
+            _ => failed(HistoryImportFailure::Download),
+        },
+    }
+}
 
 /// Adds `backup5` to the provisioning URL's capabilities, keeping any already there.
 pub(crate) fn offer_history(url: &Url) -> Url {
@@ -155,14 +215,37 @@ impl Pending {
         }))
     }
 
-    /// Waits for the archive, downloads it and reads it.
+    /// Waits for the archive, downloads it, reads it and imports it, reporting each step
+    /// to `progress`, then the end state.
+    pub(crate) async fn run(
+        self,
+        app_db: watch::Receiver<Option<AppDb>>,
+        progress: &Progress,
+    ) -> HistoryReport {
+        let mut last = None;
+        let report = self.steps(app_db, progress, &mut last).await;
+        progress.report(end_state(&report, last.as_ref())).await;
+        report
+    }
+
+    /// [`Pending::run`] without the end state; `last` keeps the latest step reported.
     ///
     /// # Errors
     ///
     /// On a network failure, a refused request, or an archive that fails to decrypt or
     /// parse.
-    pub(crate) async fn run(self, mut app_db: watch::Receiver<Option<AppDb>>) -> HistoryReport {
+    async fn steps(
+        self,
+        mut app_db: watch::Receiver<Option<AppDb>>,
+        progress: &Progress,
+        last: &mut Option<HistoryImport>,
+    ) -> HistoryReport {
+        let step = async |last: &mut Option<HistoryImport>, state: HistoryImport| {
+            *last = Some(state);
+            progress.report(state).await;
+        };
         let Self { mut push, aci, key } = self;
+        step(last, HistoryImport::WaitingForPhone).await;
         tracing::info!("waiting for the phone to upload the history archive");
         let (cdn, cdn_key) = match wait_for_archive(&push, Instant::now() + UPLOAD_WAIT).await? {
             Offer::Archive { cdn, key } => (cdn, key),
@@ -180,12 +263,28 @@ impl Pending {
             }
         };
         tracing::info!(cdn, "downloading the history archive");
+        step(
+            last,
+            HistoryImport::Downloading {
+                received_bytes: 0,
+                total_bytes: None,
+            },
+        )
+        .await;
         let encrypted = tokio::time::timeout(DOWNLOAD_WAIT, download(&mut push, cdn, cdn_key))
             .await
             .map_err(|_| BackendError::new("downloading the history archive took too long"))??;
         let keys = ArchiveKeys::derive(&key, &aci, None);
         drop(key);
         let encrypted_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+        step(
+            last,
+            HistoryImport::Downloading {
+                received_bytes: encrypted_bytes,
+                total_bytes: Some(encrypted_bytes),
+            },
+        )
+        .await;
         // Decrypting and counting a big archive is CPU work: keep it off the core.
         let (compressed, mut summary) = tokio::task::spawn_blocking(move || {
             let compressed = archive::decrypt(encrypted, &keys)?;
@@ -212,6 +311,7 @@ impl Pending {
             tracing::warn!("the app database is not open: history read but not imported");
             return Ok(HistoryTransfer::Read(summary));
         };
+        step(last, HistoryImport::Importing { messages: 0 }).await;
         // Decompresses again as it imports: the plain archive is never held whole.
         let report = import::import(&compressed, aci, &db)
             .await
@@ -409,6 +509,100 @@ mod tests {
     use super::*;
 
     const LINK: &str = "sgnl://linkdevice?uuid=abc-123&pub_key=BQ%2Bx%2Fy%3D%3D";
+
+    fn summary() -> ArchiveSummary {
+        ArchiveSummary::default()
+    }
+
+    #[test]
+    fn each_ending_maps_to_one_end_state() {
+        use HistoryImportFailure as F;
+        let mut report = ImportReport {
+            chats: 3,
+            messages_inserted: 10,
+            messages_merged: 2,
+            ..ImportReport::default()
+        };
+        report.skipped.insert("sms", 4);
+        report.skipped.insert("view_once", 1);
+        let cases: [(HistoryReport, HistoryImport); 6] = [
+            (
+                Ok(HistoryTransfer::Imported(summary(), report)),
+                HistoryImport::Done {
+                    chats: 3,
+                    messages: 12,
+                    skipped: 5,
+                },
+            ),
+            (
+                Ok(HistoryTransfer::Read(summary())),
+                HistoryImport::Failed {
+                    reason: F::NotSaved,
+                },
+            ),
+            (Ok(HistoryTransfer::NotOffered), HistoryImport::NoHistory),
+            (
+                Ok(HistoryTransfer::ContinueWithoutUpload),
+                HistoryImport::NoHistory,
+            ),
+            (
+                Ok(HistoryTransfer::RelinkRequested),
+                HistoryImport::Failed {
+                    reason: F::PhoneRelinked,
+                },
+            ),
+            (
+                Ok(HistoryTransfer::TimedOut),
+                HistoryImport::Failed {
+                    reason: F::PhoneTimedOut,
+                },
+            ),
+        ];
+        for (ended, want) in cases {
+            assert_eq!(end_state(&ended, None), want, "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_is_blamed_on_the_step_it_happened_in() {
+        use HistoryImportFailure as F;
+        let err: HistoryReport = Err(BackendError::new("boom"));
+        let blame = |last: Option<HistoryImport>| match end_state(&err, last.as_ref()) {
+            HistoryImport::Failed { reason } => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(blame(None), F::Download);
+        assert_eq!(blame(Some(HistoryImport::WaitingForPhone)), F::Download);
+        let downloading = |total_bytes| HistoryImport::Downloading {
+            received_bytes: 0,
+            total_bytes,
+        };
+        assert_eq!(blame(Some(downloading(None))), F::Download);
+        // Downloaded: decrypting or reading failed.
+        assert_eq!(blame(Some(downloading(Some(5)))), F::Archive);
+        assert_eq!(
+            blame(Some(HistoryImport::Importing { messages: 0 })),
+            F::Archive
+        );
+    }
+
+    #[test]
+    fn progress_goes_out_as_updates_for_its_account() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let account = AccountId::try_from("acc-1").unwrap();
+        let progress = Progress::new(tx, account.clone());
+        rt.block_on(progress.report(HistoryImport::WaitingForPhone));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Update::HistoryImport {
+                account,
+                progress: HistoryImport::WaitingForPhone,
+            }
+        );
+    }
 
     #[test]
     fn the_link_url_asks_for_history_and_keeps_its_fields() {

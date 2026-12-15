@@ -199,24 +199,46 @@ impl PresageBackend {
         self
     }
 
+    /// Pushes the end state of a transfer that ended before it started.
+    fn push_history_end(&self, account: AccountId, ended: &HistoryReport) {
+        let progress = transfer::end_state(ended, None);
+        if self
+            .updates_tx
+            .try_send(Update::HistoryImport { account, progress })
+            .is_err()
+        {
+            tracing::warn!("the update queue is full: the history import's end not pushed");
+        }
+    }
+
     /// Starts the history transfer the phone offered when linking `manager`, or reports
     /// that it offered none.
-    fn start_transfer(&self, manager: &Registered, report: std::sync::mpsc::Sender<HistoryReport>) {
+    fn start_transfer(
+        &self,
+        account: AccountId,
+        manager: &Registered,
+        report: std::sync::mpsc::Sender<HistoryReport>,
+    ) {
         let pending = match transfer::Pending::from_linked(manager) {
             Ok(Some(pending)) => pending,
             Ok(None) => {
                 tracing::info!("the phone did not offer message history");
-                send_report(&report, Ok(HistoryTransfer::NotOffered));
+                let ended = Ok(HistoryTransfer::NotOffered);
+                self.push_history_end(account, &ended);
+                send_report(&report, ended);
                 return;
             }
             Err(err) => {
-                send_report(&report, Err(err));
+                let ended = Err(err);
+                self.push_history_end(account, &ended);
+                send_report(&report, ended);
                 return;
             }
         };
         let app_db = self.app_db.subscribe();
+        let progress = transfer::Progress::new(self.updates_tx.clone(), account);
         let task = tokio::task::spawn_local(async move {
-            send_report(&report, pending.run(app_db).await);
+            send_report(&report, pending.run(app_db, &progress).await);
         });
         *self.transfer.borrow_mut() = Some(Transfer(task));
     }
@@ -435,7 +457,7 @@ impl Backend for PresageBackend {
             Ok(manager) => {
                 tracing::info!(%account, server = %self.server, "linked");
                 if let Some(report) = &self.history {
-                    self.start_transfer(&manager, report.clone());
+                    self.start_transfer(account.clone(), &manager, report.clone());
                 }
                 Ok(AccountSummary {
                     id: account,

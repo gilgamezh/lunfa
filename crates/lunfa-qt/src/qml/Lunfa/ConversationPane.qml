@@ -26,6 +26,57 @@ Rectangle {
 
     signal loadOlderRequested()
     signal loadLatestRequested()
+    // Below the newest loaded message, after a jump to an older one.
+    signal loadNewerRequested()
+    // A reply's quote was clicked: show message `key`, quoted by reply `from` (hub.rs,
+    // jumpToQuote). The ↓ button then goes back to `from` first.
+    signal jumpRequested(string key, string from)
+    function jumpTo(key, from) { pane.jumpRequested(key, from || "") }
+    property bool canJumpBack: false
+    signal jumpBackRequested()
+
+    // Editing (Up in an empty composer): the edited message's text as it was, "" when not
+    // editing. function() -> the text to edit, or "" (hub.rs, editLast).
+    property string editingText: ""
+    property var editLast: function () { return "" }
+    signal editCancelled()
+    // Esc: stops editing if it is. Returns whether it was.
+    function cancelEdit() {
+        if (pane.editingText.length === 0)
+            return false
+        composer.stopEditing()
+        pane.editCancelled()
+        return true
+    }
+
+    // Screenshot checks: start editing our last message, as Up does. Returns whether it did.
+    function editLastMessage() { return composer.startEditLast() }
+    // Screenshot checks: the key of the newest loaded message a quote points to, or "".
+    function firstQuoteKey() {
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            const quote = item.more.quote
+            if (quote !== undefined && (quote.key || "").length > 0)
+                return quote.key
+        }
+        return ""
+    }
+
+    // The message a quote pointed to: row `index` in the middle of the view, flashed so
+    // the eye finds it. Applied once its row is in the model.
+    property string flashKey: ""
+    function showMessage(index) {
+        timeline.pendingJump = index
+        timeline.stick = false
+        Qt.callLater(timeline.applyJump)
+    }
+    Timer {
+        id: flashTimer
+        interval: 1200
+        onTriggered: pane.flashKey = ""
+    }
     signal draftEdited(string text, int cursor)
     // Where the view is scrolled to (#41): the message at its bottom edge and how far
     // below that edge its bottom is; "" when at the bottom.
@@ -228,6 +279,23 @@ Rectangle {
         onCountChanged: {
             Qt.callLater(maybeLoadOlder)
             Qt.callLater(applyRestore)
+            Qt.callLater(applyJump)
+        }
+
+        // A message to show (showMessage), once its row is in the model.
+        property int pendingJump: -1
+        function applyJump() {
+            const index = pendingJump
+            if (index < 0 || index >= count)
+                return
+            pendingJump = -1
+            stick = false
+            positionViewAtIndex(index, ListView.Center)
+            const item = itemAtIndex(index)
+            if (item === null)
+                return
+            pane.flashKey = item.key
+            flashTimer.restart()
         }
 
         // A place to go back to (restoreScroll), applied once its row is in the model:
@@ -248,7 +316,7 @@ Rectangle {
         }
         onAtYEndChanged: {
             if (atYEnd && !pane.atLatest)
-                pane.loadLatestRequested()
+                pane.loadNewerRequested()
         }
 
         // Near the top: ask for the page above. The hub ignores repeats.
@@ -282,7 +350,7 @@ Rectangle {
         radius: 20
         color: Theme.header
         border.color: Theme.divider
-        opacity: pane.open && (!timeline.atYEnd || !pane.atLatest) && timeline.count > 0 ? 1 : 0
+        opacity: pane.open && (!timeline.atYEnd || !pane.atLatest || pane.canJumpBack) && timeline.count > 0 ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
 
@@ -298,6 +366,10 @@ Rectangle {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
             onClicked: {
+                if (pane.canJumpBack) {
+                    pane.jumpBackRequested()
+                    return
+                }
                 if (!pane.atLatest)
                     pane.loadLatestRequested()
                 timeline.positionViewAtBeginning()
@@ -389,6 +461,9 @@ Rectangle {
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: pane.open ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
+        editingText: pane.editingText
+        editLast: pane.editLast
+        onEditCancelled: pane.editCancelled()
         // After a send, show the bottom, where the message appears.
         send: function (text) {
             const taken = pane.send(text)
@@ -405,6 +480,8 @@ Rectangle {
         errorBar.message = ""
         timeline.stick = true
         timeline.pendingRestore = null
+        timeline.pendingJump = -1
+        pane.flashKey = ""
         composer.clear()
         if (pane.open)
             composer.focusField()

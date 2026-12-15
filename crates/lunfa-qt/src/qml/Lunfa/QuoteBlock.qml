@@ -4,10 +4,13 @@ import QtQuick
 Rectangle {
     id: block
 
-    // From MessageRow.extras' `quote`: {sender, text, attachment, mine, tint}.
+    // From MessageRow.extras' `quote`: {sender, text, attachment, mine, tint, key}.
     property var quote: ({})
     // A reply to a story: the quote names the story.
     property bool story: false
+    // Clicked: show the quoted message. Only when it is on this device.
+    signal activated(string key)
+    readonly property bool canJump: !block.story && (block.quote.key || "").length > 0
 
     readonly property color barColor: block.quote.mine ? Theme.accent : Theme.tint(block.quote.tint || 0)
 
@@ -51,5 +54,12 @@ Rectangle {
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
         }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        enabled: block.canJump
+        cursorShape: Qt.PointingHandCursor
+        onClicked: block.activated(block.quote.key)
     }
 }

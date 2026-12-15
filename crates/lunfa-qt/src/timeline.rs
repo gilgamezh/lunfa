@@ -9,7 +9,7 @@
 //! A bubble's decoration (day header, sender name, grouping) depends only on the message
 //! and the one just older than it, so a change touches at most two rows.
 
-use lunfa_core::{ChatId, Message, MessageId, MessageKind, MessageStatus};
+use lunfa_core::{ChatId, EDIT_WINDOW_MS, Message, MessageId, MessageKind, MessageStatus};
 use qtbridge::QModelItem;
 
 use crate::attachments;
@@ -75,8 +75,9 @@ fn kind_name(message: &Message) -> &'static str {
 ///
 /// - `reactions`: `[{emoji, count, mine, names}]`, one per emoji in the order first used;
 ///   `names` lists who, "You" for us.
-/// - `quote`: `{sender, text, attachment, mine, tint}`; `sender` is "You" for us, `tint`
-///   colours the quoted sender as their own messages are.
+/// - `quote`: `{sender, text, attachment, mine, tint, key}`; `sender` is "You" for us,
+///   `tint` colours the quoted sender as their own messages are, `key` is the quoted
+///   message's id ("" when it isn't on this device).
 /// - `styled`: the text as Qt StyledText with each mention as `@Name` in bold (and
 ///   `color="mention"` for QML to set the colour). Every character of the message is
 ///   escaped first, so nothing a sender writes can become markup. Only with mentions.
@@ -126,6 +127,8 @@ fn extras_json(message: &Message) -> String {
                 "attachment": quote.has_attachments,
                 "mine": quote.from_me,
                 "tint": format::tint(&sender),
+                // The quoted message's key, to jump to it; "" when it isn't on this device.
+                "key": quote.message.as_ref().map(|id| id.as_str()).unwrap_or_default(),
             }),
         );
     }
@@ -363,6 +366,81 @@ impl Timeline {
         ops
     }
 
+    /// Shows a window around a message we jumped to (oldest first, as the core sends
+    /// them). Newer messages may follow it: then new ones wait until the window reaches
+    /// the newest again.
+    pub(crate) fn show_around(
+        &mut self,
+        clock: &dyn Clock,
+        messages: Vec<Message>,
+        has_more: bool,
+        has_newer: bool,
+    ) -> Vec<ModelOp<MessageRow>> {
+        let ops = self.show_latest(clock, messages, has_more);
+        self.at_latest = self.at_latest && !has_newer;
+        ops
+    }
+
+    /// Adds a page of newer messages (oldest first) below the window, after a jump or
+    /// after scrolling far up dropped the newest. Ignored once the window reaches the
+    /// newest messages.
+    pub(crate) fn add_newer(
+        &mut self,
+        clock: &dyn Clock,
+        messages: Vec<Message>,
+        has_newer: bool,
+    ) -> Vec<ModelOp<MessageRow>> {
+        if self.at_latest {
+            return Vec::new();
+        }
+        let mut ops = Vec::new();
+        for message in messages {
+            if self.position(&message.id).is_some() {
+                continue;
+            }
+            let older = self.entries.first().map(|e| &e.message);
+            let row = decorate(clock, self.group, &message, older);
+            self.entries.insert(
+                0,
+                Entry {
+                    message,
+                    row: row.clone(),
+                },
+            );
+            ops.push(ModelOp::Insert(0, row));
+        }
+        self.at_latest = !has_newer;
+        ops.extend(self.trim_oldest());
+        ops
+    }
+
+    /// The newest loaded message: the `after` for the next newer page.
+    pub(crate) fn newest(&self) -> Option<&MessageId> {
+        self.entries.first().map(|e| &e.message.id)
+    }
+
+    /// Our newest message that Signal still lets us edit at `now_ms`: sent (not sending
+    /// or failed), plain text, not deleted, and younger than [`EDIT_WINDOW_MS`]. Only
+    /// looks at the window, and only when it reaches the newest messages.
+    pub(crate) fn last_editable(&self, now_ms: u64) -> Option<&Message> {
+        if !self.at_latest {
+            return None;
+        }
+        self.entries
+            .iter()
+            .map(|e| &e.message)
+            .find(|m| m.from_me && !m.id.as_str().starts_with(LOCAL_ID_PREFIX))
+            .filter(|m| {
+                matches!(
+                    m.status,
+                    Some(MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read)
+                ) && m.extras.kind == MessageKind::Text
+                    && !m.extras.deleted
+                    && !m.text.is_empty()
+                    && now_ms.saturating_sub(m.sent_at_ms) <= EDIT_WINDOW_MS
+            })
+    }
+
     /// Adds a page of older messages (oldest first) above the window.
     pub(crate) fn add_older(
         &mut self,
@@ -524,6 +602,18 @@ impl Timeline {
             self.entries.remove(0);
             self.at_latest = false;
             ops.push(ModelOp::Remove(0));
+        }
+        ops
+    }
+
+    /// Keeps the window at most `window_max` rows by dropping the oldest (after paging
+    /// down); they can be loaded again.
+    fn trim_oldest(&mut self) -> Vec<ModelOp<MessageRow>> {
+        let mut ops = Vec::new();
+        while self.entries.len() > self.window_max {
+            self.entries.pop();
+            self.has_older = true;
+            ops.push(ModelOp::Remove(self.entries.len()));
         }
         ops
     }
@@ -929,6 +1019,121 @@ pub(crate) mod tests {
         assert!(
             matches!(ops.as_slice(), [ModelOp::Set(0, r)] if r.attachments.contains("\"ready\"")),
             "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn a_quote_carries_the_key_of_the_message_it_quotes() {
+        let mut m = msg("m2", Some("Ana"), NOW);
+        m.extras.quote = Some(lunfa_core::Quote {
+            message: Some(MessageId::try_from("m1").unwrap()),
+            from_me: true,
+            sender_name: None,
+            text: "hola".into(),
+            has_attachments: false,
+        });
+        let row = decorate(&CLOCK, false, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(extras["quote"]["key"], "m1");
+        m.extras.quote.as_mut().unwrap().message = None;
+        let row = decorate(&CLOCK, false, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(
+            extras["quote"]["key"], "",
+            "not on this device: nothing to jump to"
+        );
+    }
+
+    #[test]
+    fn a_jump_shows_a_window_and_pages_down_to_the_newest() {
+        let (mut t, mut model) = opened(false);
+        let all = history(9);
+        play(&mut model, t.show_latest(&CLOCK, all[6..].to_vec(), true));
+        // Jump to m3: the core sends m2..m4, with more on both sides.
+        play(
+            &mut model,
+            t.show_around(&CLOCK, all[2..5].to_vec(), true, true),
+        );
+        assert_eq!(ids(&model), ["m4", "m3", "m2"]);
+        assert!(!t.at_latest());
+        assert!(t.has_older());
+        assert!(
+            t.add_newest(&CLOCK, msg("late", Some("Ana"), NOW))
+                .is_empty(),
+            "new messages wait until the window reaches the newest"
+        );
+        assert!(
+            t.last_editable(NOW).is_none(),
+            "editing needs the newest messages"
+        );
+        assert_eq!(t.newest().map(MessageId::as_str), Some("m4"));
+        play(&mut model, t.add_newer(&CLOCK, all[5..7].to_vec(), true));
+        assert_eq!(ids(&model), ["m6", "m5", "m4", "m3", "m2"]);
+        assert!(!t.at_latest());
+        // The last page overlaps what is here; nothing is shown twice.
+        play(&mut model, t.add_newer(&CLOCK, all[6..].to_vec(), false));
+        assert_eq!(ids(&model), ["m8", "m7", "m6", "m5", "m4", "m3", "m2"]);
+        assert!(t.at_latest());
+        assert_eq!(model, t.rows(), "rows are decorated as if loaded at once");
+        assert!(t.add_newer(&CLOCK, history(1), false).is_empty());
+    }
+
+    #[test]
+    fn a_jump_to_a_message_in_the_newest_page_stays_at_the_newest() {
+        let (mut t, mut model) = opened(false);
+        play(&mut model, t.show_around(&CLOCK, history(3), false, false));
+        assert!(t.at_latest());
+    }
+
+    #[test]
+    fn paging_down_drops_the_oldest_past_the_window() {
+        let (mut t, mut model) = opened(false);
+        t.window_max = 4;
+        let all = history(6);
+        play(
+            &mut model,
+            t.show_around(&CLOCK, all[..3].to_vec(), false, true),
+        );
+        play(&mut model, t.add_newer(&CLOCK, all[3..].to_vec(), false));
+        assert_eq!(ids(&model), ["m5", "m4", "m3", "m2"]);
+        assert!(t.has_older(), "the dropped ones can load again");
+        assert_eq!(model, t.rows());
+    }
+
+    #[test]
+    fn only_our_newest_sent_text_message_is_editable() {
+        let (mut t, mut model) = opened(true);
+        let mut mine = msg("mine", None, NOW - HOUR);
+        mine.status = Some(MessageStatus::Delivered);
+        let theirs = msg("theirs", Some("Ana"), NOW - MIN);
+        play(
+            &mut model,
+            t.show_latest(&CLOCK, vec![mine.clone(), theirs], false),
+        );
+        assert_eq!(
+            t.last_editable(NOW).map(|m| m.id.as_str()),
+            Some("mine"),
+            "theirs is newer, but only ours can be edited"
+        );
+        assert!(
+            t.last_editable(NOW + EDIT_WINDOW_MS).is_none(),
+            "Signal allows edits for a day"
+        );
+        // Our newest is a failed send: nothing to edit (Telegram edits only the last one).
+        let mut failed = msg("failed", None, NOW);
+        failed.status = Some(MessageStatus::Failed);
+        play(&mut model, t.add_newest(&CLOCK, failed));
+        assert!(t.last_editable(NOW).is_none());
+        let mut sticker = msg("sticker", None, NOW);
+        sticker.extras.kind = MessageKind::Sticker;
+        let (mut t, mut model) = opened(true);
+        play(
+            &mut model,
+            t.show_latest(&CLOCK, vec![mine, sticker], false),
+        );
+        assert!(
+            t.last_editable(NOW).is_none(),
+            "a sticker has no text to edit"
         );
     }
 }

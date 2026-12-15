@@ -1,4 +1,6 @@
-// The message field. Enter sends, Shift+Enter starts a new line.
+// The message field. Enter sends, Shift+Enter starts a new line. Up in an empty field
+// edits our last message (Telegram's way): a bar above the field says so, Enter saves and
+// Esc (Main.qml) or ✕ stops.
 //
 // `send(text)` returns whether the hub took the text; only then does the field clear.
 import QtQuick
@@ -10,8 +12,31 @@ Rectangle {
     // function(text) -> bool, set by the parent (it calls the hub).
     property var send: function (text) { return false }
 
-    // The text or cursor changed: the hub keeps it as the chat's draft (#41).
+    // The text or cursor changed: the hub keeps it as the chat's draft (#41). Not while
+    // editing: an edit is not a draft.
     signal draftEdited(string text, int cursor)
+
+    // The edited message's text as it was; "" when not editing.
+    property string editingText: ""
+    // function() -> the text of our last message to edit, or "" (none Signal lets us edit).
+    property var editLast: function () { return "" }
+    signal editCancelled()
+    readonly property bool editing: editingText.length > 0
+    // Leaves editing: the field empties (it held the edit, not a draft).
+    function stopEditing() { field.clear() }
+    // Starts editing our last message, if the field is empty and there is one. Returns
+    // whether it did.
+    function startEditLast() {
+        if (field.length > 0 || composer.editing)
+            return false
+        const text = composer.editLast()
+        if (text.length === 0)
+            return false
+        field.text = text
+        field.cursorPosition = field.length
+        field.forceActiveFocus()
+        return true
+    }
 
     function clear() { field.clear() }
     // Shows a chat's saved draft.
@@ -28,8 +53,76 @@ Rectangle {
             field.clear()
     }
 
-    implicitHeight: Math.min(scroll.contentHeight, 140) + 20
+    implicitHeight: Math.min(scroll.contentHeight, 140) + 20 + editBar.height
     color: Theme.header
+
+    // "Edit message" and the text as it was, above the field while editing.
+    Item {
+        id: editBar
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: composer.editing ? 44 : 0
+        visible: composer.editing
+        clip: true
+
+        Text {
+            id: editIcon
+            anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
+            text: "✎"
+            color: Theme.accent
+            font.pixelSize: 18
+        }
+
+        Rectangle {
+            id: editMark
+            anchors { left: editIcon.right; leftMargin: 12; top: parent.top; topMargin: 6; bottom: parent.bottom; bottomMargin: 4 }
+            width: 2
+            color: Theme.accent
+        }
+
+        Column {
+            anchors {
+                left: editMark.right; leftMargin: 8
+                right: editClose.left; rightMargin: 8
+                verticalCenter: editMark.verticalCenter
+            }
+            Text {
+                text: qsTr("Edit message")
+                color: Theme.accent
+                font.pixelSize: Theme.fontSmall
+                font.weight: Font.DemiBold
+            }
+            Text {
+                width: parent.width
+                text: composer.editingText
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                color: Theme.secondary
+                font.pixelSize: Theme.fontSmall
+            }
+        }
+
+        Text {
+            id: editClose
+            anchors { right: parent.right; rightMargin: 18; verticalCenter: parent.verticalCenter }
+            text: "✕"
+            color: Theme.secondary
+            font.pixelSize: Theme.fontBody
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("Stop editing")
+
+            MouseArea {
+                anchors.fill: parent
+                anchors.margins: -8
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    composer.stopEditing()
+                    composer.editCancelled()
+                    field.forceActiveFocus()
+                }
+            }
+        }
+    }
 
     Rectangle {
         anchors { left: parent.left; right: parent.right; top: parent.top }
@@ -42,7 +135,7 @@ Rectangle {
         anchors {
             left: parent.left; leftMargin: 12
             right: sendButton.left; rightMargin: 8
-            top: parent.top; topMargin: 10
+            top: editBar.bottom; topMargin: 10
             bottom: parent.bottom; bottomMargin: 10
         }
 
@@ -55,8 +148,11 @@ Rectangle {
             textFormat: TextArea.PlainText
             font.pixelSize: Theme.fontBody + 1
             selectByMouse: true
-            onTextChanged: composer.draftEdited(text, cursorPosition)
-            onCursorPositionChanged: composer.draftEdited(text, cursorPosition)
+            onTextChanged: if (!composer.editing) composer.draftEdited(text, cursorPosition)
+            onCursorPositionChanged: if (!composer.editing) composer.draftEdited(text, cursorPosition)
+
+            // Up in an empty field: edit our last message.
+            Keys.onUpPressed: (event) => { event.accepted = composer.startEditLast() }
 
             Keys.onReturnPressed: (event) => {
                 if (event.modifiers & Qt.ShiftModifier) {
@@ -93,7 +189,7 @@ Rectangle {
         Text {
             anchors.centerIn: parent
             anchors.horizontalCenterOffset: 1
-            text: "➤"
+            text: composer.editing ? "✓" : "➤"
             color: Theme.accentText
             font.pixelSize: 16
         }

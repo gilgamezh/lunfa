@@ -34,6 +34,9 @@ ApplicationWindow {
     required property bool screenshotScrollCheck
     // `lunfa --screenshot-search <text>`: type this into the chat search first.
     required property string screenshotSearch
+    // `lunfa --screenshot-edit-jump`: click the newest quote, start editing our last
+    // message, and fail unless the quoted message lights up and the edit bar shows (#41).
+    required property bool screenshotEditJump
 
     width: 1040
     height: 700
@@ -143,6 +146,13 @@ ApplicationWindow {
             send: function (text) { return window.hub.sendText(text) }
             onLoadOlderRequested: window.hub.loadOlder()
             onLoadLatestRequested: window.hub.loadLatest()
+            onLoadNewerRequested: window.hub.loadNewer()
+            onJumpRequested: (key, from) => window.hub.jumpToQuote(key, from)
+            canJumpBack: window.hub.canJumpBack
+            onJumpBackRequested: window.hub.jumpBack()
+            editingText: window.hub.editingText
+            editLast: function () { return window.hub.editLast() }
+            onEditCancelled: window.hub.cancelEdit()
             thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
             problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
@@ -251,7 +261,8 @@ ApplicationWindow {
         onActivated: {
             if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeError() && !chatList.clearSearch())
+            else if (!conversation.closeError() && !conversation.cancelEdit()
+                     && !chatList.clearSearch())
                 window.hub.closeChat()
         }
     }
@@ -296,6 +307,8 @@ ApplicationWindow {
         function onDraftRestored(text, cursor) { conversation.restoreDraft(text, cursor) }
         // The chat opened where it was left.
         function onScrollRestore(index, offset) { conversation.restoreScroll(index, offset) }
+        // A quote was clicked: show the message it points to.
+        function onMessageJump(index) { conversation.showMessage(index) }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or
         // the window manager marks the window urgent. Not while the window is in use.
         function onAttentionRequested(msec) {
@@ -386,6 +399,8 @@ ApplicationWindow {
                 settingsScreen.open()
                 settingsScreen.listen("search")
                 settingsShot.start()
+            } else if (window.screenshotEditJump) {
+                editJumpCheck.start()
             } else if (window.screenshotShortcuts) {
                 shortcutsSheet.open()
                 Qt.callLater(window.takeScreenshot)
@@ -455,6 +470,41 @@ ApplicationWindow {
                               + (viewer.problem.length > 0 ? viewer.problem : "not loaded"))
                 Qt.exit(1)
             }
+        }
+    }
+
+    // The edit-and-jump check: jump to the newest quote's message, then edit the last one.
+    Timer {
+        id: editJumpCheck
+        property int step: 0
+        property string target: ""
+        interval: 300
+        repeat: true
+        onTriggered: {
+            let problem = ""
+            if (step === 0) {
+                target = conversation.firstQuoteKey()
+                if (target.length === 0)
+                    problem = "no quote with a message to jump to in this chat"
+                else
+                    conversation.jumpTo(target)
+            } else if (step === 1) {
+                if (conversation.flashKey !== target)
+                    problem = "the quoted message " + target + " did not light up"
+                else if (!conversation.editLastMessage() || window.hub.editingText.length === 0)
+                    problem = "Up did not start editing our last message"
+            } else {
+                stop()
+                window.takeScreenshot()
+                return
+            }
+            if (problem.length > 0) {
+                stop()
+                console.error(problem)
+                Qt.exit(1)
+                return
+            }
+            step += 1
         }
     }
 

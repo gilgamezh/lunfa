@@ -49,6 +49,15 @@ enum Pending {
     LoadLatest(ChatId),
     /// A page above the oldest loaded message.
     LoadOlder(ChatId),
+    /// A page below the newest loaded message, after a jump.
+    LoadNewer(ChatId),
+    /// A window around `target`, to jump to it (a reply's quote).
+    LoadAround {
+        chat: ChatId,
+        target: MessageId,
+    },
+    /// An edit of one of our messages.
+    Edit,
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -166,6 +175,13 @@ pub(crate) struct UiHub {
     scroll_anchors: HashMap<ChatId, (MessageId, f64)>,
     /// The open chat's saved place, to go back to once its messages load.
     restore_scroll: Option<(MessageId, f64)>,
+    /// A page of newer messages is on its way (after a jump).
+    loading_newer: bool,
+    /// The message the composer is editing (Up in an empty composer), in the open chat.
+    editing: Option<MessageId>,
+    /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
+    /// through them before going to the bottom (Telegram's "reply return").
+    jump_returns: Vec<MessageId>,
     chat_filter: String,
 
     version: String,
@@ -205,6 +221,8 @@ pub(crate) struct UiHub {
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
+    editing_text: String,
+    can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
     /// The accounts for the switcher, as JSON (see [`UiHub::sync_accounts`]).
@@ -285,6 +303,9 @@ impl UiHub {
             drafts: HashMap::new(),
             scroll_anchors: HashMap::new(),
             restore_scroll: None,
+            loading_newer: false,
+            editing: None,
+            jump_returns: Vec::new(),
             chat_filter: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             shortcut_ids: Shortcuts::default().ids(),
@@ -321,6 +342,8 @@ impl UiHub {
             has_older: false,
             loading_older: false,
             at_latest: true,
+            editing_text: String::new(),
+            can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
             account_list: String::from("[]"),
@@ -559,8 +582,21 @@ impl UiHub {
         Member = loading_older,
         Notify = loading_older_changed
     );
-    // False after scrolling far up dropped the newest rows; scrolling down reloads them.
+    // False after scrolling far up dropped the newest rows, or after a jump to an older
+    // message; scrolling down loads the newer ones.
     qproperty!("atLatest", Member = at_latest, Notify = at_latest_changed);
+    // The text of the message being edited, as it was; "" when not editing.
+    qproperty!(
+        "editingText",
+        Member = editing_text,
+        Notify = editing_changed
+    );
+    // A reply we jumped from is there to go back to: the ↓ button goes there first.
+    qproperty!(
+        "canJumpBack",
+        Member = can_jump_back,
+        Notify = can_jump_back_changed
+    );
     // Unread messages in every chat, for the tray.
     qproperty!(
         "unreadTotal",
@@ -677,6 +713,14 @@ impl UiHub {
     fn loading_older_changed(&mut self);
     #[qsignal]
     fn at_latest_changed(&mut self);
+    #[qsignal]
+    fn editing_changed(&mut self);
+    #[qsignal]
+    fn can_jump_back_changed(&mut self);
+    /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
+    /// a quote pointed to.
+    #[qsignal]
+    fn message_jump(&mut self, index: i32);
     #[qsignal]
     fn unread_total_changed(&mut self);
     #[qsignal]
@@ -812,6 +856,8 @@ impl UiHub {
             .is_some_and(|c| c.kind == ChatKind::Group);
         self.close_viewer();
         let ops = self.timeline.open(Some(chat.clone()), group);
+        self.jump_returns.clear();
+        self.sync_jump_back();
         self.sink.messages(ops);
         self.unseen = false;
         self.sync_header();
@@ -850,6 +896,8 @@ impl UiHub {
             return;
         }
         let ops = self.timeline.open(None, false);
+        self.jump_returns.clear();
+        self.sync_jump_back();
         self.sink.messages(ops);
         self.unseen = false;
         self.sync_header();
@@ -967,13 +1015,132 @@ impl UiHub {
         }
     }
 
+    /// Loads the page below the newest loaded message, after a jump. Does nothing while a
+    /// page is loading or when the newest are already here.
+    #[qslot]
+    fn load_newer(&mut self) {
+        if self.loading_newer || self.timeline.at_latest() {
+            return;
+        }
+        let (Some(account), Some(chat), Some(after)) = (
+            self.account.clone(),
+            self.timeline.chat().cloned(),
+            self.timeline.newest().cloned(),
+        ) else {
+            return;
+        };
+        self.loading_newer = true;
+        let request_id = self.request_id();
+        self.pending
+            .insert(request_id, Pending::LoadNewer(chat.clone()));
+        self.submit(Command::LoadMessages {
+            request_id,
+            account,
+            chat,
+            before: None,
+            after: Some(after),
+            around: None,
+            limit: LOAD_MESSAGES_DEFAULT,
+        });
+    }
+
+    /// A click on the quote of reply `from`: shows the quoted message `key`, and keeps
+    /// `from` for the ↓ button to come back to.
+    #[qslot]
+    fn jump_to_quote(&mut self, key: String, from: String) {
+        if let Ok(from) = MessageId::try_from(from)
+            && self.timeline.find(&from).is_some()
+        {
+            self.jump_returns.push(from);
+            self.sync_jump_back();
+        }
+        self.jump_to_message(key);
+    }
+
+    /// The ↓ button: back to the last reply we jumped from. Returns whether there was one
+    /// (else the button goes to the bottom).
+    #[qslot]
+    fn jump_back(&mut self) -> bool {
+        let Some(from) = self.jump_returns.pop() else {
+            return false;
+        };
+        self.sync_jump_back();
+        self.jump_to_message(from.as_str().to_owned());
+        true
+    }
+
+    fn sync_jump_back(&mut self) {
+        update!(
+            self.can_jump_back = !self.jump_returns.is_empty(),
+            can_jump_back_changed
+        );
+    }
+
+    /// Shows message `key` of the open chat: at once if it is loaded, else after loading
+    /// the messages around it.
+    #[qslot]
+    fn jump_to_message(&mut self, key: String) {
+        let Ok(target) = MessageId::try_from(key) else {
+            return;
+        };
+        if let Some(row) = self.timeline.position(&target) {
+            self.message_jump(i32::try_from(row).unwrap_or(i32::MAX));
+            return;
+        }
+        let (Some(account), Some(chat)) = (self.account.clone(), self.timeline.chat().cloned())
+        else {
+            return;
+        };
+        let request_id = self.request_id();
+        self.pending.insert(
+            request_id,
+            Pending::LoadAround {
+                chat: chat.clone(),
+                target: target.clone(),
+            },
+        );
+        self.submit(Command::LoadMessages {
+            request_id,
+            account,
+            chat,
+            before: None,
+            after: None,
+            around: Some(target),
+            limit: LOAD_MESSAGES_DEFAULT,
+        });
+    }
+
+    /// Up in an empty composer: starts editing our newest message, if Signal still lets
+    /// us. Returns its text for the composer, or "" when there is none to edit.
+    #[qslot]
+    fn edit_last(&mut self) -> String {
+        let Some(message) = self.timeline.last_editable(self.clock.now_ms()) else {
+            return String::new();
+        };
+        let (id, text) = (message.id.clone(), message.text.clone());
+        self.editing = Some(id);
+        update!(self.editing_text = text.clone(), editing_changed);
+        text
+    }
+
+    /// Stops editing without changing the message (Esc, or the edit bar's ✕).
+    #[qslot]
+    fn cancel_edit(&mut self) {
+        self.editing = None;
+        update!(self.editing_text = String::new(), editing_changed);
+    }
+
     /// Sends `text` to the open chat. Returns whether it was taken (the composer then
-    /// clears): the message shows at once as "sending".
+    /// clears): the message shows at once as "sending". While editing, `text` replaces
+    /// the edited message's instead.
     #[qslot]
     fn send_text(&mut self, text: String) -> bool {
         let text = text.trim();
         if text.is_empty() {
             return false;
+        }
+        if let Some(message) = self.editing.clone() {
+            return self.save_edit(message, text);
         }
         let chars = text.chars().count();
         if chars > TEXT_MAX_CHARS {
@@ -1430,6 +1597,7 @@ impl UiHub {
                 request_id,
                 messages,
                 has_more,
+                has_newer,
                 ..
             } => match self.pending.remove(&request_id) {
                 Some(Pending::LoadLatest(chat)) if self.timeline.chat() == Some(&chat) => {
@@ -1453,6 +1621,32 @@ impl UiHub {
                         let ops = self.timeline.add_older(&*self.clock, messages, has_more);
                         self.sink.messages(ops);
                         self.sync_window();
+                    }
+                }
+                Some(Pending::LoadNewer(chat)) => {
+                    self.loading_newer = false;
+                    if self.timeline.chat() == Some(&chat) {
+                        let ops = self.timeline.add_newer(&*self.clock, messages, has_newer);
+                        self.sink.messages(ops);
+                        self.sync_window();
+                        self.maybe_mark_read();
+                    }
+                }
+                Some(Pending::LoadAround { chat, target })
+                    if self.timeline.chat() == Some(&chat) =>
+                {
+                    self.loading_newer = false;
+                    let ops =
+                        self.timeline
+                            .show_around(&*self.clock, messages, has_more, has_newer);
+                    self.sink.messages(ops);
+                    self.sync_window();
+                    match self.timeline.position(&target) {
+                        Some(row) => self.message_jump(i32::try_from(row).unwrap_or(i32::MAX)),
+                        None => self.report_error(
+                            Some(request_id),
+                            String::from("That message is no longer in this chat."),
+                        ),
                     }
                 }
                 // An answer for a chat that is no longer open.
@@ -1489,9 +1683,17 @@ impl UiHub {
             }
             // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
             Event::MessageEdited {
-                account, message, ..
+                request_id,
+                account,
+                message,
+            } => {
+                self.pending.remove(&request_id);
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
             }
-            | Event::MessageUpdated { account, message } => {
+            Event::MessageUpdated { account, message } => {
                 if self.account.as_ref() == Some(&account) {
                     let ops = self.timeline.update(&*self.clock, message);
                     self.sink.messages(ops);
@@ -1544,6 +1746,16 @@ impl UiHub {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
                         message
+                    }
+                    Some(Pending::LoadNewer(_)) => {
+                        self.loading_newer = false;
+                        message
+                    }
+                    Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
+                        String::from("That message is no longer in this chat.")
+                    }
+                    Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
+                        format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::Send { local }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);
@@ -1630,6 +1842,8 @@ impl UiHub {
             .unwrap_or_default();
         self.sink.chats(vec![ModelOp::Reset(self.chats.rows())]);
         let ops = self.timeline.open(None, false);
+        self.jump_returns.clear();
+        self.sync_jump_back();
         self.sink.messages(ops);
         self.unseen = false;
         self.sync_chat_count();
@@ -1927,6 +2141,39 @@ impl UiHub {
         }
     }
 
+    /// Sends the edit of `message`; the row shows the new text once the core answers.
+    fn save_edit(&mut self, message: MessageId, text: &str) -> bool {
+        let chars = text.chars().count();
+        if chars > TEXT_MAX_CHARS {
+            self.report_error(
+                None,
+                format!(
+                    "The message is too long: {chars} characters, the most is {TEXT_MAX_CHARS}."
+                ),
+            );
+            return false;
+        }
+        let unchanged = self.timeline.find(&message).is_some_and(|m| m.text == text);
+        self.cancel_edit();
+        if unchanged {
+            return true;
+        }
+        let (Some(account), Some(chat)) = (self.account.clone(), self.timeline.chat().cloned())
+        else {
+            return false;
+        };
+        let request_id = self.request_id();
+        self.pending.insert(request_id, Pending::Edit);
+        self.submit(Command::EditText {
+            request_id,
+            account,
+            chat,
+            message,
+            text: text.to_owned(),
+        });
+        true
+    }
+
     fn load_latest_of(&mut self, chat: ChatId) {
         let Some(account) = self.account.clone() else {
             return;
@@ -1988,6 +2235,14 @@ impl UiHub {
     }
 
     fn sync_window(&mut self) {
+        // An edit belongs to its chat: switching chats ends it.
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|id| self.timeline.find(id).is_none())
+        {
+            self.cancel_edit();
+        }
         update!(
             self.has_older = self.timeline.has_older(),
             has_older_changed
@@ -2529,6 +2784,142 @@ mod tests {
         assert!(rig.hub.at_latest);
         assert_eq!(rig.hub.current_chat_kind, "direct");
         assert_eq!(rig.hub.current_chat_initials, "A");
+        rig.finish();
+    }
+
+    #[test]
+    fn a_jump_to_an_old_message_loads_around_it_then_pages_down_to_the_newest() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        rig.settle();
+        let target = format!("{DEMO_EXAMPLE_CHAT}-0100");
+        rig.hub.jump_to_message(target.clone());
+        rig.settle();
+        let keys = |rig: &Rig| -> Vec<String> {
+            rig.models
+                .messages
+                .borrow()
+                .iter()
+                .map(|r| r.key.clone())
+                .collect()
+        };
+        assert!(keys(&rig).contains(&target), "the quoted message is loaded");
+        assert!(!rig.hub.at_latest);
+        assert!(rig.hub.has_older);
+        let mut pages = 0;
+        while !rig.hub.at_latest {
+            rig.hub.load_newer();
+            let before = rig.hub.next_request;
+            rig.hub.load_newer();
+            assert_eq!(
+                rig.hub.next_request, before,
+                "no second request while loading"
+            );
+            rig.settle();
+            pages += 1;
+            assert!(pages < 10, "paging down never ends");
+        }
+        let keys = keys(&rig);
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len(), "no message shows twice");
+        assert_eq!(keys.first(), Some(&format!("{DEMO_EXAMPLE_CHAT}-0299")));
+        rig.finish();
+    }
+
+    #[test]
+    fn the_down_button_goes_back_to_the_reply_we_jumped_from() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(String::from("group-asado"));
+        rig.settle();
+        let (reply, quoted) = rig
+            .models
+            .messages
+            .borrow()
+            .iter()
+            .find_map(|r| {
+                let extras: serde_json::Value = serde_json::from_str(&r.extras).ok()?;
+                let key = extras["quote"]["key"].as_str()?.to_owned();
+                (!key.is_empty()).then(|| (r.key.clone(), key))
+            })
+            .expect("the demo group has a reply");
+        assert!(!rig.hub.can_jump_back);
+        rig.hub.jump_to_quote(quoted, reply);
+        assert!(rig.hub.can_jump_back);
+        assert!(rig.hub.jump_back());
+        assert!(!rig.hub.can_jump_back);
+        assert!(!rig.hub.jump_back(), "then the button goes to the bottom");
+        rig.hub
+            .jump_to_quote(String::from("x"), String::from("not-loaded"));
+        assert!(!rig.hub.can_jump_back, "only a reply on screen is kept");
+        rig.finish();
+    }
+
+    #[test]
+    fn a_jump_to_a_message_not_in_the_chat_says_so() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        rig.settle();
+        rig.hub.jump_to_message(String::from("no-such-message"));
+        rig.settle();
+        assert_eq!(
+            rig.hub.last_error,
+            "That message is no longer in this chat."
+        );
+        assert!(rig.hub.at_latest, "the view stays where it was");
+        rig.finish();
+    }
+
+    #[test]
+    fn up_edits_our_last_message_and_enter_saves_it() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(String::from("group-asado"));
+        rig.settle();
+        let text = rig.hub.edit_last();
+        assert_eq!(text, "Yo voy");
+        assert_eq!(rig.hub.editing_text, "Yo voy");
+        // Saved unchanged: nothing to send.
+        let before = rig.hub.next_request;
+        assert!(rig.hub.send_text(String::from("Yo voy ")));
+        assert_eq!(rig.hub.next_request, before);
+        assert_eq!(rig.hub.editing_text, "");
+        let count = rig.models.message_count();
+        rig.hub.edit_last();
+        assert!(rig.hub.send_text(String::from("Yo voy, llevo hielo")));
+        assert_eq!(
+            rig.hub.editing_text, "",
+            "the composer is free again at once"
+        );
+        rig.settle();
+        assert_eq!(rig.models.message_count(), count, "an edit adds no message");
+        let row = rig
+            .models
+            .messages
+            .borrow()
+            .iter()
+            .find(|r| r.text == "Yo voy, llevo hielo")
+            .cloned()
+            .expect("the row shows the new text");
+        assert!(row.time.starts_with("edited"), "{}", row.time);
+        assert!(rig.hub.pending.is_empty(), "the answer cleared the request");
+        rig.finish();
+    }
+
+    #[test]
+    fn switching_chats_or_esc_ends_an_edit() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat(String::from("group-asado"));
+        rig.settle();
+        rig.hub.edit_last();
+        rig.hub.cancel_edit();
+        assert_eq!(rig.hub.editing_text, "");
+        rig.hub.edit_last();
+        rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+        assert_eq!(
+            rig.hub.editing_text, "",
+            "the edit stays behind with its chat"
+        );
+        rig.settle();
+        assert!(rig.hub.editing.is_none());
         rig.finish();
     }
 

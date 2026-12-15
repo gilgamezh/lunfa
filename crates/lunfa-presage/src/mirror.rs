@@ -15,7 +15,7 @@
 use lunfa_core::db::{
     AppDb, Change, NewChat, NewExtras, NewMention, NewMessage, NewQuote, RecipientId, Saved,
 };
-use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus, Update};
+use lunfa_core::{AccountId, BackendError, ChatSummary, Message, MessageStatus, Update};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage_store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,7 @@ pub(crate) async fn run(
     mut jobs: mpsc::UnboundedReceiver<Job>,
     mut side: mpsc::Receiver<Side>,
     updates: mpsc::Sender<Update>,
+    account: AccountId,
 ) {
     if let Some(me) = recipient_id(ServiceId::from(live.me))
         && let Err(err) = db.set_me(&me).await
@@ -100,7 +101,7 @@ pub(crate) async fn run(
                 None => break,
             },
             Some(item) = side.recv() => {
-                if let Err(err) = self::side(&db, &live, &mut names, &updates, item).await {
+                if let Err(err) = self::side(&db, &live, &mut names, &updates, &account, item).await {
                     tracing::warn!(error = %err, "could not save a change to the app database");
                 }
                 continue;
@@ -148,6 +149,7 @@ async fn side(
     live: &Handle,
     names: &mut history::Names,
     updates: &mpsc::Sender<Update>,
+    account: &AccountId,
     item: Side,
 ) -> Result<(), BackendError> {
     match item {
@@ -166,9 +168,7 @@ async fn side(
             let Some(message) = db.message(&target).await.map_err(db_failed)? else {
                 return Ok(());
             };
-            let Ok(account) = crate::PresageBackend::account() else {
-                return Ok(());
-            };
+            let account = account.clone();
             // Best effort: the timeline reads the database again when it reopens.
             if updates
                 .try_send(Update::MessageUpdated { account, message })

@@ -774,25 +774,42 @@ impl Backend for PresageBackend {
         update
     }
 
-    /// Follows the receive loop's connection state: `connecting` (and `offline` between
-    /// attempts) is connecting, `catching_up` is draining, `connected` is drained. With
-    /// no account linked there is nothing to catch up with: drained. Cancellation safe:
-    /// it only reads a watch.
+    /// Follows the receive loops' connection states, the slowest account first:
+    /// `connecting` (and `offline` between attempts) is connecting, `catching_up` is
+    /// draining, `connected` is drained. Startup is drained once every linked account is.
+    /// With no account linked there is nothing to catch up with: drained. Cancellation
+    /// safe: it only reads watches.
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
-        let Some(live) = self.live().await? else {
+        self.start_all().await?;
+        let mut states: Vec<watch::Receiver<ConnectionState>> = self
+            .live
+            .borrow()
+            .values()
+            .map(|live| live.handle.connection.clone())
+            .collect();
+        if states.is_empty() {
             return Ok(CatchUp::Drained);
-        };
-        let mut state = live.connection;
+        }
         loop {
-            let now = match *state.borrow_and_update() {
-                ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
-                ConnectionState::CatchingUp => CatchUp::Draining,
-                ConnectionState::Connected => CatchUp::Drained,
-            };
+            let now = states
+                .iter_mut()
+                .map(|state| match *state.borrow_and_update() {
+                    ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
+                    ConnectionState::CatchingUp => CatchUp::Draining,
+                    ConnectionState::Connected => CatchUp::Drained,
+                })
+                .min_by_key(|stage| match stage {
+                    CatchUp::Connecting => 0,
+                    CatchUp::Draining => 1,
+                    CatchUp::Drained => 2,
+                })
+                .unwrap_or(CatchUp::Drained);
             if Some(now) != seen {
                 return Ok(now);
             }
-            if state.changed().await.is_err() {
+            let changes = states.iter_mut().map(|state| Box::pin(state.changed()));
+            let (changed, _, _) = futures::future::select_all(changes).await;
+            if changed.is_err() {
                 return Err(BackendError::new(
                     "Lunfa stopped receiving from Signal: this device may have been unlinked. \
                      Show log has the reason; link again to receive.",

@@ -376,6 +376,9 @@ fn smoke(screenshot: &Path, demo: bool, given_exe: Option<&Path>, native: bool) 
     Ok(())
 }
 
+/// A chat of the second demo account (`--demo-two-accounts`).
+const DEMO_SECOND_ACCOUNT_CHAT: &str = "two-futbol";
+
 /// The demo chat with one of each kind of message (#32).
 const DEMO_KINDS_CHAT: &str = "group-asado";
 
@@ -387,6 +390,8 @@ const DEMO_KINDS_CHAT: &str = "group-asado";
 /// add it in different places and don't conflict.
 #[rustfmt::skip]
 const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
+    // Two accounts (#43): the rail with both, the second one's group open.
+    ("accounts", DEMO_SECOND_ACCOUNT_CHAT, "1500", &["--demo-two-accounts"]),
     // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).

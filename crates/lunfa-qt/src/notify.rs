@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use lunfa_core::{ChatId, ChatKind, ConnectionState, Message};
+use lunfa_core::{AccountId, ChatId, ChatKind, ConnectionState, Message};
 
 /// The most characters of a message a notification shows.
 const BODY_MAX_CHARS: usize = 200;
@@ -129,8 +129,9 @@ pub(crate) struct Alert {
 /// Which notification a message goes into.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Group {
-    /// One per chat.
-    Chat(ChatId),
+    /// One per chat, of one account: the same contact's chat in two accounts has the
+    /// same id.
+    Chat(AccountId, ChatId),
     /// One for everything ([`Privacy::Nothing`]).
     All,
 }
@@ -174,6 +175,9 @@ pub(crate) trait Notifier: std::fmt::Debug {
 pub(crate) struct ChatInfo<'a> {
     pub(crate) title: &'a str,
     pub(crate) kind: ChatKind,
+    /// Which account it's in, when there is more than one: "Account 2". Shown after the
+    /// chat's name, never with [`Privacy::Nothing`].
+    pub(crate) account: Option<&'a str>,
 }
 
 /// What one group's notification is showing.
@@ -182,7 +186,7 @@ struct Shown {
     /// Messages in it since it was last closed.
     count: u32,
     /// The chats in it: one for [`Group::Chat`], any number for [`Group::All`].
-    chats: BTreeSet<ChatId>,
+    chats: BTreeSet<(AccountId, ChatId)>,
 }
 
 /// The notification state of one account.
@@ -229,15 +233,20 @@ impl Notifications {
 
     /// A message to notify about arrived in `chat`. `None` before the queue is drained, or
     /// when both switches are off.
-    pub(crate) fn incoming(&mut self, chat: ChatInfo<'_>, message: &Message) -> Option<Alert> {
+    pub(crate) fn incoming(
+        &mut self,
+        account: &AccountId,
+        chat: ChatInfo<'_>,
+        message: &Message,
+    ) -> Option<Alert> {
         if !self.live || self.behind || !(self.prefs.enabled || self.prefs.draw_attention) {
             return None;
         }
         let show = self.prefs.enabled.then(|| {
-            let group = self.group_of(&message.chat);
+            let group = self.group_of(account, &message.chat);
             let shown = self.shown.entry(group.clone()).or_default();
             shown.count = shown.count.saturating_add(1);
-            shown.chats.insert(message.chat.clone());
+            shown.chats.insert((account.clone(), message.chat.clone()));
             let mut shown_toast = toast(self.prefs.privacy, group, shown, chat, message);
             shown_toast.sound = self.prefs.sound;
             NotifyOp::Show(shown_toast)
@@ -251,13 +260,18 @@ impl Notifications {
     /// `chat` now has `unread` unread messages. At 0 its notification closes: it was read,
     /// here or on another device. With [`Privacy::Nothing`] the shared notification closes
     /// once every chat in it is read.
-    pub(crate) fn unread_changed(&mut self, chat: &ChatId, unread: u32) -> Option<NotifyOp> {
+    pub(crate) fn unread_changed(
+        &mut self,
+        account: &AccountId,
+        chat: &ChatId,
+        unread: u32,
+    ) -> Option<NotifyOp> {
         if unread > 0 {
             return None;
         }
-        let group = self.group_of(chat);
+        let group = self.group_of(account, chat);
         let shown = self.shown.get_mut(&group)?;
-        shown.chats.remove(chat);
+        shown.chats.remove(&(account.clone(), chat.clone()));
         if !shown.chats.is_empty() {
             return None;
         }
@@ -312,10 +326,12 @@ impl Notifications {
         groups.into_iter().map(NotifyOp::Close).collect()
     }
 
-    fn group_of(&self, chat: &ChatId) -> Group {
+    fn group_of(&self, account: &AccountId, chat: &ChatId) -> Group {
         match self.prefs.privacy {
             Privacy::Nothing => Group::All,
-            Privacy::NameAndMessage | Privacy::NameOnly => Group::Chat(chat.clone()),
+            Privacy::NameAndMessage | Privacy::NameOnly => {
+                Group::Chat(account.clone(), chat.clone())
+            }
         }
     }
 }
@@ -356,9 +372,15 @@ fn toast(
                 (ChatKind::Group, Some(sender)) => format!("{sender}: {text}"),
                 _ => text,
             };
-            (titled(chat.title, shown.count), body)
+            (
+                with_account(titled(chat.title, shown.count), chat.account),
+                body,
+            )
         }
-        Privacy::NameOnly => (chat.title.to_owned(), count_text(shown.count)),
+        Privacy::NameOnly => (
+            with_account(chat.title.to_owned(), chat.account),
+            count_text(shown.count),
+        ),
         Privacy::Nothing => (String::from("Lunfa"), count_text(shown.count)),
     };
     Toast {
@@ -366,6 +388,14 @@ fn toast(
         title,
         body,
         sound: false,
+    }
+}
+
+/// "Martín (3) · Account 2" when there are several accounts.
+fn with_account(title: String, account: Option<&str>) -> String {
+    match account {
+        Some(label) => format!("{title} · {label}"),
+        None => title,
     }
 }
 
@@ -383,6 +413,10 @@ fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn acc() -> AccountId {
+        AccountId::try_from("acc-1").unwrap()
+    }
 
     fn id(chat: &str) -> ChatId {
         ChatId::try_from(chat).unwrap()
@@ -405,10 +439,12 @@ mod tests {
     const MARTIN: ChatInfo<'static> = ChatInfo {
         title: "Martín",
         kind: ChatKind::Direct,
+        account: None,
     };
     const ASADO: ChatInfo<'static> = ChatInfo {
         title: "Asado del domingo",
         kind: ChatKind::Group,
+        account: None,
     };
 
     fn live(privacy: Privacy) -> Notifications {
@@ -437,14 +473,14 @@ mod tests {
         ] {
             n.connection_changed(state);
             assert_eq!(
-                n.incoming(MARTIN, &message("chat-martin", None, "old")),
+                n.incoming(&acc(), MARTIN, &message("chat-martin", None, "old")),
                 None,
                 "{state:?}"
             );
         }
         n.connection_changed(ConnectionState::Connected);
         assert!(
-            n.incoming(MARTIN, &message("chat-martin", None, "new"))
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "new"))
                 .is_some()
         );
     }
@@ -454,18 +490,18 @@ mod tests {
         let mut n = Notifications::new(Prefs::default());
         assert!(!n.live());
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "hola")),
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "hola")),
             None
         );
         n.queue_drained();
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "hola")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "hola")));
         assert_eq!(
             (toast.title.as_str(), toast.body.as_str()),
             ("Martín", "hola")
         );
         assert_eq!(
             toast.group,
-            Group::Chat(id("chat-martin")),
+            Group::Chat(acc(), id("chat-martin")),
             "the backlog was not counted"
         );
     }
@@ -473,16 +509,16 @@ mod tests {
     #[test]
     fn each_privacy_level_says_only_what_it_allows() {
         let msg = message("group-asado", Some("Lucía"), "Llevo el vino");
-        let toast = shown(live(Privacy::NameAndMessage).incoming(ASADO, &msg));
+        let toast = shown(live(Privacy::NameAndMessage).incoming(&acc(), ASADO, &msg));
         assert_eq!(toast.title, "Asado del domingo");
         assert_eq!(toast.body, "Lucía: Llevo el vino");
 
-        let toast = shown(live(Privacy::NameOnly).incoming(ASADO, &msg));
+        let toast = shown(live(Privacy::NameOnly).incoming(&acc(), ASADO, &msg));
         assert_eq!(toast.title, "Asado del domingo");
         assert_eq!(toast.body, "New message");
         assert!(!toast.body.contains("vino") && !toast.body.contains("Lucía"));
 
-        let toast = shown(live(Privacy::Nothing).incoming(ASADO, &msg));
+        let toast = shown(live(Privacy::Nothing).incoming(&acc(), ASADO, &msg));
         assert_eq!(
             (toast.title.as_str(), toast.body.as_str()),
             ("Lunfa", "New message")
@@ -493,17 +529,17 @@ mod tests {
     #[test]
     fn a_chat_keeps_one_notification_that_counts_up() {
         let mut n = live(Privacy::NameAndMessage);
-        shown(n.incoming(MARTIN, &message("chat-martin", None, "uno")));
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "dos")));
+        shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "dos")));
         assert_eq!(toast.title, "Martín (2)");
         assert_eq!(toast.body, "dos", "the newest message");
-        assert_eq!(toast.group, Group::Chat(id("chat-martin")));
+        assert_eq!(toast.group, Group::Chat(acc(), id("chat-martin")));
 
         let mut n = live(Privacy::NameOnly);
         for _ in 0..3 {
-            n.incoming(MARTIN, &message("chat-martin", None, "x"));
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "x"));
         }
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "x")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "x")));
         assert_eq!(
             (toast.title.as_str(), toast.body.as_str()),
             ("Martín", "4 new messages")
@@ -513,27 +549,31 @@ mod tests {
     #[test]
     fn reading_a_chat_closes_its_notification_and_restarts_the_count() {
         let mut n = live(Privacy::NameAndMessage);
-        n.incoming(MARTIN, &message("chat-martin", None, "uno"));
-        n.incoming(MARTIN, &message("chat-martin", None, "dos"));
-        assert_eq!(n.unread_changed(&id("chat-martin"), 1), None);
+        n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno"));
+        n.incoming(&acc(), MARTIN, &message("chat-martin", None, "dos"));
+        assert_eq!(n.unread_changed(&acc(), &id("chat-martin"), 1), None);
         assert_eq!(
-            n.unread_changed(&id("chat-martin"), 0),
-            Some(NotifyOp::Close(Group::Chat(id("chat-martin"))))
+            n.unread_changed(&acc(), &id("chat-martin"), 0),
+            Some(NotifyOp::Close(Group::Chat(acc(), id("chat-martin"))))
         );
-        assert_eq!(n.unread_changed(&id("chat-martin"), 0), None, "closed once");
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        assert_eq!(
+            n.unread_changed(&acc(), &id("chat-martin"), 0),
+            None,
+            "closed once"
+        );
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "tres")));
         assert_eq!(toast.title, "Martín");
     }
 
     #[test]
     fn the_shared_notification_closes_when_every_chat_in_it_is_read() {
         let mut n = live(Privacy::Nothing);
-        n.incoming(MARTIN, &message("chat-martin", None, "a"));
-        let toast = shown(n.incoming(ASADO, &message("group-asado", Some("Lucía"), "b")));
+        n.incoming(&acc(), MARTIN, &message("chat-martin", None, "a"));
+        let toast = shown(n.incoming(&acc(), ASADO, &message("group-asado", Some("Lucía"), "b")));
         assert_eq!(toast.body, "2 new messages");
-        assert_eq!(n.unread_changed(&id("chat-martin"), 0), None);
+        assert_eq!(n.unread_changed(&acc(), &id("chat-martin"), 0), None);
         assert_eq!(
-            n.unread_changed(&id("group-asado"), 0),
+            n.unread_changed(&acc(), &id("group-asado"), 0),
             Some(NotifyOp::Close(Group::All))
         );
     }
@@ -541,17 +581,17 @@ mod tests {
     #[test]
     fn changing_the_level_closes_what_was_written_for_the_old_one() {
         let mut n = live(Privacy::NameAndMessage);
-        n.incoming(MARTIN, &message("chat-martin", None, "a"));
-        n.incoming(ASADO, &message("group-asado", None, "b"));
+        n.incoming(&acc(), MARTIN, &message("chat-martin", None, "a"));
+        n.incoming(&acc(), ASADO, &message("group-asado", None, "b"));
         assert_eq!(n.set_privacy(Privacy::NameAndMessage), Vec::new());
         assert_eq!(
             n.set_privacy(Privacy::Nothing),
             vec![
-                NotifyOp::Close(Group::Chat(id("chat-martin"))),
-                NotifyOp::Close(Group::Chat(id("group-asado"))),
+                NotifyOp::Close(Group::Chat(acc(), id("chat-martin"))),
+                NotifyOp::Close(Group::Chat(acc(), id("group-asado"))),
             ]
         );
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "c")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "c")));
         assert_eq!(
             (toast.title.as_str(), toast.body.as_str()),
             ("Lunfa", "New message")
@@ -561,13 +601,13 @@ mod tests {
     #[test]
     fn a_dismissed_notification_starts_counting_again() {
         let mut n = live(Privacy::NameOnly);
-        n.incoming(MARTIN, &message("chat-martin", None, "a"));
-        n.dismissed(&Group::Chat(id("chat-martin")));
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "b")));
+        n.incoming(&acc(), MARTIN, &message("chat-martin", None, "a"));
+        n.dismissed(&Group::Chat(acc(), id("chat-martin")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "b")));
         assert_eq!(toast.body, "New message");
         assert_eq!(
             n.clear(),
-            vec![NotifyOp::Close(Group::Chat(id("chat-martin")))]
+            vec![NotifyOp::Close(Group::Chat(acc(), id("chat-martin")))]
         );
     }
 
@@ -575,10 +615,10 @@ mod tests {
     fn long_or_empty_messages_stay_short_and_on_one_line() {
         let mut n = live(Privacy::NameAndMessage);
         let long = "a\n".repeat(400);
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, &long)));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, &long)));
         assert_eq!(toast.body.chars().count(), BODY_MAX_CHARS);
         assert!(toast.body.ends_with('…') && !toast.body.contains('\n'));
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "  ")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "  ")));
         assert_eq!(toast.body, "Message");
     }
 
@@ -594,28 +634,28 @@ mod tests {
     #[test]
     fn turning_notifications_off_closes_them_and_stops_new_ones() {
         let mut n = live(Privacy::NameAndMessage);
-        shown(n.incoming(MARTIN, &message("chat-martin", None, "uno")));
+        shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno")));
         assert_eq!(
             n.set_enabled(false),
-            vec![NotifyOp::Close(Group::Chat(id("chat-martin")))]
+            vec![NotifyOp::Close(Group::Chat(acc(), id("chat-martin")))]
         );
         assert_eq!(n.set_enabled(false), Vec::new(), "already off");
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "dos")),
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "dos")),
             None
         );
         assert_eq!(n.set_enabled(true), Vec::new());
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "tres")));
         assert_eq!(toast.title, "Martín", "the count started again");
     }
 
     #[test]
     fn attention_is_drawn_only_when_asked() {
         let mut n = live(Privacy::NameAndMessage);
-        let alert = n.incoming(MARTIN, &message("chat-martin", None, "uno"));
+        let alert = n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno"));
         assert_eq!(alert.map(|a| a.attention), Some(false), "off by default");
         n.set_draw_attention(true);
-        let alert = n.incoming(MARTIN, &message("chat-martin", None, "dos"));
+        let alert = n.incoming(&acc(), MARTIN, &message("chat-martin", None, "dos"));
         assert_eq!(alert.map(|a| a.attention), Some(true));
     }
 
@@ -625,7 +665,7 @@ mod tests {
         n.set_enabled(false);
         n.set_draw_attention(true);
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "uno")),
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno")),
             Some(Alert {
                 show: None,
                 attention: true
@@ -634,12 +674,12 @@ mod tests {
         );
         n.set_draw_attention(false);
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "dos")),
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "dos")),
             None,
             "both off: nothing at all"
         );
         n.set_enabled(true);
-        let toast = shown(n.incoming(MARTIN, &message("chat-martin", None, "tres")));
+        let toast = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "tres")));
         assert_eq!(
             toast.body, "tres",
             "messages while off didn't count toward the notification"
@@ -654,7 +694,7 @@ mod tests {
             ..Prefs::default()
         });
         assert_eq!(
-            n.incoming(MARTIN, &message("chat-martin", None, "hola")),
+            n.incoming(&acc(), MARTIN, &message("chat-martin", None, "hola")),
             None
         );
     }
@@ -663,10 +703,10 @@ mod tests {
     fn notifications_ask_for_sound_only_when_it_is_on() {
         let mut n = live(Privacy::NameAndMessage);
         assert!(!n.prefs().sound, "off by default, as in Signal Desktop");
-        let quiet = shown(n.incoming(MARTIN, &message("a", None, "hola")));
+        let quiet = shown(n.incoming(&acc(), MARTIN, &message("a", None, "hola")));
         assert!(!quiet.sound);
         n.set_sound(true);
-        let loud = shown(n.incoming(MARTIN, &message("a", None, "¿estás?")));
+        let loud = shown(n.incoming(&acc(), MARTIN, &message("a", None, "¿estás?")));
         assert!(loud.sound);
     }
 
@@ -677,5 +717,42 @@ mod tests {
         }
         assert_eq!(BadgeCount::from_name("muted"), None);
         assert_eq!(Prefs::default().badge, BadgeCount::Messages);
+    }
+
+    #[test]
+    fn the_same_chat_in_two_accounts_gets_two_notifications() {
+        let mut n = live(Privacy::NameAndMessage);
+        let other = AccountId::try_from("acc-2").unwrap();
+        let a = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "uno")));
+        let in_other = ChatInfo {
+            account: Some("Account 2"),
+            ..MARTIN
+        };
+        let b = shown(n.incoming(&other, in_other, &message("chat-martin", None, "dos")));
+        assert_ne!(a.group, b.group);
+        assert_eq!(b.title, "Martín · Account 2");
+        assert_eq!(b.body, "dos");
+        // Reading it in one account closes only that one.
+        assert_eq!(
+            n.unread_changed(&other, &id("chat-martin"), 0),
+            Some(NotifyOp::Close(b.group))
+        );
+        assert_eq!(n.unread_changed(&other, &id("chat-martin"), 0), None);
+        let again = shown(n.incoming(&acc(), MARTIN, &message("chat-martin", None, "tres")));
+        assert_eq!(
+            again.title, "Martín (2)",
+            "the first account's count went on"
+        );
+    }
+
+    #[test]
+    fn nothing_says_no_account_either() {
+        let mut n = live(Privacy::Nothing);
+        let info = ChatInfo {
+            account: Some("Account 2"),
+            ..MARTIN
+        };
+        let toast = shown(n.incoming(&acc(), info, &message("chat-martin", None, "x")));
+        assert_eq!(toast.title, "Lunfa");
     }
 }

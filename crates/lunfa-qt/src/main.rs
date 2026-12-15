@@ -106,6 +106,10 @@ struct Args {
     /// (`make smoke`).
     #[arg(long, value_enum, requires = "screenshot", hide = true)]
     preview_history: Option<HistoryPreview>,
+    /// With the demo backend: a second account with chats of its own, to see the account
+    /// switcher.
+    #[arg(long)]
+    demo_two_accounts: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -279,9 +283,15 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_fail_sends => {
             Core::spawn(|| FailingSends(FakeBackend::demo()))
         }
+        BackendChoice::Demo if args.demo_two_accounts => {
+            Core::spawn(FakeBackend::demo_two_accounts)
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
         BackendChoice::Presage if args.demo_fail_sends => {
             anyhow::bail!("--demo-fail-sends needs the demo backend (--backend demo)")
+        }
+        BackendChoice::Presage if args.demo_two_accounts => {
+            anyhow::bail!("--demo-two-accounts needs the demo backend (--backend demo)")
         }
         BackendChoice::Presage => {
             let root = lunfa_core::storage::data_root(args.data_dir.as_deref())?;

@@ -42,6 +42,10 @@ pub const FAKE_LINK_URL: &str = "sgnl://linkdevice?uuid=fake&pub_key=fake";
 pub const DEMO_ACCOUNT: &str = "demo-1";
 /// The demo account's display name ([`AccountSummary::name`]).
 pub const DEMO_ACCOUNT_NAME: &str = "Demo";
+/// The second demo account, only in [`FakeBackend::demo_two_accounts`].
+pub const DEMO_SECOND_ACCOUNT: &str = "demo-2";
+/// The second demo account's display name.
+pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
 /// A demo message the command examples use: the first of Ana's.
@@ -358,6 +362,31 @@ impl FakeBackend {
             fixed_now_ms: Some(DEMO_STATIC_NOW_MS),
             ..Self::seeded(DEMO_STATIC_NOW_MS)
         }
+    }
+
+    /// The live demo with a second account ([`DEMO_SECOND_ACCOUNT`]) that has chats of
+    /// its own, for the account switcher. Opt-in: the plain demo keeps one account.
+    #[must_use]
+    pub fn demo_two_accounts() -> Self {
+        Self::demo().with_second_demo_account(wall_clock_ms())
+    }
+
+    /// [`FakeBackend::demo_static`] with the second account.
+    #[must_use]
+    pub fn demo_static_two_accounts() -> Self {
+        Self::demo_static().with_second_demo_account(DEMO_STATIC_NOW_MS)
+    }
+
+    fn with_second_demo_account(self, now_ms: u64) -> Self {
+        let account = AccountId::new_unchecked(DEMO_SECOND_ACCOUNT);
+        self.chats
+            .borrow_mut()
+            .extend(second_account_chats(&account, now_ms));
+        self.accounts.borrow_mut().push(AccountSummary {
+            id: account,
+            name: Some(DEMO_SECOND_ACCOUNT_NAME.to_owned()),
+        });
+        self
     }
 
     fn seeded(now_ms: u64) -> Self {
@@ -1146,6 +1175,43 @@ fn reaction(emoji: &str, from: Option<&str>, at_ms: u64) -> Reaction {
     }
 }
 
+/// The second demo account's chats. Their ids differ from the first account's, so the
+/// demo can find a chat by id alone.
+fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
+    let ago = |minutes: u64| now.saturating_sub(minutes.saturating_mul(MINUTE_MS));
+    let notes = ChatBuilder::new(
+        account,
+        summary("two-note-to-self", ChatKind::NoteToSelf, "Note to Self"),
+        &[],
+    )
+    .say(None, "Pagar la cuota del club", ago(60 * 30))
+    .build();
+    let lucas = ChatBuilder::new(
+        account,
+        summary("two-lucas", ChatKind::Direct, "Lucas"),
+        &["Lucas"],
+    )
+    .say(None, "¿Venís el sábado?", ago(90))
+    .say(Some("Lucas"), "Sí, llevo la pelota", ago(40))
+    .say(Some("Lucas"), "¿A qué hora era?", ago(38))
+    .say(Some("Lucas"), "Avisame así le digo a Tomi", ago(12))
+    .unread(3)
+    .build();
+    let futbol = ChatBuilder::new(
+        account,
+        summary("two-futbol", ChatKind::Group, "Fútbol de los sábados"),
+        &["Lucas", "Tomi", "Nacho"],
+    )
+    .say(Some("Nacho"), "Cancha reservada para las 10", ago(60 * 5))
+    .say(Some("Tomi"), "Voy", ago(60 * 4))
+    .say(Some("Lucas"), "Yo también", ago(60 * 4 - 2))
+    .say(Some("Nacho"), "Faltan dos para completar", ago(25))
+    .say(Some("Tomi"), "Le pregunto a mi primo", ago(8))
+    .unread(5)
+    .build();
+    vec![notes, lucas, futbol]
+}
+
 fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     let ago = |minutes: u64| now.saturating_sub(minutes.saturating_mul(MINUTE_MS));
 
@@ -1785,5 +1851,30 @@ mod tests {
         assert_eq!(preview("hola"), "hola");
         assert_eq!(preview("uno\ndos"), "uno…");
         assert_eq!(preview(&"a".repeat(100)).chars().count(), PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn the_two_account_demo_keeps_each_account_s_chats_apart() {
+        let fake = FakeBackend::demo_static_two_accounts();
+        let rt = rt();
+        let accounts = rt.block_on(fake.accounts()).unwrap();
+        assert_eq!(accounts.len(), 2);
+        let second = AccountId::try_from(DEMO_SECOND_ACCOUNT).unwrap();
+        let first = rt.block_on(fake.chats(&account())).unwrap();
+        let theirs = rt.block_on(fake.chats(&second)).unwrap();
+        assert_eq!(theirs.len(), 3);
+        assert!(theirs.iter().all(|c| !first.iter().any(|f| f.id == c.id)));
+        assert_eq!(
+            theirs.iter().map(|c| c.unread_count).sum::<u32>(),
+            8,
+            "3 from Lucas, 5 from the group"
+        );
+        assert_eq!(
+            rt.block_on(FakeBackend::demo_static().accounts())
+                .unwrap()
+                .len(),
+            1,
+            "the plain demo is unchanged"
+        );
     }
 }

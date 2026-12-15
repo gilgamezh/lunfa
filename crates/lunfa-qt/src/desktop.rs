@@ -385,10 +385,13 @@ pub(crate) mod dbus {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use lunfa_core::ChatId;
+        use lunfa_core::{AccountId, ChatId};
 
         fn chat(id: &str) -> Group {
-            Group::Chat(ChatId::try_from(id).unwrap())
+            Group::Chat(
+                AccountId::try_from("acc-1").unwrap(),
+                ChatId::try_from(id).unwrap(),
+            )
         }
 
         #[test]

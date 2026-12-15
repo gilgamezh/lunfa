@@ -180,7 +180,6 @@ impl ChatList {
     }
 
     /// The rows, as the model should hold them.
-    #[cfg(test)]
     pub(crate) fn rows(&self) -> Vec<ChatRow> {
         self.entries.iter().map(|(_, r)| r.clone()).collect()
     }

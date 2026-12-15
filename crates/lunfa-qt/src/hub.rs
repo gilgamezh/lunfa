@@ -26,6 +26,7 @@ use crate::attachments::{self, ThumbnailCache, ThumbnailKey};
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
 use crate::history::HistoryView;
+use crate::models::ModelOp;
 use crate::models::ModelSink;
 use crate::notify::{
     BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
@@ -108,9 +109,16 @@ pub(crate) struct UiHub {
     next_request: u64,
     next_local: u64,
     pending: HashMap<RequestId, Pending>,
-    /// The account whose chats are shown: the first linked one, for now.
+    /// The account whose chats are shown.
     account: Option<AccountId>,
+    /// Every linked account, in the core's order.
+    account_ids: Vec<AccountId>,
+    /// The accounts' profile names, for those the core knows (#109).
+    account_names: HashMap<AccountId, String>,
+    /// The shown account's chats.
     chats: ChatList,
+    /// The other accounts' chats, kept current for their unread counts and notifications.
+    others: HashMap<AccountId, ChatList>,
     timeline: Timeline,
     /// A chat to open as soon as the list arrives (`lunfa --open-chat`).
     open_on_start: Option<ChatId>,
@@ -182,6 +190,9 @@ pub(crate) struct UiHub {
     at_latest: bool,
     unread_total: i32,
     tray_icon: String,
+    /// The accounts for the switcher, as JSON (see [`UiHub::sync_accounts`]).
+    account_list: String,
+    current_account: String,
     notifications_enabled: bool,
     notification_privacy: String,
     draw_attention: bool,
@@ -234,7 +245,10 @@ impl UiHub {
             next_local: 1,
             pending: HashMap::new(),
             account: None,
+            account_ids: Vec::new(),
+            account_names: HashMap::new(),
             chats: ChatList::default(),
+            others: HashMap::new(),
             timeline: Timeline::default(),
             open_on_start,
             viewing: false,
@@ -285,6 +299,8 @@ impl UiHub {
             at_latest: true,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
+            account_list: String::from("[]"),
+            current_account: String::new(),
             notifications_enabled: prefs.enabled,
             notification_privacy: prefs.privacy.as_str().to_owned(),
             draw_attention: prefs.draw_attention,
@@ -414,6 +430,19 @@ impl UiHub {
         Notify = history_changed
     );
     qproperty!("accounts", Member = accounts, Notify = accounts_changed);
+    // The accounts, for the switcher: a JSON array of {id, label, initials, unread,
+    // current}, in the core's order.
+    qproperty!(
+        "accountList",
+        Member = account_list,
+        Notify = account_list_changed
+    );
+    // The id of the account whose chats are shown, or empty.
+    qproperty!(
+        "currentAccount",
+        Member = current_account,
+        Notify = account_list_changed
+    );
     qproperty!("lastPing", Member = last_ping, Notify = last_ping_changed);
     qproperty!(
         "lastError",
@@ -550,6 +579,8 @@ impl UiHub {
     fn history_changed(&mut self);
     #[qsignal]
     fn accounts_changed(&mut self);
+    #[qsignal]
+    fn account_list_changed(&mut self);
     #[qsignal]
     fn last_ping_changed(&mut self);
     #[qsignal]
@@ -732,6 +763,18 @@ impl UiHub {
             self.drafts.remove(&chat);
         } else {
             self.drafts.insert(chat, (text, cursor));
+        }
+    }
+
+    /// Shows another linked account's chats. Its list is already here (kept current in
+    /// the background), and is asked for again to be sure.
+    #[qslot]
+    fn switch_account(&mut self, account_id: String) {
+        let Ok(account) = AccountId::try_from(account_id) else {
+            return;
+        };
+        if self.account_ids.contains(&account) {
+            self.use_account(Some(account));
         }
     }
 
@@ -1110,7 +1153,12 @@ impl UiHub {
                     n => n.to_string(),
                 };
                 update!(self.accounts = text, accounts_changed);
-                self.use_account(accounts.into_iter().next().map(|a| a.id));
+                self.account_names = accounts
+                    .iter()
+                    .filter_map(|a| Some((a.id.clone(), a.name.clone()?)))
+                    .filter(|(_, name)| !name.trim().is_empty())
+                    .collect();
+                self.accounts_listed(accounts.into_iter().map(|a| a.id).collect());
             }
             Event::Chats {
                 request_id,
@@ -1118,17 +1166,37 @@ impl UiHub {
                 chats,
             } => {
                 let asked = matches!(self.pending.remove(&request_id), Some(Pending::ListChats));
-                if !asked || self.account.as_ref() != Some(&account) {
+                if !asked {
+                    return;
+                }
+                if self.account.as_ref() != Some(&account) {
+                    if let Some(list) = self.others.get_mut(&account) {
+                        // Not shown: only its counts matter.
+                        let _ = list.replace(&*self.clock, chats);
+                        let wanted = self
+                            .open_on_start
+                            .as_ref()
+                            .is_some_and(|c| list.get(c).is_some());
+                        self.sync_chat_count();
+                        if wanted {
+                            // `--open-chat` names a chat of this account: show it. The
+                            // chat opens when this account's list arrives again.
+                            self.use_account(Some(account));
+                        }
+                    }
                     return;
                 }
                 let ops = self.chats.replace(&*self.clock, chats);
                 self.sink.chats(ops);
                 self.sync_chat_count();
                 self.sync_header();
-                if let Some(chat) = self.open_on_start.take() {
+                if let Some(chat) = self.open_on_start.clone() {
                     if self.chats.get(&chat).is_some() {
+                        self.open_on_start = None;
                         self.open_chat(chat.as_str().to_owned());
-                    } else {
+                    } else if self.account_ids.len() < 2 {
+                        // With more accounts, another one may have it.
+                        self.open_on_start = None;
                         tracing::warn!("--open-chat: no such chat");
                     }
                 }
@@ -1169,9 +1237,14 @@ impl UiHub {
                 }
             }
             Event::MessageAdded { account, message } => {
-                if self.account.as_ref() == Some(&account) {
+                if self.account.as_ref() != Some(&account) {
+                    // Another account: a notification, if it's someone else's message.
+                    if self.others.contains_key(&account) {
+                        self.maybe_notify(&account, &message);
+                    }
+                } else {
                     let incoming = !message.from_me && self.timeline.chat() == Some(&message.chat);
-                    self.maybe_notify(&message);
+                    self.maybe_notify(&account, &message);
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                     if incoming {
@@ -1187,11 +1260,24 @@ impl UiHub {
                 }
             }
             Event::ChatUpdated { account, chat } => {
-                if self.account.as_ref() == Some(&account) {
+                if self.account.as_ref() != Some(&account) {
+                    if self.others.contains_key(&account) {
+                        if let Some(op) =
+                            self.notifications
+                                .unread_changed(&account, &chat.id, chat.unread_count)
+                        {
+                            self.notifier.apply(vec![op]);
+                        }
+                        if let Some(list) = self.others.get_mut(&account) {
+                            let _ = list.upsert(&*self.clock, chat);
+                        }
+                        self.sync_chat_count();
+                    }
+                } else {
                     let open = self.timeline.chat() == Some(&chat.id);
-                    if let Some(op) = self
-                        .notifications
-                        .unread_changed(&chat.id, chat.unread_count)
+                    if let Some(op) =
+                        self.notifications
+                            .unread_changed(&account, &chat.id, chat.unread_count)
                     {
                         self.notifier.apply(vec![op]);
                     }
@@ -1248,22 +1334,66 @@ impl UiHub {
         }
     }
 
-    /// Shows this account's chats (or none), closing whatever was open.
+    /// The core listed the linked accounts: keep the shown one if it's still there (else
+    /// show the first), and load every other one's chats for its counts.
+    fn accounts_listed(&mut self, ids: Vec<AccountId>) {
+        if ids != self.account_ids {
+            // An account that went away takes its notifications with it.
+            if self.account_ids.iter().any(|a| !ids.contains(a)) {
+                let ops = self.notifications.clear();
+                self.notifier.apply(ops);
+            }
+            self.others.retain(|a, _| ids.contains(a));
+            self.account_ids = ids;
+        }
+        let keep = self
+            .account
+            .clone()
+            .filter(|a| self.account_ids.contains(a));
+        let shown = keep.or_else(|| self.account_ids.first().cloned());
+        let missing: Vec<AccountId> = self
+            .account_ids
+            .iter()
+            .filter(|a| Some(*a) != shown.as_ref() && !self.others.contains_key(*a))
+            .cloned()
+            .collect();
+        for account in missing {
+            self.others.insert(account.clone(), ChatList::default());
+            self.list_chats(account);
+        }
+        if shown == self.account {
+            self.sync_chat_count();
+        } else {
+            self.use_account(shown);
+        }
+    }
+
+    /// Shows this account's chats (or none), closing whatever chat was open. The other
+    /// accounts keep running: their lists stay, and so do their notifications.
     fn use_account(&mut self, account: Option<AccountId>) {
         if self.account == account {
             return;
+        }
+        let previous = self.account.take();
+        let list = std::mem::take(&mut self.chats);
+        if let Some(previous) = previous
+            && self.account_ids.contains(&previous)
+        {
+            self.others.insert(previous, list);
         }
         self.account = account.clone();
         self.close_viewer();
         self.account_connection = None;
         self.notifications
             .connection_changed(ConnectionState::Connected);
-        let ops = self.notifications.clear();
-        self.notifier.apply(ops);
-        let ops = self.chats.replace(&*self.clock, Vec::new());
-        self.sink.chats(ops);
+        self.chats = account
+            .as_ref()
+            .and_then(|a| self.others.remove(a))
+            .unwrap_or_default();
+        self.sink.chats(vec![ModelOp::Reset(self.chats.rows())]);
         let ops = self.timeline.open(None, false);
         self.sink.messages(ops);
+        self.unseen = false;
         self.sync_chat_count();
         self.sync_header();
         self.sync_window();
@@ -1311,24 +1441,52 @@ impl UiHub {
         self.sync_history();
     }
 
+    /// The account's profile name ("Club"), when more than one is linked; "Account 2"
+    /// (its place in the list) while the core doesn't know the name.
+    fn account_label(&self, account: &AccountId) -> Option<String> {
+        if self.account_ids.len() < 2 {
+            return None;
+        }
+        let at = self.account_ids.iter().position(|a| a == account)?;
+        Some(self.account_name_or_place(account, at))
+    }
+
+    /// The account's profile name, or "Account N" for the one at `at` in the list.
+    fn account_name_or_place(&self, account: &AccountId, at: usize) -> String {
+        self.account_names
+            .get(account)
+            .cloned()
+            .unwrap_or_else(|| format!("Account {}", at.saturating_add(1)))
+    }
+
     /// Notifies about `message` unless it is ours or its chat is on screen. Before the
     /// queue is drained [`Notifications`] says no.
-    fn maybe_notify(&mut self, message: &Message) {
-        if message.from_me || (self.viewing && self.timeline.chat() == Some(&message.chat)) {
+    fn maybe_notify(&mut self, account: &AccountId, message: &Message) {
+        let shown = self.account.as_ref() == Some(account);
+        if message.from_me || (shown && self.viewing && self.timeline.chat() == Some(&message.chat))
+        {
             return;
         }
         let fallback = message.sender_name.as_deref().unwrap_or("New chat");
-        let info = match self.chats.get(&message.chat) {
+        let label = self.account_label(account);
+        let list = if shown {
+            Some(&self.chats)
+        } else {
+            self.others.get(account)
+        };
+        let info = match list.and_then(|l| l.get(&message.chat)) {
             Some(chat) => ChatInfo {
                 title: &chat.title,
                 kind: chat.kind,
+                account: label.as_deref(),
             },
             None => ChatInfo {
                 title: fallback,
                 kind: ChatKind::Direct,
+                account: label.as_deref(),
             },
         };
-        if let Some(alert) = self.notifications.incoming(info, message) {
+        if let Some(alert) = self.notifications.incoming(account, info, message) {
             if let Some(show) = alert.show {
                 self.notifier.apply(vec![show]);
             }
@@ -1344,10 +1502,13 @@ impl UiHub {
         self.notifications.dismissed(group);
         // Some servers (dunst) leave a clicked notification up until it times out.
         self.notifier.apply(vec![NotifyOp::Close(group.clone())]);
-        if let Group::Chat(chat) = group
-            && self.chats.get(chat).is_some()
-        {
-            self.open_chat(chat.as_str().to_owned());
+        if let Group::Chat(account, chat) = group {
+            if self.account.as_ref() != Some(account) && self.account_ids.contains(account) {
+                self.use_account(Some(account.clone()));
+            }
+            if self.chats.get(chat).is_some() {
+                self.open_chat(chat.as_str().to_owned());
+            }
         }
         self.raise_requested();
     }
@@ -1600,16 +1761,71 @@ impl UiHub {
     fn sync_chat_count(&mut self) {
         let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
         update!(self.chat_count = count, chat_count_changed);
-        let total = match self.notifications.prefs().badge {
-            BadgeCount::Messages => self.chats.unread_total(),
-            BadgeCount::Chats => self.chats.unread_chats(),
+        let badge = self.notifications.prefs().badge;
+        let count = |list: &ChatList| match badge {
+            BadgeCount::Messages => list.unread_total(),
+            BadgeCount::Chats => list.unread_chats(),
         };
+        let total = self
+            .others
+            .values()
+            .fold(count(&self.chats), |sum, l| sum.saturating_add(count(l)));
+        self.sync_accounts();
         let unread = i32::try_from(total).unwrap_or(i32::MAX);
         if self.unread_total != unread {
             self.unread_total = unread;
             self.unread_total_changed();
             self.tray_icon = crate::tray::icon_file(total);
             self.tray_icon_changed();
+        }
+    }
+
+    /// The switcher's list: every account with its label, initials and unread count.
+    fn sync_accounts(&mut self) {
+        let many = self.account_ids.len() > 1;
+        let list: Vec<serde_json::Value> = self
+            .account_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let current = self.account.as_ref() == Some(id);
+                let unread = if current {
+                    self.chats.unread_total()
+                } else {
+                    self.others.get(id).map_or(0, ChatList::unread_total)
+                };
+                let label = if many {
+                    self.account_name_or_place(id, i)
+                } else {
+                    self.account_names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| String::from("Account"))
+                };
+                // The name's initials, or the account's place in the list.
+                let initials = match self.account_names.get(id) {
+                    Some(name) => format::initials(name),
+                    None => i.saturating_add(1).to_string(),
+                };
+                serde_json::json!({
+                    "id": id.as_str(),
+                    "label": label,
+                    "initials": initials,
+                    "unread": unread,
+                    "current": current,
+                })
+            })
+            .collect();
+        let json = serde_json::Value::Array(list).to_string();
+        let current = self
+            .account
+            .as_ref()
+            .map(|a| a.as_str().to_owned())
+            .unwrap_or_default();
+        if json != self.account_list || current != self.current_account {
+            self.account_list = json;
+            self.current_account = current;
+            self.account_list_changed();
         }
     }
 
@@ -1722,8 +1938,8 @@ mod tests {
 
     use lunfa_core::{
         AccountSummary, Backend, BackendError, ChatSummary, Core, DEMO_ACCOUNT, DEMO_ATTACHMENT,
-        DEMO_ATTACHMENT_CHAT, DEMO_ATTACHMENT_MESSAGE, DEMO_EXAMPLE_CHAT, FakeBackend, MessagePage,
-        SendAllowList, Server, StartupState, Update,
+        DEMO_ATTACHMENT_CHAT, DEMO_ATTACHMENT_MESSAGE, DEMO_EXAMPLE_CHAT, DEMO_SECOND_ACCOUNT,
+        FakeBackend, MessagePage, SendAllowList, Server, StartupState, Update,
     };
     use tokio::sync::mpsc::Receiver;
     use tokio::sync::mpsc::error::TryRecvError;
@@ -2890,7 +3106,10 @@ mod tests {
         rig.settle();
         assert_eq!(rig.badge("chat-martin"), (0, String::new()));
         let martin = ChatId::try_from("chat-martin").unwrap();
-        assert_eq!(rig.take_notes(), [NotifyOp::Close(Group::Chat(martin))]);
+        assert_eq!(
+            rig.take_notes(),
+            [NotifyOp::Close(Group::Chat(Rig::account(), martin))]
+        );
         rig.finish();
     }
 
@@ -2898,7 +3117,7 @@ mod tests {
     fn clicking_a_notification_opens_its_chat_and_restarts_the_count() {
         let mut rig = Rig::demo();
         rig.arrive(from("n-1", "group-asado", "Lucía", "uno"));
-        let asado = Group::Chat(ChatId::try_from("group-asado").unwrap());
+        let asado = Group::Chat(Rig::account(), ChatId::try_from("group-asado").unwrap());
         rig.take_notes();
         rig.hub.notification_activated(&asado);
         assert_eq!(rig.hub.current_chat_title, "Asado del domingo");
@@ -2930,7 +3149,7 @@ mod tests {
         let martin = ChatId::try_from("chat-martin").unwrap();
         assert_eq!(
             rig.take_notes(),
-            [NotifyOp::Close(Group::Chat(martin))],
+            [NotifyOp::Close(Group::Chat(Rig::account(), martin))],
             "the old text goes"
         );
         rig.arrive(from("n-2", "chat-martin", "Martín", "secreto"));
@@ -2973,7 +3192,7 @@ mod tests {
         let martin = ChatId::try_from("chat-martin").unwrap();
         assert_eq!(
             rig.take_notes(),
-            [NotifyOp::Close(Group::Chat(martin))],
+            [NotifyOp::Close(Group::Chat(Rig::account(), martin))],
             "what was shown goes"
         );
         rig.arrive(from("n-2", "chat-martin", "Martín", "dos"));
@@ -3320,5 +3539,155 @@ mod tests {
                 assert!(!code.contains(banned), "{name} uses {banned}");
             }
         }
+    }
+
+    // ---------------------------------------------------------------- several accounts
+
+    fn second() -> AccountId {
+        AccountId::try_from(DEMO_SECOND_ACCOUNT).unwrap()
+    }
+
+    fn two_accounts() -> Rig {
+        let mut rig = rig(FakeBackend::demo_static_two_accounts, None);
+        rig.hub.refresh();
+        rig.settle();
+        rig
+    }
+
+    fn account_list(rig: &Rig) -> Vec<serde_json::Value> {
+        serde_json::from_str(&rig.hub.account_list).unwrap()
+    }
+
+    #[test]
+    fn one_account_lists_one_entry_and_no_label() {
+        let rig = Rig::demo();
+        let list = account_list(&rig);
+        assert_eq!(list.len(), 1, "QML shows the rail only from two");
+        assert_eq!(list[0]["id"], DEMO_ACCOUNT);
+        assert_eq!(list[0]["current"], true);
+        assert_eq!(rig.hub.account_label(&Rig::account()), None);
+        rig.finish();
+    }
+
+    #[test]
+    fn every_account_s_unread_count_shows_and_the_tray_sums_them() {
+        let rig = two_accounts();
+        let list = account_list(&rig);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["current"], true, "the first is shown");
+        assert_eq!(list[1]["label"], "Club", "the profile name (#109)");
+        assert_eq!(list[1]["initials"], "C");
+        assert_eq!(list[1]["unread"], 8);
+        let first: i64 = rig
+            .models
+            .chats
+            .borrow()
+            .iter()
+            .map(|r| i64::from(r.unread))
+            .sum();
+        assert_eq!(list[0]["unread"], first);
+        assert_eq!(i64::from(rig.hub.unread_total), first + 8);
+        assert_eq!(rig.hub.current_account, DEMO_ACCOUNT);
+        rig.finish();
+    }
+
+    #[test]
+    fn switching_shows_the_other_account_s_chats_at_once_and_back() {
+        let mut rig = two_accounts();
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.settle();
+        let firsts = rig.models.chat_titles();
+        rig.hub.switch_account(DEMO_SECOND_ACCOUNT.to_owned());
+        assert_eq!(
+            rig.models.chat_titles(),
+            ["Fútbol de los sábados", "Lucas", "Note to Self"],
+            "from what was already loaded, before any answer"
+        );
+        assert_eq!(rig.models.message_count(), 0, "no chat open");
+        assert!(rig.hub.current_chat_id.is_empty());
+        assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+        rig.settle();
+        rig.hub.open_chat("two-lucas".to_owned());
+        rig.settle();
+        assert!(rig.models.message_count() > 0);
+        rig.hub.switch_account(DEMO_ACCOUNT.to_owned());
+        assert_eq!(rig.models.chat_titles(), firsts);
+        rig.hub.switch_account("nobody".to_owned());
+        assert_eq!(
+            rig.hub.current_account, DEMO_ACCOUNT,
+            "unknown ids are ignored"
+        );
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn a_message_to_the_other_account_notifies_and_its_click_switches_there() {
+        let mut rig = two_accounts();
+        rig.take_notes();
+        let shown_before = rig.models.chat_titles();
+        rig.hub.apply_events(vec![Event::MessageAdded {
+            account: second(),
+            message: from("w-1", "two-lucas", "Lucas", "¿Y?"),
+        }]);
+        let notes = rig.take_notes();
+        let [NotifyOp::Show(toast)] = notes.as_slice() else {
+            panic!("one notification, got {notes:?}");
+        };
+        assert_eq!(toast.title, "Lucas · Club");
+        assert_eq!(toast.body, "¿Y?");
+        assert_eq!(
+            rig.models.chat_titles(),
+            shown_before,
+            "the shown list is untouched"
+        );
+        rig.hub.notification_activated(&toast.group);
+        assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+        assert_eq!(rig.hub.current_chat_title, "Lucas");
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn the_other_account_s_reads_update_its_badge_and_close_its_notification() {
+        let mut rig = two_accounts();
+        rig.hub.apply_events(vec![Event::MessageAdded {
+            account: second(),
+            message: from("w-1", "two-lucas", "Lucas", "¿Y?"),
+        }]);
+        rig.take_notes();
+        let mut lucas = rig
+            .hub
+            .others
+            .get(&second())
+            .and_then(|l| l.get(&ChatId::try_from("two-lucas").unwrap()))
+            .cloned()
+            .unwrap();
+        lucas.unread_count = 0;
+        rig.hub.apply_events(vec![Event::ChatUpdated {
+            account: second(),
+            chat: lucas,
+        }]);
+        assert_eq!(
+            account_list(&rig)[1]["unread"],
+            5,
+            "only the group's 5 are left"
+        );
+        let notes = rig.take_notes();
+        assert!(
+            matches!(notes.as_slice(), [NotifyOp::Close(Group::Chat(a, c))] if *a == second() && c.as_str() == "two-lucas"),
+            "{notes:?}"
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn open_chat_finds_a_chat_in_any_account() {
+        let mut rig = rig(FakeBackend::demo_static_two_accounts, Some("two-futbol"));
+        rig.hub.refresh();
+        rig.settle();
+        assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+        assert_eq!(rig.hub.current_chat_title, "Fútbol de los sábados");
+        rig.finish();
     }
 }

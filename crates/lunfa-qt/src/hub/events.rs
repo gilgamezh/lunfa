@@ -285,6 +285,10 @@ impl UiHub {
                 }
             }
             Event::MessageUpdated { account, message } => {
+                // A reaction to one of ours, in any account.
+                if self.account.as_ref() == Some(&account) || self.others.contains_key(&account) {
+                    self.maybe_notify_reactions(&account, &message);
+                }
                 if self.account.as_ref() == Some(&account) {
                     let ops = self.timeline.update(&*self.clock, message);
                     self.sink.messages(ops);

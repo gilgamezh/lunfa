@@ -50,6 +50,30 @@ Rectangle {
         onTriggered: pane.shownConnection = pane.connection
     }
 
+    // The search text, from the hub (type-to-search, #41).
+    property string filterText: ""
+    signal filterEdited(string text)
+    // Enter in the search field: open the first match.
+    signal filterAccepted()
+
+    // Type-to-search: focus the field and put the first key typed in it.
+    function startSearch(text) {
+        search.forceActiveFocus()
+        if (text.length > 0) {
+            search.insert(search.cursorPosition, text)
+            pane.filterEdited(search.text)
+        }
+    }
+    // Esc: clears the search if there is one. Returns whether it did.
+    function clearSearch() {
+        if (search.text.length === 0 && !search.activeFocus)
+            return false
+        search.clear()
+        search.focus = false
+        pane.filterEdited("")
+        return true
+    }
+
     signal chatActivated(string chatId)
     signal notificationsEnabledPicked(bool enabled)
     signal notificationPrivacyPicked(string level)
@@ -242,9 +266,34 @@ Rectangle {
         return ""
     }
 
+    TextField {
+        id: search
+        anchors { left: parent.left; right: parent.right; top: header.bottom; leftMargin: 10; rightMargin: 10 }
+        placeholderText: qsTr("Search")
+        selectByMouse: true
+        height: 32
+        leftPadding: 12
+        rightPadding: 12
+        color: Theme.text
+        font.pixelSize: Theme.fontBody
+        background: Rectangle {
+            radius: 16
+            color: Theme.field
+            border.color: search.activeFocus ? Theme.accent : "transparent"
+        }
+        text: pane.filterText
+        onTextEdited: pane.filterEdited(text)
+        onAccepted: pane.filterAccepted()
+        Keys.onEscapePressed: (event) => {
+            pane.clearSearch()
+            event.accepted = true
+        }
+        Accessible.name: qsTr("Search chats")
+    }
+
     HistoryBanner {
         id: historyBanner
-        anchors { left: parent.left; right: parent.right; top: header.bottom; rightMargin: 1 }
+        anchors { left: parent.left; right: parent.right; top: search.bottom; topMargin: historyBanner.shown ? 6 : 0; rightMargin: 1 }
         kind: pane.historyKind
         text: pane.historyText
         progress: pane.historyProgress
@@ -253,7 +302,7 @@ Rectangle {
 
     ListView {
         id: list
-        anchors { left: parent.left; right: parent.right; top: historyBanner.bottom; bottom: parent.bottom }
+        anchors { left: parent.left; right: parent.right; top: historyBanner.bottom; topMargin: 6; bottom: parent.bottom }
         clip: true
         model: pane.model
         reuseItems: true
@@ -270,8 +319,8 @@ Rectangle {
     Text {
         anchors.centerIn: list
         width: list.width - 48
-        visible: list.count === 0 && pane.emptyText.length > 0
-        text: pane.emptyText
+        visible: list.count === 0 && (pane.emptyText.length > 0 || pane.filterText.length > 0)
+        text: pane.filterText.length > 0 ? qsTr("No chat called “%1”").arg(pane.filterText) : pane.emptyText
         color: Theme.secondary
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.Wrap

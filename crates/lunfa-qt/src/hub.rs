@@ -153,6 +153,12 @@ pub(crate) struct UiHub {
     walking: bool,
     /// Each chat's unsent text and cursor (#41).
     drafts: HashMap<ChatId, (String, i32)>,
+    /// Where each chat was scrolled to, when not at the bottom (#41): the message at the
+    /// view's bottom edge, and how far its bottom was below that edge, in pixels.
+    scroll_anchors: HashMap<ChatId, (MessageId, f64)>,
+    /// The open chat's saved place, to go back to once its messages load.
+    restore_scroll: Option<(MessageId, f64)>,
+    chat_filter: String,
 
     version: String,
     backend: String,
@@ -265,6 +271,9 @@ impl UiHub {
             recent: Recent::default(),
             walking: false,
             drafts: HashMap::new(),
+            scroll_anchors: HashMap::new(),
+            restore_scroll: None,
+            chat_filter: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             shortcut_ids: Shortcuts::default().ids(),
             shortcut_labels: Shortcuts::default().labels(),
@@ -449,6 +458,12 @@ impl UiHub {
         Member = last_error,
         Notify = last_error_changed
     );
+    // The chat list's search text (type-to-search).
+    qproperty!(
+        "chatFilter",
+        Member = chat_filter,
+        Notify = chat_filter_changed
+    );
     qproperty!(
         "chatCount",
         Member = chat_count,
@@ -588,6 +603,13 @@ impl UiHub {
     #[qsignal]
     fn chat_count_changed(&mut self);
     #[qsignal]
+    fn chat_filter_changed(&mut self);
+
+    /// Scroll the open chat back to where it was: row `index` (newest is 0) with its bottom
+    /// `offset` pixels below the view's bottom edge.
+    #[qsignal]
+    fn scroll_restore(&mut self, index: i32, offset: f64);
+    #[qsignal]
     fn current_chat_changed(&mut self);
     #[qsignal]
     fn has_older_changed(&mut self);
@@ -702,6 +724,7 @@ impl UiHub {
             self.recent.opened(&chat);
         }
         let (draft, cursor) = self.drafts.get(&chat).cloned().unwrap_or_default();
+        self.restore_scroll = self.scroll_anchors.get(&chat).cloned();
         let group = self
             .chats
             .get(&chat)
@@ -730,7 +753,7 @@ impl UiHub {
     /// back. `forward` walks the other way (Ctrl+Shift+Tab).
     #[qslot]
     fn walk_recent_chats(&mut self, forward: bool) {
-        let ids = self.chats.ids();
+        let ids = self.chats.all_ids();
         self.recent.forget(|c| ids.contains(c));
         if let Some(chat) = self.recent.walk(forward, Instant::now()) {
             self.walking = true;
@@ -751,6 +774,42 @@ impl UiHub {
         self.sync_header();
         self.sync_window();
         self.draft_restored(String::new(), 0);
+    }
+
+    /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.
+    #[qslot]
+    fn set_chat_filter(&mut self, text: String) {
+        let ops = self.chats.set_filter(&text);
+        self.sink.chats(ops);
+        update!(self.chat_filter = text, chat_filter_changed);
+    }
+
+    /// Opens the first chat the search shows (Enter in the search field). Returns whether
+    /// there was one.
+    #[qslot]
+    fn open_first_match(&mut self) -> bool {
+        let Some(chat) = self.chats.ids().into_iter().next() else {
+            return false;
+        };
+        self.open_chat(chat.as_str().to_owned());
+        true
+    }
+
+    /// QML reports where the open chat is scrolled to: the message at the view's bottom
+    /// edge and how far below it its bottom is; an empty key when at the bottom.
+    #[qslot]
+    fn set_scroll_anchor(&mut self, key: String, offset: f64) {
+        let Some(chat) = self.timeline.chat().cloned() else {
+            return;
+        };
+        match MessageId::try_from(key) {
+            Ok(id) if offset.is_finite() => {
+                self.scroll_anchors.insert(chat, (id, offset));
+            }
+            _ => {
+                self.scroll_anchors.remove(&chat);
+            }
+        }
     }
 
     /// The composer's text and cursor changed: kept as the open chat's draft.
@@ -1213,7 +1272,16 @@ impl UiHub {
                     let ops = self.timeline.show_latest(&*self.clock, messages, has_more);
                     self.sink.messages(ops);
                     self.sync_window();
-                    self.maybe_mark_read();
+                    // Back to where the person left this chat, if it's in the page. Not
+                    // marked read here: QML reports what's on screen once it has scrolled.
+                    let place = self.restore_scroll.take().and_then(|(id, offset)| {
+                        let row = self.timeline.position(&id)?;
+                        Some((i32::try_from(row).ok()?, offset))
+                    });
+                    match place {
+                        Some((row, offset)) => self.scroll_restore(row, offset),
+                        None => self.maybe_mark_read(),
+                    }
                 }
                 Some(Pending::LoadOlder(chat)) => {
                     update!(self.loading_older = false, loading_older_changed);
@@ -2804,6 +2872,49 @@ mod tests {
         // Esc's last layer closes the chat.
         rig.hub.close_chat();
         assert_eq!(rig.hub.current_chat_id, "");
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn type_to_search_filters_the_list_and_enter_opens_the_first() {
+        let mut rig = Rig::demo();
+        rig.hub.set_chat_filter("MAR".to_owned());
+        assert_eq!(rig.models.chat_titles(), ["Martín"]);
+        assert_eq!(rig.hub.chat_filter, "MAR");
+        assert!(rig.hub.open_first_match());
+        assert_eq!(rig.hub.current_chat_id, "chat-martin");
+        rig.hub.set_chat_filter("nobody".to_owned());
+        assert!(rig.models.chat_titles().is_empty());
+        assert!(!rig.hub.open_first_match());
+        rig.hub.set_chat_filter(String::new());
+        assert_eq!(rig.models.chat_titles().len(), rig.hub.chats.len());
+        rig.settle();
+        rig.finish();
+    }
+
+    #[test]
+    fn a_chat_reopens_where_it_was_left() {
+        let mut rig = Rig::demo();
+        rig.hub.open_chat("chat-ana".to_owned());
+        rig.settle();
+        rig.hub.set_scroll_anchor("chat-ana-0275".to_owned(), 12.0);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.hub.set_scroll_anchor(String::new(), 0.0);
+        rig.settle();
+        rig.hub.open_chat("chat-ana".to_owned());
+        assert_eq!(
+            rig.hub.restore_scroll,
+            Some((MessageId::try_from("chat-ana-0275").unwrap(), 12.0)),
+            "waits for the page"
+        );
+        rig.settle();
+        assert_eq!(rig.hub.restore_scroll, None, "used once the page arrived");
+        // At the bottom: nothing to go back to.
+        rig.hub.set_scroll_anchor(String::new(), 0.0);
+        rig.hub.open_chat("chat-martin".to_owned());
+        rig.hub.open_chat("chat-ana".to_owned());
+        assert_eq!(rig.hub.restore_scroll, None);
         rig.settle();
         rig.finish();
     }

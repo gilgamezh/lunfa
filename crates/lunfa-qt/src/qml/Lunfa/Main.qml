@@ -27,6 +27,11 @@ ApplicationWindow {
     required property bool trayAvailable
     // `lunfa --screenshot-shortcuts`: open the cheat sheet for the screenshot.
     required property bool screenshotShortcuts
+    // `lunfa --screenshot-scroll-check`: scroll up, switch chats and back, and fail unless
+    // the chat opens where it was left (#41).
+    required property bool screenshotScrollCheck
+    // `lunfa --screenshot-search <text>`: type this into the chat search first.
+    required property string screenshotSearch
 
     width: 1040
     height: 700
@@ -73,6 +78,16 @@ ApplicationWindow {
     Item {
         id: page
         anchors.fill: parent
+        focus: true
+
+        // Type-to-search: a printable key that no field took goes to the chat search.
+        Keys.onPressed: (event) => {
+            if (event.text.length === 1 && event.text >= " " && event.text !== "?"
+                    && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) {
+                chatList.startSearch(event.text)
+                event.accepted = true
+            }
+        }
 
         // Two or more linked accounts: a rail to switch between them (#43).
         AccountRail {
@@ -105,6 +120,9 @@ ApplicationWindow {
             historyProgress: window.hub.historyProgress
             onHistoryDismissed: window.hub.dismissHistory()
             onChatActivated: (chatId) => window.hub.openChat(chatId)
+            filterText: window.hub.chatFilter
+            onFilterEdited: (text) => window.hub.setChatFilter(text)
+            onFilterAccepted: window.hub.openFirstMatch()
             onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)
             onDrawAttentionPicked: (enabled) => window.hub.setDrawAttention(enabled)
@@ -136,6 +154,7 @@ ApplicationWindow {
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
             onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
             onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
+            onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
         }
 
         ShortcutsSheet {
@@ -198,6 +217,10 @@ ApplicationWindow {
         onActivated: window.hub.openAdjacentChat(-1)
     }
     Shortcut {
+        sequences: window.keysFor("search")
+        onActivated: chatList.startSearch("")
+    }
+    Shortcut {
         sequences: window.keysFor("recent_chat")
         onActivated: window.hub.walkRecentChats(false)
     }
@@ -222,7 +245,7 @@ ApplicationWindow {
         onActivated: {
             if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeError())
+            else if (!conversation.closeError() && !chatList.clearSearch())
                 window.hub.closeChat()
         }
     }
@@ -255,6 +278,8 @@ ApplicationWindow {
         function onRaiseRequested() { window.bringToFront() }
         // Another chat opened: its draft comes back.
         function onDraftRestored(text, cursor) { conversation.restoreDraft(text, cursor) }
+        // The chat opened where it was left.
+        function onScrollRestore(index, offset) { conversation.restoreScroll(index, offset) }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or
         // the window manager marks the window urgent. Not while the window is in use.
         function onAttentionRequested(msec) {
@@ -336,7 +361,12 @@ ApplicationWindow {
         interval: window.screenshotDelay
         running: window.screenshotPath.length > 0
         onTriggered: {
-            if (window.screenshotShortcuts) {
+            if (window.screenshotSearch.length > 0) {
+                chatList.startSearch(window.screenshotSearch)
+                Qt.callLater(window.takeScreenshot)
+            } else if (window.screenshotScrollCheck) {
+                scrollCheck.start()
+            } else if (window.screenshotShortcuts) {
                 shortcutsSheet.open()
                 Qt.callLater(window.takeScreenshot)
             } else if (window.screenshotFailedSend.length > 0) {
@@ -405,6 +435,47 @@ ApplicationWindow {
                               + (viewer.problem.length > 0 ? viewer.problem : "not loaded"))
                 Qt.exit(1)
             }
+        }
+    }
+
+    // The scroll check's steps, a moment apart so rows load and the place is reported.
+    Timer {
+        id: scrollCheck
+        property int step: 0
+        property string chat: ""
+        property string left: ""
+        property int waited: 0
+        interval: 700
+        repeat: true
+        onTriggered: {
+            switch (step) {
+            case 0:
+                chat = window.hub.currentChatId
+                conversation.scrollToRow(30)
+                break
+            case 1:
+                left = conversation.bottomKey()
+                window.hub.openChat(chatList.otherChatId(chat))
+                break
+            case 2:
+                window.hub.openChat(chat)
+                break
+            default:
+                // The chat's page can wait behind slower core commands (the other chat's
+                // thumbnails), so give the restore up to 10 more ticks.
+                const back = conversation.bottomKey()
+                if (back !== left && left.length > 0 && ++waited <= 10)
+                    return
+                stop()
+                if (left.length === 0 || back !== left) {
+                    console.error("the chat didn't open where it was left: " + left + " then " + back)
+                    Qt.exit(1)
+                    return
+                }
+                window.takeScreenshot()
+                return
+            }
+            step += 1
         }
     }
 

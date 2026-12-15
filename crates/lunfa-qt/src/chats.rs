@@ -68,10 +68,34 @@ fn comes_before(a: &ChatSummary, b: &ChatSummary) -> bool {
 }
 
 /// The chat list's state.
+///
+/// With a filter (type-to-search, #41) the model shows only the chats whose title matches,
+/// in the same order. Every change then resets the model to the matching rows: the list is
+/// short, and it keeps the index arithmetic in one place.
 #[derive(Debug, Default)]
 pub(crate) struct ChatList {
-    /// Sorted with [`comes_before`]; the rows match the model's.
+    /// Sorted with [`comes_before`]; with no filter, the rows match the model's.
     entries: Vec<(ChatSummary, ChatRow)>,
+    /// The search text, folded ([`fold`]); empty for none.
+    filter: String,
+}
+
+/// Lower case, without accents, so "martin" finds "Martín". Only the Latin accents;
+/// anything else is compared as it is.
+pub(crate) fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
 }
 
 impl ChatList {
@@ -94,13 +118,51 @@ impl ChatList {
                 (chat, row)
             })
             .collect();
-        vec![ModelOp::Reset(
-            self.entries.iter().map(|(_, row)| row.clone()).collect(),
-        )]
+        vec![self.reset()]
+    }
+
+    /// Shows only the chats whose title contains `text` (ignoring case and accents); all of
+    /// them for "". Returns the model change, or nothing when the filter didn't change.
+    pub(crate) fn set_filter(&mut self, text: &str) -> Vec<ModelOp<ChatRow>> {
+        let folded = fold(text.trim());
+        if folded == self.filter {
+            return Vec::new();
+        }
+        self.filter = folded;
+        vec![self.reset()]
+    }
+
+    fn shown(&self, chat: &ChatSummary) -> bool {
+        self.filter.is_empty() || fold(&chat.title).contains(&self.filter)
+    }
+
+    /// The model, all at once: the rows shown.
+    fn reset(&self) -> ModelOp<ChatRow> {
+        ModelOp::Reset(
+            self.entries
+                .iter()
+                .filter(|(c, _)| self.shown(c))
+                .map(|(_, row)| row.clone())
+                .collect(),
+        )
+    }
+
+    /// With a filter, any change is a reset to the rows shown.
+    fn filtered(&self, ops: Vec<ModelOp<ChatRow>>) -> Vec<ModelOp<ChatRow>> {
+        if self.filter.is_empty() || ops.is_empty() {
+            ops
+        } else {
+            vec![self.reset()]
+        }
     }
 
     /// Adds or changes one chat, moving it to its place.
     pub(crate) fn upsert(&mut self, clock: &dyn Clock, chat: ChatSummary) -> Vec<ModelOp<ChatRow>> {
+        let ops = self.upsert_all(clock, chat);
+        self.filtered(ops)
+    }
+
+    fn upsert_all(&mut self, clock: &dyn Clock, chat: ChatSummary) -> Vec<ModelOp<ChatRow>> {
         let new_row = row(clock, &chat);
         let mut ops = Vec::new();
         if let Some(old) = self.entries.iter().position(|(c, _)| c.id == chat.id) {
@@ -135,6 +197,11 @@ impl ChatList {
 
     /// Re-labels the times ("14:05" becomes "Yesterday" after midnight).
     pub(crate) fn relabel(&mut self, clock: &dyn Clock) -> Vec<ModelOp<ChatRow>> {
+        let ops = self.relabel_all(clock);
+        self.filtered(ops)
+    }
+
+    fn relabel_all(&mut self, clock: &dyn Clock) -> Vec<ModelOp<ChatRow>> {
         let mut ops = Vec::new();
         for (index, (chat, old)) in self.entries.iter_mut().enumerate() {
             let new = row(clock, chat);
@@ -151,8 +218,17 @@ impl ChatList {
         self.entries.iter().map(|(c, _)| c).find(|c| &c.id == id)
     }
 
-    /// The chats' ids, in list order.
+    /// The ids of the chats shown, in list order.
     pub(crate) fn ids(&self) -> Vec<ChatId> {
+        self.entries
+            .iter()
+            .filter(|(c, _)| self.shown(c))
+            .map(|(c, _)| c.id.clone())
+            .collect()
+    }
+
+    /// Every chat's id, shown or not.
+    pub(crate) fn all_ids(&self) -> Vec<ChatId> {
         self.entries.iter().map(|(c, _)| c.id.clone()).collect()
     }
 
@@ -181,7 +257,11 @@ impl ChatList {
 
     /// The rows, as the model should hold them.
     pub(crate) fn rows(&self) -> Vec<ChatRow> {
-        self.entries.iter().map(|(_, r)| r.clone()).collect()
+        self.entries
+            .iter()
+            .filter(|(c, _)| self.shown(c))
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 }
 
@@ -221,6 +301,49 @@ pub(crate) mod tests {
 
     fn titles(rows: &[ChatRow]) -> Vec<&str> {
         rows.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_filter_shows_matching_titles_ignoring_case_and_accents() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("a", "Martín", NOW),
+                    chat("b", "Asado del domingo", NOW - HOUR),
+                    chat("c", "MARTINA", NOW - DAY),
+                ],
+            ),
+        );
+        play(&mut model, list.set_filter(" martin "));
+        assert_eq!(titles(&model), ["Martín", "MARTINA"]);
+        assert_eq!(list.ids().len(), 2, "navigation follows what's shown");
+        assert!(
+            list.set_filter("MARTÍN").is_empty(),
+            "the same filter changes nothing"
+        );
+        // A change while filtering keeps the model to the matches, in order.
+        play(
+            &mut model,
+            list.upsert(&CLOCK, chat("c", "MARTINA", NOW + HOUR)),
+        );
+        assert_eq!(titles(&model), ["MARTINA", "Martín"]);
+        play(
+            &mut model,
+            list.upsert(&CLOCK, chat("d", "Sofía", NOW + DAY)),
+        );
+        assert_eq!(
+            titles(&model),
+            ["MARTINA", "Martín"],
+            "a new chat that doesn't match"
+        );
+        assert_eq!(model, list.rows());
+        play(&mut model, list.set_filter(""));
+        assert_eq!(model.len(), 4);
+        assert_eq!(list.all_ids().len(), 4);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
 mod attachments;
+mod blurhash;
 mod chats;
 mod demo;
 mod desktop;

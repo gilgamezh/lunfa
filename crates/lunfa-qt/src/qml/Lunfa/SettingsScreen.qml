@@ -236,7 +236,7 @@ Item {
                             width: Math.max(cap.implicitWidth + 16, 72)
                             height: cap.implicitHeight + 8
                             radius: 5
-                            color: row.listening ? Theme.accent : Theme.field
+                            color: row.listening ? Theme.accentFill : Theme.field
                             border.color: row.listening ? Theme.accent : Theme.divider
 
                             Text {

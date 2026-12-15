@@ -53,7 +53,7 @@ ApplicationWindow {
     palette.window: Theme.backdrop
     palette.base: Theme.field
     palette.button: Theme.header
-    palette.highlight: Theme.accent
+    palette.highlight: Theme.accentFill
     palette.highlightedText: Theme.accentText
     palette.placeholderText: Theme.secondary
     palette.mid: Theme.divider

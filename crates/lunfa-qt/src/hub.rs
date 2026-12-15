@@ -70,6 +70,11 @@ enum Pending {
         chat: ChatId,
         up_to: MessageId,
     },
+    /// A whole attachment to write to `path` (Save as…); `name` is what the notice says.
+    Save {
+        path: std::path::PathBuf,
+        name: String,
+    },
     /// An attachment's thumbnail (for the timeline) or whole file (for the viewer).
     Attachment {
         key: ThumbnailKey,
@@ -731,6 +736,11 @@ impl UiHub {
     #[qsignal]
     fn error_occurred(&mut self, request_id: i64, message: String);
 
+    /// Something worked that the person should hear about ("Saved Plan.pdf"): a short
+    /// note above the composer.
+    #[qsignal]
+    fn notice(&mut self, message: String);
+
     /// Asks the core for everything the window shows.
     #[qslot]
     fn refresh(&mut self) {
@@ -1008,6 +1018,27 @@ impl UiHub {
     #[qslot]
     fn open_picture(&mut self, message: String, attachment: String) {
         attachments::open_picture(self, message, attachment);
+    }
+
+    /// The file name the save dialog suggests for an attachment of the open chat; "" if
+    /// there is no such attachment.
+    #[qslot]
+    fn attachment_save_name(&mut self, message: String, attachment: String) -> String {
+        attachments::attachment_save_name(self, message, attachment)
+    }
+
+    /// The viewer's picture, as `[message, attachment]` keys for Save as…; empty when the
+    /// viewer is closed.
+    #[qslot]
+    fn viewer_keys(&mut self) -> Vec<String> {
+        attachments::viewer_keys(self)
+    }
+
+    /// Saves an attachment of the open chat to `file_url` (the save dialog's `file:`
+    /// URL). `notice` says when it is written; an error says why not.
+    #[qslot]
+    fn save_attachment(&mut self, message: String, attachment: String, file_url: String) {
+        attachments::save_attachment(self, message, attachment, file_url);
     }
 
     /// Closes the viewer and lets go of the whole picture.

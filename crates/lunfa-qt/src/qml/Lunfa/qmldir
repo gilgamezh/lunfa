@@ -1,18 +1,18 @@
 module Lunfa
-Main 1.0 Main.qml
-singleton Theme 1.0 Theme.qml
-Avatar 1.0 Avatar.qml
-Badge 1.0 Badge.qml
-ChatListPane 1.0 ChatListPane.qml
-ChatDelegate 1.0 ChatDelegate.qml
-ConversationPane 1.0 ConversationPane.qml
-MessageDelegate 1.0 MessageDelegate.qml
-Composer 1.0 Composer.qml
-MessageMeta 1.0 MessageMeta.qml
 AttachmentAlbum 1.0 AttachmentAlbum.qml
 AttachmentRow 1.0 AttachmentRow.qml
+Avatar 1.0 Avatar.qml
+Badge 1.0 Badge.qml
+ChatDelegate 1.0 ChatDelegate.qml
+ChatListPane 1.0 ChatListPane.qml
+Composer 1.0 Composer.qml
+ConversationPane 1.0 ConversationPane.qml
+Main 1.0 Main.qml
+MessageDelegate 1.0 MessageDelegate.qml
+MessageMeta 1.0 MessageMeta.qml
 PictureViewer 1.0 PictureViewer.qml
-StartupScreen 1.0 StartupScreen.qml
-ShortcutsSheet 1.0 ShortcutsSheet.qml
 QuoteBlock 1.0 QuoteBlock.qml
 ReactionRow 1.0 ReactionRow.qml
+ShortcutsSheet 1.0 ShortcutsSheet.qml
+StartupScreen 1.0 StartupScreen.qml
+singleton Theme 1.0 Theme.qml

@@ -587,3 +587,53 @@ async fn a_batch_dropped_without_commit_saves_nothing() {
     assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 0);
     db.close().await;
 }
+
+#[tokio::test]
+async fn only_a_call_row_gets_its_outcome_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let mut call = from_ana(100, Some("Incoming voice call"));
+    call.extras.kind = MessageKind::Call;
+    db.save_message(&call).await.unwrap();
+    db.save_message(&from_ana(200, Some("hola"))).await.unwrap();
+
+    let call_id = msg_id("100:aci:ana");
+    assert!(
+        db.set_call_text(&call_id, "Missed voice call")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.set_call_text(&call_id, "Missed voice call")
+            .await
+            .unwrap(),
+        "the same text again changes nothing"
+    );
+    assert!(
+        !db.set_call_text(&msg_id("200:aci:ana"), "Missed voice call")
+            .await
+            .unwrap(),
+        "a text is not a call"
+    );
+    assert!(
+        !db.set_call_text(&msg_id("300:aci:ana"), "Missed voice call")
+            .await
+            .unwrap(),
+        "nothing to change yet"
+    );
+    // Saving the offer again (the next backfill) keeps the outcome.
+    db.save_message(&call).await.unwrap();
+    assert_eq!(
+        db.message(&call_id).await.unwrap().unwrap().text,
+        "Missed voice call"
+    );
+    assert_eq!(
+        db.message(&msg_id("200:aci:ana"))
+            .await
+            .unwrap()
+            .unwrap()
+            .text,
+        "hola"
+    );
+    db.close().await;
+}

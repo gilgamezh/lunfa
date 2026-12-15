@@ -509,6 +509,26 @@ impl AppDb {
         tx.commit().await?;
         Ok(change)
     }
+
+    /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
+    /// Only a call row is touched, and only if its text changes. Returns whether it did.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_call_text(&self, call: &MessageId, body: &str) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "UPDATE messages SET body = ? \
+             WHERE id = ? AND kind = ? AND deleted = 0 AND coalesce(body, '') <> ?",
+        )
+        .bind(body)
+        .bind(call.as_str())
+        .bind(message_kind_str(MessageKind::Call))
+        .bind(body)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
 }
 
 /// Keeps a reaction (or removal) for `message` if the message is not saved yet.

@@ -84,6 +84,11 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
+                            // Before the offer's row is handed over is fine: the mirror
+                            // only remembers a ringing call, and its end comes later.
+                            if let Some(signal) = convert::call_signal(&content, me) {
+                                hand_over(&live, mirror::Side::Call(signal));
+                            }
                             let delivered = match convert::text(&content, me) {
                                 Some(text) => {
                                     texts += 1;

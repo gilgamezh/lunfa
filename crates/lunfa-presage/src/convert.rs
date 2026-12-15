@@ -177,8 +177,9 @@ pub(crate) struct Text {
 /// secret params and a server round trip).
 pub(crate) const GROUP_UPDATED: &str = "The group was updated";
 
-/// What a call says. Lunfa can't take calls, so it can't tell an answered call from a
-/// missed one yet: the row only says who called.
+/// What a call says. Lunfa can't take calls: an incoming call's row says who called, and
+/// changes to "Missed" or "Declined" once the caller or our phone says how it ended
+/// ([`CallSignal`]). One answered on another device keeps "Incoming".
 pub(crate) const INCOMING_VOICE_CALL: &str = "Incoming voice call";
 /// See [`INCOMING_VOICE_CALL`].
 pub(crate) const INCOMING_VIDEO_CALL: &str = "Incoming video call";
@@ -186,6 +187,114 @@ pub(crate) const INCOMING_VIDEO_CALL: &str = "Incoming video call";
 pub(crate) const OUTGOING_VOICE_CALL: &str = "Outgoing voice call";
 /// See [`INCOMING_VOICE_CALL`].
 pub(crate) const OUTGOING_VIDEO_CALL: &str = "Outgoing video call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const MISSED_VOICE_CALL: &str = "Missed voice call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const MISSED_VIDEO_CALL: &str = "Missed video call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const DECLINED_VOICE_CALL: &str = "Declined voice call";
+/// See [`INCOMING_VOICE_CALL`].
+pub(crate) const DECLINED_VIDEO_CALL: &str = "Declined video call";
+
+/// What a content says about a 1:1 call someone placed to us (#32): that it rings, or
+/// how it ended. Signal names a call by its caller and a call id, which the offer, the
+/// caller's hangup and our phone's call event all carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallSignal {
+    /// Who called.
+    pub(crate) caller: ServiceId,
+    /// The caller's id for the call.
+    pub(crate) call_id: u64,
+    /// What happened.
+    pub(crate) what: CallNews,
+}
+
+/// See [`CallSignal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallNews {
+    /// The offer, filed at `sent_at_ms` like the row it made.
+    Ringing { video: bool, sent_at_ms: u64 },
+    /// One of our devices answered it.
+    Answered,
+    /// One of our devices declined it.
+    Declined,
+    /// The caller hung up first, or another of our devices was busy or not allowed to
+    /// ring.
+    Missed,
+}
+
+impl CallNews {
+    /// The row's new text for an incoming call that ended so, if it changes.
+    pub(crate) fn text(self, video: bool) -> Option<&'static str> {
+        Some(match (self, video) {
+            (Self::Ringing { .. } | Self::Answered, _) => return None,
+            (Self::Declined, false) => DECLINED_VOICE_CALL,
+            (Self::Declined, true) => DECLINED_VIDEO_CALL,
+            (Self::Missed, false) => MISSED_VOICE_CALL,
+            (Self::Missed, true) => MISSED_VIDEO_CALL,
+        })
+    }
+}
+
+/// The call news in `content`: a caller's offer or hangup, or the call event our phone
+/// syncs for an incoming 1:1 call. Group calls are not in the timeline yet. Like [`text`],
+/// it drops sync messages that don't come from our own devices.
+pub(crate) fn call_signal(content: &Content, me: Aci) -> Option<CallSignal> {
+    use call_message::hangup::Type as Hangup;
+    use sync_message::call_event::{Direction, Event, Type};
+    let sender = content.metadata.sender;
+    let me = ServiceId::Aci(me);
+    match &content.body {
+        ContentBody::CallMessage(call) if sender != me => {
+            if let Some(offer) = &call.offer {
+                return Some(CallSignal {
+                    caller: sender,
+                    call_id: offer.id?,
+                    what: CallNews::Ringing {
+                        video: offer.r#type() == call_message::offer::Type::OfferVideoCall,
+                        sent_at_ms: store_time(content)?,
+                    },
+                });
+            }
+            let hangup = call.hangup.as_ref()?;
+            let what = match hangup.r#type() {
+                Hangup::HangupAccepted => CallNews::Answered,
+                Hangup::HangupDeclined => CallNews::Declined,
+                Hangup::HangupNormal | Hangup::HangupBusy | Hangup::HangupNeedPermission => {
+                    CallNews::Missed
+                }
+            };
+            Some(CallSignal {
+                caller: sender,
+                call_id: hangup.id?,
+                what,
+            })
+        }
+        ContentBody::SynchronizeMessage(sync) if sender == me => {
+            let Some(sync_message::Content::CallEvent(event)) = &sync.content else {
+                return None;
+            };
+            if event.direction() != Direction::Incoming
+                || !matches!(event.r#type(), Type::AudioCall | Type::VideoCall)
+            {
+                return None;
+            }
+            let what = match event.event() {
+                Event::Accepted => CallNews::Answered,
+                Event::NotAccepted => CallNews::Declined,
+                Event::UnknownEvent | Event::Delete | Event::Observed => return None,
+            };
+            let caller =
+                ServiceId::parse_from_service_id_binary(event.conversation_id.as_deref()?)?;
+            (caller != me).then_some(CallSignal {
+                caller,
+                call_id: event.call_id?,
+                what,
+            })
+        }
+        _ => None,
+    }
+}
 
 /// A reply's quote, as the reply carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -920,14 +1029,14 @@ pub(crate) mod tests {
         assert_eq!(deleted.target().unwrap().as_str(), format!("10:{THEM}"));
     }
 
-    fn at(mut content: Content, ms: u64) -> Content {
+    pub(crate) fn at(mut content: Content, ms: u64) -> Content {
         let at = (std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)).into();
         content.metadata.client_timestamp = at;
         content.metadata.server_timestamp = at;
         content
     }
 
-    fn offer(video: bool) -> ContentBody {
+    pub(crate) fn offer(video: bool) -> ContentBody {
         use call_message::offer::Type;
         let mut offer = call_message::Offer {
             id: Some(7),
@@ -1030,6 +1139,82 @@ pub(crate) mod tests {
         // A call event synced by someone else is forged.
         let forged = call_event(them, Type::AudioCall, Direction::Outgoing, Event::Accepted);
         assert_eq!(text(&content(aci(THEM), forged), aci(ME)), None);
+    }
+
+    pub(crate) fn hangup(kind: call_message::hangup::Type) -> ContentBody {
+        let mut hangup = call_message::Hangup {
+            id: Some(7),
+            ..Default::default()
+        };
+        hangup.set_type(kind);
+        ContentBody::CallMessage(presage::proto::CallMessage {
+            hangup: Some(hangup),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_callers_offer_and_hangup_and_our_phone_say_how_a_call_went() {
+        use call_message::hangup::Type as Hangup;
+        use sync_message::call_event::{Direction, Event, Type};
+        let them = ServiceId::from(aci(THEM));
+        let news = |from, body| call_signal(&at(content(from, body), 40), aci(ME)).map(|s| s.what);
+        let signal = call_signal(&at(content(aci(THEM), offer(true)), 40), aci(ME)).unwrap();
+        assert_eq!(signal.caller, them);
+        assert_eq!(signal.call_id, 7);
+        assert_eq!(
+            signal.what,
+            CallNews::Ringing {
+                video: true,
+                sent_at_ms: 40
+            }
+        );
+
+        let hung_up = |kind| news(aci(THEM), hangup(kind));
+        assert_eq!(hung_up(Hangup::HangupAccepted), Some(CallNews::Answered));
+        assert_eq!(hung_up(Hangup::HangupDeclined), Some(CallNews::Declined));
+        assert_eq!(hung_up(Hangup::HangupNormal), Some(CallNews::Missed));
+        assert_eq!(hung_up(Hangup::HangupBusy), Some(CallNews::Missed));
+        assert_eq!(
+            news(aci(ME), hangup(Hangup::HangupNormal)),
+            None,
+            "our own hangups are about calls we made"
+        );
+
+        let phone =
+            |kind, direction, event| news(aci(ME), call_event(them, kind, direction, event));
+        assert_eq!(
+            phone(Type::AudioCall, Direction::Incoming, Event::Accepted),
+            Some(CallNews::Answered)
+        );
+        assert_eq!(
+            phone(Type::VideoCall, Direction::Incoming, Event::NotAccepted),
+            Some(CallNews::Declined)
+        );
+        assert_eq!(
+            phone(Type::AudioCall, Direction::Outgoing, Event::Accepted),
+            None
+        );
+        assert_eq!(
+            phone(Type::GroupCall, Direction::Incoming, Event::Accepted),
+            None
+        );
+        assert_eq!(
+            phone(Type::AudioCall, Direction::Incoming, Event::Delete),
+            None
+        );
+        assert_eq!(
+            news(
+                aci(THEM),
+                call_event(them, Type::AudioCall, Direction::Incoming, Event::Accepted)
+            ),
+            None,
+            "a call event from anyone else is forged"
+        );
+
+        assert_eq!(CallNews::Missed.text(false), Some(MISSED_VOICE_CALL));
+        assert_eq!(CallNews::Declined.text(true), Some(DECLINED_VIDEO_CALL));
+        assert_eq!(CallNews::Answered.text(false), None);
     }
 
     #[test]

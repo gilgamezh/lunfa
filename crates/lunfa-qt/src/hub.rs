@@ -1323,7 +1323,11 @@ impl UiHub {
                     }
                 }
             }
-            Event::MessageUpdated { account, message } => {
+            // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
+            Event::MessageEdited {
+                account, message, ..
+            }
+            | Event::MessageUpdated { account, message } => {
                 if self.account.as_ref() == Some(&account) {
                     let ops = self.timeline.update(&*self.clock, message);
                     self.sink.messages(ops);

@@ -149,6 +149,42 @@ fn only_listed_chats_reach_the_backend() {
 }
 
 #[test]
+fn edits_go_through_the_list_too() {
+    let backend = Recorder::default();
+    let edit = |request_id, to: &str| Command::EditText {
+        request_id: RequestId(request_id),
+        account: account(),
+        chat: chat(to),
+        message: MessageId::try_from("m1").unwrap(),
+        text: "hola de nuevo".into(),
+    };
+    let allow = SendAllowList::parse("note-to-self").unwrap();
+    let refused = run(&backend, &allow, edit(1, "aci:someone-else"));
+    assert!(
+        matches!(
+            refused,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    // A listed chat reaches the backend, whose default can't edit yet.
+    let reached = run(&backend, &allow, edit(2, "note-to-self"));
+    assert!(
+        matches!(
+            reached,
+            Event::Error {
+                code: ErrorCode::Unsupported,
+                ..
+            }
+        ),
+        "{reached:?}"
+    );
+}
+
+#[test]
 fn the_refusal_names_the_chat_but_never_the_text() {
     let backend = Recorder::default();
     let command = Command::SendText {

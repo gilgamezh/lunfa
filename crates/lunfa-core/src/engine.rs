@@ -176,25 +176,34 @@ pub async fn dispatch<B: Backend>(
             chat,
             text,
         } => {
-            if text.trim().is_empty() || text.chars().count() > TEXT_MAX_CHARS {
-                return invalid(
-                    request_id,
-                    format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
-                );
-            }
-            if backend.server().is_some() && !allow.allows(&chat) {
-                tracing::warn!(%account, %chat, "send refused by the allow-list");
-                return Event::Error {
-                    request_id: Some(request_id),
-                    code: ErrorCode::NotAllowed,
-                    message: format!(
-                        "{chat} is not on the send allow-list (the testing guard in \
-                         AGENTS.md); add it with --allow-send or LUNFA_SEND_ALLOW_LIST"
-                    ),
-                };
+            if let Some(refused) =
+                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+            {
+                return refused;
             }
             match backend.send_text(&account, &chat, &text).await {
                 Ok(message) => Event::MessageSent {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::EditText {
+            request_id,
+            account,
+            chat,
+            message,
+            text,
+        } => {
+            if let Some(refused) =
+                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+            {
+                return refused;
+            }
+            match backend.edit_text(&account, &chat, &message, &text).await {
+                Ok(message) => Event::MessageEdited {
                     request_id,
                     account,
                     message,
@@ -378,12 +387,43 @@ async fn load_window<B: Backend>(
     }
 }
 
+/// The checks every outgoing text passes before the backend sees it: the text rules, and
+/// the send allow-list for a backend that talks to a server. `Some` is the refusal.
+fn check_outgoing<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    text: &str,
+) -> Option<Event> {
+    if text.trim().is_empty() || text.chars().count() > TEXT_MAX_CHARS {
+        return Some(invalid(
+            request_id,
+            format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
+        ));
+    }
+    if backend.server().is_some() && !allow.allows(chat) {
+        tracing::warn!(%account, %chat, "send refused by the allow-list");
+        return Some(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotAllowed,
+            message: format!(
+                "{chat} is not on the send allow-list (the testing guard in \
+                 AGENTS.md); add it with --allow-send or LUNFA_SEND_ALLOW_LIST"
+            ),
+        });
+    }
+    None
+}
+
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {
     let code = match err.kind {
         BackendErrorKind::Failed => ErrorCode::Backend,
         BackendErrorKind::NotFound => ErrorCode::NotFound,
         BackendErrorKind::Unsupported => ErrorCode::Unsupported,
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
+        BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
     };
     Event::Error {
         request_id: Some(request_id),

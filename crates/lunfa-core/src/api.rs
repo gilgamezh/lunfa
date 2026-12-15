@@ -158,6 +158,23 @@ pub enum Command {
         /// The text: 1 to [`TEXT_MAX_CHARS`] characters, not only whitespace.
         text: String,
     },
+    /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
+    /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
+    /// sent yet answers `not_allowed`. The answer carries the message as it is now; our
+    /// other devices and the chat see the new text. The send allow-list applies as for
+    /// [`Command::SendText`].
+    EditText {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose message.
+        account: AccountId,
+        /// In which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// The new text, with the same rules as [`Command::SendText`]'s.
+        text: String,
+    },
     /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
     /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
     /// follows as [`Event::ChatUpdated`]. On Signal this also tells our other devices,
@@ -201,6 +218,9 @@ pub const LOAD_MESSAGES_DEFAULT: u32 = 50;
 pub const LOAD_MESSAGES_MAX: u32 = 500;
 /// The longest text [`Command::SendText`] accepts, in characters.
 pub const TEXT_MAX_CHARS: usize = 2000;
+/// How long after sending a message [`Command::EditText`] may still edit it: 24 hours,
+/// Signal's limit.
+pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
@@ -251,6 +271,7 @@ impl Command {
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
+            | Self::EditText { request_id, .. }
             | Self::MarkRead { request_id, .. }
             | Self::LoadAttachment { request_id, .. } => *request_id,
         }
@@ -404,6 +425,15 @@ pub enum Event {
         /// The new message.
         message: Message,
     },
+    /// Answer to [`Command::EditText`]: the message with its new text.
+    MessageEdited {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The message as it is now.
+        message: Message,
+    },
     /// Answer to [`Command::MarkRead`]. The new unread count follows as
     /// [`Event::ChatUpdated`].
     MarkedRead {
@@ -480,6 +510,7 @@ impl Event {
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
+            | Self::MessageEdited { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::AttachmentData { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
@@ -664,8 +695,9 @@ pub enum ErrorCode {
     NotFound,
     /// This backend cannot do that yet.
     Unsupported,
-    /// The send allow-list (the testing guard in `AGENTS.md`) does not name this chat.
-    /// Nothing was sent.
+    /// A rule refused it and nothing was sent: the send allow-list (the testing guard in
+    /// `AGENTS.md`) does not name this chat, or the message can't be edited (not ours,
+    /// not sent yet, or older than [`EDIT_WINDOW_MS`]).
     NotAllowed,
     /// The account's key is protected by a passphrase: send [`Command::UsePassphrase`].
     PassphraseNeeded,
@@ -740,6 +772,10 @@ impl CommandKind {
                 "Send a text message; progress follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::EditText => (
+                "Edit one of our sent text messages (within 24 hours of sending).",
+                EventKind::MessageEdited,
+            ),
             Self::MarkRead => (
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
@@ -801,6 +837,13 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 text: "hola".to_owned(),
+            },
+            Self::EditText => Command::EditText {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
+                text: "hola de nuevo".to_owned(),
             },
             Self::MarkRead => Command::MarkRead {
                 request_id,

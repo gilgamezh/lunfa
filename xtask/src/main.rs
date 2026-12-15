@@ -391,6 +391,9 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
+    // The history import banner, held in one state (#31).
+    ("history-downloading", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "downloading"]),
+    ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),
     // The group chat that has every kind of message (#32).
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
     // The keyboard cheat sheet (#41).

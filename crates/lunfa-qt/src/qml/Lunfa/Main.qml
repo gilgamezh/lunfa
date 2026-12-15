@@ -89,6 +89,10 @@ ApplicationWindow {
             notificationPrivacy: window.hub.notificationPrivacy
             drawAttention: window.hub.drawAttention
             connection: window.hub.connection
+            historyKind: window.hub.historyKind
+            historyText: window.hub.historyText
+            historyProgress: window.hub.historyProgress
+            onHistoryDismissed: window.hub.dismissHistory()
             onChatActivated: (chatId) => window.hub.openChat(chatId)
             onNotificationsEnabledPicked: (enabled) => window.hub.setNotificationsEnabled(enabled)
             onNotificationPrivacyPicked: (level) => window.hub.setNotificationPrivacy(level)

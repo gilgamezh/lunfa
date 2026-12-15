@@ -17,14 +17,15 @@ use std::time::Instant;
 
 use lunfa_core::{
     AccountId, AttachmentId, AttachmentVariant, ChatId, ChatKind, Command, CommandSender,
-    ConnectionState, ErrorCode, Event, LOAD_MESSAGES_DEFAULT, Message, MessageId, MessageStatus,
-    RequestId, SEND_ALLOW_LIST_ENV, StartupState, TEXT_MAX_CHARS,
+    ConnectionState, ErrorCode, Event, HistoryImport, LOAD_MESSAGES_DEFAULT, Message, MessageId,
+    MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, StartupState, TEXT_MAX_CHARS,
 };
 use qtbridge::qobject;
 
 use crate::attachments::{self, ThumbnailCache, ThumbnailKey};
 use crate::chats::{ChatList, kind_name};
 use crate::format::{self, Clock};
+use crate::history::HistoryView;
 use crate::models::ModelSink;
 use crate::notify::{
     BadgeCount, ChatInfo, Group, Notifications, Notifier, NotifyOp, Prefs, Privacy, Toast,
@@ -155,6 +156,11 @@ pub(crate) struct UiHub {
     startup: StartupView,
     /// The shown account's connection, once the core has said (#63).
     account_connection: Option<ConnectionState>,
+    /// The history import of the account on screen (#31).
+    history: HistoryView,
+    history_kind: String,
+    history_text: String,
+    history_progress: f64,
     startup_step: i32,
     startup_step_ms: Vec<i64>,
     startup_errors: Vec<String>,
@@ -254,6 +260,10 @@ impl UiHub {
             startup_state: waiting.clone(),
             startup: StartupView::default(),
             account_connection: None,
+            history: HistoryView::default(),
+            history_kind: String::new(),
+            history_text: String::new(),
+            history_progress: -1.0,
             startup_step: -1,
             startup_step_ms: StartupView::default().step_ms().to_vec(),
             startup_errors: Vec::new(),
@@ -385,6 +395,23 @@ impl UiHub {
         "connection",
         Member = connection,
         Notify = connection_changed
+    );
+    // The history import banner (history.rs): "" hidden, "working", "done" or "failed".
+    qproperty!(
+        "historyKind",
+        Member = history_kind,
+        Notify = history_changed
+    );
+    qproperty!(
+        "historyText",
+        Member = history_text,
+        Notify = history_changed
+    );
+    // 0 to 1 when the share done is known; -1 for a bar that only moves.
+    qproperty!(
+        "historyProgress",
+        Member = history_progress,
+        Notify = history_changed
     );
     qproperty!("accounts", Member = accounts, Notify = accounts_changed);
     qproperty!("lastPing", Member = last_ping, Notify = last_ping_changed);
@@ -519,6 +546,8 @@ impl UiHub {
     fn startup_changed(&mut self);
     #[qsignal]
     fn connection_changed(&mut self);
+    #[qsignal]
+    fn history_changed(&mut self);
     #[qsignal]
     fn accounts_changed(&mut self);
     #[qsignal]
@@ -1045,8 +1074,17 @@ impl UiHub {
             }
             // Nothing asks for the log yet: Show log is the startup screen's (#29).
             Event::Log { .. } => {}
-            // Drawn by the history banner (UI, next).
-            Event::HistoryImport { .. } => {}
+            // The history banner, for the account on screen.
+            Event::HistoryImport { account, progress } => {
+                if self.account.as_ref() != Some(&account) {
+                    return;
+                }
+                if self.history.update(progress) {
+                    // The imported chats aren't pushed one by one: read the list again.
+                    self.list_chats(account);
+                }
+                self.sync_history();
+            }
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -1230,6 +1268,8 @@ impl UiHub {
         self.sync_header();
         self.sync_window();
         self.sync_startup();
+        self.history.clear();
+        self.sync_history();
         if let Some(account) = account {
             let request_id = self.request_id();
             self.pending.insert(request_id, Pending::ConnectionState);
@@ -1237,13 +1277,38 @@ impl UiHub {
                 request_id,
                 account: account.clone(),
             });
-            let request_id = self.request_id();
-            self.pending.insert(request_id, Pending::ListChats);
-            self.submit(Command::ListChats {
-                request_id,
-                account,
-            });
+            self.list_chats(account);
         }
+    }
+
+    /// Asks for `account`'s chats; the answer replaces the list.
+    fn list_chats(&mut self, account: AccountId) {
+        let request_id = self.request_id();
+        self.pending.insert(request_id, Pending::ListChats);
+        self.submit(Command::ListChats {
+            request_id,
+            account,
+        });
+    }
+
+    /// Copies the history banner into the properties QML reads.
+    fn sync_history(&mut self) {
+        let banner = self.history.banner();
+        let changed = self.history_kind != banner.kind
+            || self.history_text != banner.text
+            || self.history_progress.to_bits() != banner.progress.to_bits();
+        if changed {
+            self.history_kind = banner.kind.to_owned();
+            self.history_text = banner.text;
+            self.history_progress = banner.progress;
+            self.history_changed();
+        }
+    }
+
+    /// Shows a fixed history import state (`lunfa --preview-history`, for screenshots).
+    pub(crate) fn preview_history(&mut self, state: HistoryImport) {
+        self.history.freeze_at(state);
+        self.sync_history();
     }
 
     /// Notifies about `message` unless it is ours or its chat is on screen. Before the
@@ -1565,6 +1630,14 @@ impl UiHub {
     fn submit(&mut self, command: Command) {
         if let Err(err) = self.commands.try_submit(command) {
             self.apply(err.into_event());
+        }
+    }
+
+    /// The person closed the history banner (only an ended import can be closed).
+    #[qslot]
+    fn dismiss_history(&mut self) {
+        if self.history.dismiss() {
+            self.sync_history();
         }
     }
 
@@ -2351,6 +2424,63 @@ mod tests {
             send_failure_text(ErrorCode::NotAllowed, "add it with --allow-send".into())
                 .starts_with("Not sent: ")
         );
+    }
+
+    #[test]
+    fn the_history_banner_follows_the_account_on_screen() {
+        let mut rig = Rig::demo();
+        let account = rig.hub.account.clone().unwrap();
+        let other = AccountId::try_from("someone-else").unwrap();
+        let push = |account: &AccountId, progress| Event::HistoryImport {
+            account: account.clone(),
+            progress,
+        };
+        rig.hub
+            .apply_events(vec![push(&other, HistoryImport::WaitingForPhone)]);
+        assert_eq!(rig.hub.history_kind, "", "not the account on screen");
+        rig.hub.apply_events(vec![push(
+            &account,
+            HistoryImport::Downloading {
+                received_bytes: 1024,
+                total_bytes: Some(4096),
+            },
+        )]);
+        assert_eq!(rig.hub.history_kind, "working");
+        assert!((rig.hub.history_progress - 0.25).abs() < 1e-9);
+        rig.hub.dismiss_history();
+        assert_eq!(
+            rig.hub.history_kind, "working",
+            "can't close it while it runs"
+        );
+        let lists_before = rig
+            .hub
+            .pending
+            .values()
+            .filter(|p| matches!(p, Pending::ListChats))
+            .count();
+        rig.hub.apply_events(vec![push(
+            &account,
+            HistoryImport::Done {
+                chats: 2,
+                messages: 30,
+                skipped: 0,
+            },
+        )]);
+        assert_eq!(rig.hub.history_kind, "done");
+        assert_eq!(
+            rig.hub
+                .pending
+                .values()
+                .filter(|p| matches!(p, Pending::ListChats))
+                .count(),
+            lists_before + 1,
+            "the imported chats are read again"
+        );
+        rig.hub.dismiss_history();
+        assert_eq!(rig.hub.history_kind, "");
+        assert_eq!(rig.hub.history_text, "");
+        rig.settle();
+        rig.finish();
     }
 
     #[test]

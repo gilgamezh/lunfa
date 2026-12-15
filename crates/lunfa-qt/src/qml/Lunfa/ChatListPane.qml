@@ -23,6 +23,12 @@ Rectangle {
     property bool soundAvailable: false
     // What the tray badge counts: "messages" or "chats".
     property string badgeCount: "messages"
+    // The history import banner (HistoryBanner.qml).
+    property string historyKind: ""
+    property string historyText: ""
+    property real historyProgress: -1
+    signal historyDismissed()
+
     // "", "offline", "connecting" or "catching_up" (hub.rs, connection).
     property string connection: ""
     // Shown only once it has lasted a moment, so a quick connect stays calm (SPEC.md,
@@ -236,9 +242,18 @@ Rectangle {
         return ""
     }
 
+    HistoryBanner {
+        id: historyBanner
+        anchors { left: parent.left; right: parent.right; top: header.bottom; rightMargin: 1 }
+        kind: pane.historyKind
+        text: pane.historyText
+        progress: pane.historyProgress
+        onDismissed: pane.historyDismissed()
+    }
+
     ListView {
         id: list
-        anchors { left: parent.left; right: parent.right; top: header.bottom; bottom: parent.bottom }
+        anchors { left: parent.left; right: parent.right; top: historyBanner.bottom; bottom: parent.bottom }
         clip: true
         model: pane.model
         reuseItems: true

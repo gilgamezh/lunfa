@@ -10,6 +10,7 @@ mod chats;
 mod demo;
 mod desktop;
 mod format;
+mod history;
 mod hub;
 mod models;
 mod notify;
@@ -27,7 +28,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use lunfa_core::{
-    ChatId, Core, Event, FakeBackend, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState,
+    ChatId, Core, Event, FakeBackend, HistoryImport, HistoryImportFailure, SEND_ALLOW_LIST_ENV,
+    SendAllowList, Server, StartupState,
 };
 use lunfa_presage::PresageBackend;
 use qtbridge::qtbridge_type_lib::QString;
@@ -100,6 +102,43 @@ struct Args {
     /// startup screen and the connection line (`make smoke`).
     #[arg(long, value_enum, requires = "screenshot", hide = true)]
     preview_startup: Option<StartupPreview>,
+    /// With --screenshot: show this history import state in the chat list's banner
+    /// (`make smoke`).
+    #[arg(long, value_enum, requires = "screenshot", hide = true)]
+    preview_history: Option<HistoryPreview>,
+}
+
+/// The history import states `--preview-history` can show. Made up, like the demo's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum HistoryPreview {
+    /// Downloading, with a known size: a bar that fills.
+    Downloading,
+    /// Saving messages: a bar that only moves.
+    Importing,
+    /// Finished, with a few items left out.
+    Done,
+    /// The phone didn't send it.
+    Failed,
+}
+
+impl HistoryPreview {
+    fn state(self) -> HistoryImport {
+        match self {
+            Self::Downloading => HistoryImport::Downloading {
+                received_bytes: 18 * 1024 * 1024,
+                total_bytes: Some(48 * 1024 * 1024),
+            },
+            Self::Importing => HistoryImport::Importing { messages: 12_480 },
+            Self::Done => HistoryImport::Done {
+                chats: 41,
+                messages: 28_317,
+                skipped: 12,
+            },
+            Self::Failed => HistoryImport::Failed {
+                reason: HistoryImportFailure::PhoneTimedOut,
+            },
+        }
+    }
 }
 
 /// The startup states `--preview-startup` can show.
@@ -306,6 +345,9 @@ fn run(args: &Args) -> Result<ExitCode> {
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();
         hub.borrow_mut().preview_startup(state, elapsed_ms, failure);
+    }
+    if let Some(preview) = args.preview_history {
+        hub.borrow_mut().preview_history(preview.state());
     }
     let handle = hub.borrow().get_thread_handle();
     let notifier = desktop_notifier(&hub);

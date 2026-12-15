@@ -643,3 +643,22 @@ async fn replies_keep_their_quote_and_mentions() {
     assert!(photo.has_attachments);
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_history_bigger_than_one_batch_arrives_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut f = Vec::new();
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    let total = u64::try_from(BATCH_MESSAGES * 2 + 7).unwrap();
+    for sent in 1..=total {
+        Item::incoming(10, 2, sent * 10, standard("hola", &[], &[])).write(&mut f);
+    }
+    let report = import(&archive(&f), me(), &db).await.unwrap();
+    assert_eq!(report.messages_inserted, total);
+    let chats = db.chats().await.unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].last_activity_ms, total * 10);
+    db.close().await;
+}

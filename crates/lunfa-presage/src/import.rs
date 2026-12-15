@@ -2,7 +2,8 @@
 //! attachments, reactions and read marks in the app database (D5, #26).
 //!
 //! Frames are read one at a time ([`FrameReader`]), so the decompressed archive is never
-//! held whole. Each message goes through [`AppDb::save_message`], which merges rather
+//! held whole. Writes go in batches of [`BATCH_MESSAGES`] messages, one transaction each
+//! ([`Batch`]). Each message goes through `save_message`, which merges rather
 //! than duplicates: running an import twice, or after the same messages arrived live,
 //! changes nothing (`SPEC.md`, "Merge, never duplicate").
 //!
@@ -27,7 +28,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lunfa_core::db::{
-    AppDb, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
+    AppDb, Batch, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
     RecipientId, Saved,
 };
 use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
@@ -43,6 +44,10 @@ const UNNAMED_GROUP: &str = "Unnamed group";
 const UNKNOWN_CONTACT: &str = "Unknown";
 /// The title of Note to Self.
 const NOTE_TO_SELF_TITLE: &str = "Note to Self";
+/// Messages saved per transaction. One commit per message made a big import slow; a
+/// batch holds the database's only connection, so it stays small enough that the chat
+/// list and live messages wait only a moment.
+const BATCH_MESSAGES: usize = 500;
 
 /// Why an import stopped. Saved chats and messages stay: importing again fills the rest.
 #[derive(Debug, thiserror::Error)]
@@ -109,20 +114,19 @@ pub(crate) async fn import(
     let mut importer = Importer {
         me,
         db,
+        batch: None,
+        in_batch: 0,
         recipients: HashMap::new(),
         chats: HashMap::new(),
         read_up_to: HashMap::new(),
         report: ImportReport::default(),
     };
-    while let Some(frame) = frames.next_frame()? {
-        // One frame this reader can't decode (a field from a newer phone with another
-        // wire type, say) costs that frame, not the history after it. Only a broken
-        // stream (gzip, or frame lengths) stops the import.
-        match proto::Frame::decode(frame.as_slice()) {
-            Ok(frame) => importer.frame(frame).await?,
-            Err(_) => importer.report.skip("bad_frame"),
-        }
-    }
+    let read = importer.all_frames(&mut frames).await;
+    // What was saved before an error stays, the open batch included: importing again
+    // fills the rest.
+    let committed = importer.commit().await;
+    read?;
+    committed?;
     for (chat, up_to) in &importer.read_up_to {
         db.mark_read(chat, *up_to).await?;
     }
@@ -132,6 +136,11 @@ pub(crate) async fn import(
 struct Importer<'a> {
     me: Aci,
     db: &'a AppDb,
+    /// The open transaction, if any ([`BATCH_MESSAGES`]). Dropped on an error, which
+    /// takes back only this batch: earlier ones are committed.
+    batch: Option<Batch>,
+    /// Messages saved in `batch`.
+    in_batch: usize,
     recipients: HashMap<u64, Who>,
     /// Archive chat id to the chat, and our id for it.
     chats: HashMap<u64, (Chat, ChatId)>,
@@ -141,6 +150,37 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
+    /// The open batch, opening one if needed.
+    async fn batch(&mut self) -> Result<&mut Batch, DbError> {
+        if self.batch.is_none() {
+            self.batch = Some(self.db.batch().await?);
+        }
+        // Just set when it was empty.
+        self.batch.as_mut().ok_or(DbError::Invalid("batch"))
+    }
+
+    /// Commits the open batch, if any.
+    async fn commit(&mut self) -> Result<(), DbError> {
+        self.in_batch = 0;
+        match self.batch.take() {
+            Some(batch) => batch.commit().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn all_frames(&mut self, frames: &mut FrameReader<'_>) -> Result<(), ImportError> {
+        while let Some(frame) = frames.next_frame()? {
+            // One frame this reader can't decode (a field from a newer phone with another
+            // wire type, say) costs that frame, not the history after it. Only a broken
+            // stream (gzip, or frame lengths) stops the import.
+            match proto::Frame::decode(frame.as_slice()) {
+                Ok(frame) => self.frame(frame).await?,
+                Err(_) => self.report.skip("bad_frame"),
+            }
+        }
+        Ok(())
+    }
+
     async fn frame(&mut self, frame: proto::Frame) -> Result<(), ImportError> {
         use proto::frame::Item;
         match frame.item {
@@ -169,7 +209,10 @@ impl Importer<'_> {
         if let Who::Person(id, name) = &who
             && let Some(recipient_id) = recipient_id(*id)
         {
-            self.db.save_recipient(&recipient_id, name).await?;
+            self.batch()
+                .await?
+                .save_recipient(&recipient_id, name)
+                .await?;
         }
         self.recipients.insert(recipient.id, who);
         Ok(())
@@ -186,7 +229,8 @@ impl Importer<'_> {
             return Ok(());
         };
         let kind: ChatKind = target.kind();
-        self.db
+        self.batch()
+            .await?
             .save_chat(&NewChat {
                 id: id.clone(),
                 kind,
@@ -265,7 +309,8 @@ impl Importer<'_> {
             return Ok(());
         };
         let saved = self
-            .db
+            .batch()
+            .await?
             .save_message(&NewMessage {
                 id: id.clone(),
                 chat: chat.clone(),
@@ -295,6 +340,7 @@ impl Importer<'_> {
                 self.report.messages_merged = self.report.messages_merged.saturating_add(1);
             }
         }
+        self.in_batch += 1;
         if read {
             let mark = self.read_up_to.entry(chat).or_default();
             *mark = (*mark).max(item.date_sent);
@@ -309,12 +355,16 @@ impl Importer<'_> {
                 continue;
             };
             if self
-                .db
+                .batch()
+                .await?
                 .save_reaction(&id, &author, &reaction.emoji, reaction.sent_timestamp)
                 .await?
             {
                 self.report.reactions = self.report.reactions.saturating_add(1);
             }
+        }
+        if self.in_batch >= BATCH_MESSAGES {
+            self.commit().await?;
         }
         Ok(())
     }

@@ -33,7 +33,8 @@ mod write;
 
 pub use read::PREVIEW_MAX_CHARS;
 pub use write::{
-    Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote, RecipientId, Saved,
+    Batch, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
+    RecipientId, Saved,
 };
 
 /// The app database's file name inside an account directory.

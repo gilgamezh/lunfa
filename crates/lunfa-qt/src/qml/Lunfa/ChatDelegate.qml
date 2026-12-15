@@ -13,12 +13,14 @@ Rectangle {
     required property string initials
     required property int tint
     required property string kind
+    // Muted on one of the account's devices (chats.rs, ChatRow::muted).
+    required property bool muted
     property bool selected: false
 
     signal activated()
 
     readonly property color primary: selected ? Theme.accentText : Theme.text
-    readonly property color muted: selected ? Qt.rgba(1, 1, 1, 0.75) : Theme.secondary
+    readonly property color faint: selected ? Qt.rgba(1, 1, 1, 0.75) : Theme.secondary
 
     height: Theme.rowHeight
     color: selected ? Theme.selected : (mouse.containsMouse ? Theme.hover : "transparent")
@@ -51,13 +53,24 @@ Rectangle {
             id: timeText
             anchors { right: parent.right; baseline: titleText.baseline }
             text: row.time
-            color: row.muted
+            color: row.faint
             font.pixelSize: Theme.fontSmall
+        }
+
+        // Telegram's mark for a muted chat, beside the time.
+        Text {
+            id: muteMark
+            anchors { right: timeText.left; rightMargin: 6; baseline: titleText.baseline }
+            visible: row.muted
+            text: "🔕"
+            color: row.faint
+            font.pixelSize: Theme.fontSmall
+            Accessible.name: qsTr("Muted")
         }
 
         Text {
             id: titleText
-            anchors { left: parent.left; right: timeText.left; rightMargin: 8; top: parent.top }
+            anchors { left: parent.left; right: muteMark.visible ? muteMark.left : timeText.left; rightMargin: muteMark.visible ? 4 : 8; top: parent.top }
             text: row.title
             color: row.primary
             elide: Text.ElideRight
@@ -70,7 +83,7 @@ Rectangle {
             id: previewText
             anchors { left: parent.left; right: unreadPill.visible ? unreadPill.left : parent.right; rightMargin: unreadPill.visible ? 8 : 0; top: titleText.bottom; topMargin: 3 }
             text: row.preview
-            color: row.muted
+            color: row.faint
             elide: Text.ElideRight
             maximumLineCount: 1
             textFormat: Text.PlainText
@@ -84,13 +97,14 @@ Rectangle {
             height: 20
             width: Math.max(height, countText.implicitWidth + 12)
             radius: height / 2
-            color: row.selected ? Theme.accentText : Theme.accent
+            // Grey for a muted chat, as in Telegram and Signal.
+            color: row.selected ? Theme.accentText : (row.muted ? Theme.badgeMuted : Theme.accent)
 
             Text {
                 id: countText
                 anchors.centerIn: parent
                 text: row.badge
-                color: row.selected ? Theme.accent : Theme.accentText
+                color: row.selected ? (row.muted ? Theme.badgeMuted : Theme.accent) : Theme.accentText
                 font.pixelSize: Theme.fontSmall
                 font.weight: Font.DemiBold
             }

@@ -32,6 +32,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+# Keeps this run's newest log lines in memory, for Show log (src/logging.rs).
+tracing-subscriber.workspace = true
 # Wipes the app database key (src/db.rs).
 zeroize = "1.9.2"
 

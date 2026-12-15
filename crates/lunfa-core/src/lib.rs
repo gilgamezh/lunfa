@@ -28,9 +28,11 @@ pub use api::{
     API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, ConnectionState,
     DEVICE_NAME_MAX_CHARS, ErrorCode, Event, EventKind, HistoryImport, HistoryImportFailure,
     LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_DEFAULT, LOAD_MESSAGES_MAX,
-    StartupState, TEXT_MAX_CHARS, registry,
+    LOG_LINES_DEFAULT, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS, registry,
 };
-pub use backend::{AttachmentBytes, Backend, BackendError, BackendErrorKind, MessagePage, Update};
+pub use backend::{
+    AttachmentBytes, Backend, BackendError, BackendErrorKind, CatchUp, MessagePage, Update,
+};
 pub use chat::{
     ATTACHMENT_DATA_MAX_BYTES, AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant,
     ChatId, ChatKind, ChatSummary, InvalidId, Mention, Message, MessageExtras, MessageId,

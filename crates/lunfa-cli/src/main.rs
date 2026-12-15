@@ -157,6 +157,7 @@ fn main() -> Result<()> {
 /// log at `info` and above only, whatever `LUNFA_LOG` says: some log message text below
 /// that ([`lunfa_core::logging`]).
 fn init_logging() {
+    use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -166,12 +167,14 @@ fn init_logging() {
         .with(tracing_subscriber::filter::filter_fn(
             lunfa_core::logging::may_log,
         ))
-        .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(io::stderr)
-                .with_ansi(io::IsTerminal::is_terminal(&io::stderr())),
+                .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
+                .with_filter(filter),
         )
+        // For `get_log`: this run's lines at info and above, whatever LUNFA_LOG says.
+        .with(lunfa_core::logging::memory_layer())
         .init();
 }
 
@@ -612,6 +615,8 @@ struct Client {
     core: Core,
     sender: CommandSender,
     events: mpsc::Receiver<Event>,
+    /// The startup step [`Client::drain_startup`] waits for.
+    wait_for: StartupState,
 }
 
 impl Client {
@@ -650,26 +655,37 @@ impl Client {
         }
         .context("could not start the core")?;
         let sender = core.sender();
+        // The fakes reach ready on their own, so wait for it: the output stays the same
+        // every run. Signal may be unreachable: wait only for the databases, and let each
+        // command wait for what it needs.
+        let wait_for = match opts.backend {
+            BackendChoice::Fake | BackendChoice::Demo => StartupState::Ready,
+            BackendChoice::Presage => StartupState::ShowCachedUi,
+        };
         Ok(Self {
             core,
             sender,
             events,
+            wait_for,
         })
     }
 
-    /// Passes the startup events to `on_event`, up to and including `ready`. An account
-    /// whose app database did not open arrives as an error with no request id; the core
-    /// logs it too, and goes on.
+    /// Passes the startup events to `on_event` until startup reaches the step this
+    /// client waits for, or stops at a failure. A failure (an account whose app database
+    /// did not open, say) is not fatal here: the core logs it as a warning on stderr, and
+    /// commands still work.
     fn drain_startup(&mut self, mut on_event: impl FnMut(&Event) -> Result<()>) -> Result<()> {
         loop {
             let event = self.next_event()?;
             on_event(&event)?;
-            if let Event::StartupState {
-                state: StartupState::Ready,
-                ..
-            } = event
-            {
-                return Ok(());
+            if let Event::StartupState { state, failure, .. } = &event {
+                // The core has logged the failure as a warning (with the account).
+                if failure.is_some() {
+                    return Ok(());
+                }
+                if *state >= self.wait_for {
+                    return Ok(());
+                }
             }
         }
     }
@@ -727,6 +743,7 @@ impl Client {
             core,
             sender,
             events,
+            ..
         } = self;
         drop(sender);
         drop(events);

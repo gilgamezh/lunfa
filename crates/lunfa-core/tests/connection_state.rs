@@ -148,7 +148,8 @@ fn the_core_pushes_connection_changes_without_a_request() {
             assert!(
                 matches!(
                     event.kind(),
-                    EventKind::MessageAdded | EventKind::ChatUpdated
+                    // Startup's own steps (#29) may come between.
+                    EventKind::MessageAdded | EventKind::ChatUpdated | EventKind::StartupState
                 ),
                 "{event:?}"
             );

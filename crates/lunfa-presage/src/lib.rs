@@ -770,38 +770,41 @@ impl Backend for PresageBackend {
         up_to: &MessageId,
     ) -> Result<(), BackendError> {
         let live = self.linked(account).await?;
-        let (target, thread) = live.resolve(chat).await?;
-        let time = match self.readable_db(account) {
-            // The chat shows the app database's messages, imported ones included, which
-            // presage's store may not have.
-            Some(db) => {
-                Box::pin(db.messages(chat, Some(up_to), 1))
-                    .await
-                    .map_err(read_failed)?;
-                convert::message_time(up_to)
-                    .ok_or_else(|| BackendError::not_found(format!("no message {up_to}")))?
+        // Once the app database holds everything, the chat and its messages come from it,
+        // imported ones included: a group only the import knows has no thread in
+        // presage's store, and its messages aren't there either.
+        let (read, row) = match self.readable_db(account) {
+            Some(db) => mark_read_in_db(&db, &live.marks, chat, up_to).await?,
+            None => {
+                let (target, thread) = live.resolve(chat).await?;
+                let time = live.check_message(&thread, chat, up_to).await?;
+                let before = live.marks.raise(chat, time).await?;
+                let read = if time > before {
+                    history::incoming_between(
+                        live.store(),
+                        &thread,
+                        live.me,
+                        before,
+                        time,
+                        READ_REPORT_CAP,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|text| (text.author, text.sent_at_ms))
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                (read, live.row(&target).await?)
             }
-            None => live.check_message(&thread, chat, up_to).await?,
         };
-        let before = live.marks.raise(chat, time).await?;
-        if time > before {
-            let read = history::incoming_between(
-                live.store(),
-                &thread,
-                live.me,
-                before,
-                time,
-                READ_REPORT_CAP,
-            )
-            .await?;
-            if !read.is_empty() {
-                // Marked read here already; a failed report is logged, not an error.
-                if let Err(err) = live.report_read(&read).await {
-                    tracing::warn!(%account, error = %err, "could not report messages as read");
-                }
+        if !read.is_empty() {
+            // Marked read here already; a failed report is logged, not an error.
+            if let Err(err) = live.report_read(&read).await {
+                tracing::warn!(%account, error = %err, "could not report messages as read");
             }
         }
-        if let Some(row) = live.row(&target).await?
+        if let Some(row) = row
             && self
                 .updates_tx
                 .try_send(Update::ChatUpdated {
@@ -994,12 +997,12 @@ impl Handle {
     /// stories with private helpers), so it goes through `send_message`. Sent to our own
     /// ACI, libsignal-service delivers a sync message to our devices twice; receivers
     /// treat repeated read syncs as one. A presage patch could avoid it (SPEC.md, D2).
-    async fn report_read(&self, read: &[convert::Text]) -> Result<(), BackendError> {
+    async fn report_read(&self, read: &[(ServiceId, u64)]) -> Result<(), BackendError> {
         let failed = |err| BackendError::new(format!("sending failed: {err}"));
         let mut by_sender: std::collections::BTreeMap<Aci, Vec<u64>> = Default::default();
-        for text in read {
-            if let ServiceId::Aci(sender) = text.author {
-                by_sender.entry(sender).or_default().push(text.sent_at_ms);
+        for (author, sent_at_ms) in read {
+            if let ServiceId::Aci(sender) = author {
+                by_sender.entry(*sender).or_default().push(*sent_at_ms);
             }
         }
         let mut manager = self.manager.clone();
@@ -1048,6 +1051,45 @@ impl Handle {
 }
 
 /// Sends a transfer report; nobody waiting for it is not an error.
+/// Marks `chat` read up to message `up_to` as the app database sees it: raises the read
+/// mark (the backend's and the database's) and returns the messages from others that
+/// this reads, as (author, sent time) for read reports, and the chat's row as it is now.
+///
+/// # Errors
+///
+/// `not_found` unless `up_to` is a message in `chat`; [`BackendError`] if the database or
+/// the marks cannot be read or written.
+async fn mark_read_in_db(
+    db: &AppDb,
+    marks: &Marks,
+    chat: &ChatId,
+    up_to: &MessageId,
+) -> Result<(Vec<(ServiceId, u64)>, Option<ChatSummary>), BackendError> {
+    // Not found unless the message is in this chat.
+    Box::pin(db.messages(chat, Some(up_to), 1))
+        .await
+        .map_err(read_failed)?;
+    let time = convert::message_time(up_to)
+        .ok_or_else(|| BackendError::not_found(format!("no message {up_to}")))?;
+    let before = marks.raise(chat, time).await?;
+    db.mark_read(chat, time)
+        .await
+        .map_err(|err| BackendError::new(format!("could not save the read mark: {err}")))?;
+    let read = if time > before {
+        let cap = u32::try_from(READ_REPORT_CAP).unwrap_or(u32::MAX);
+        db.incoming_between(chat, before, time, cap)
+            .await
+            .map_err(read_failed)?
+            .iter()
+            .filter_map(|id| Some((convert::message_author(id)?, convert::message_time(id)?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let row = db.chat(chat).await.map_err(read_failed)?;
+    Ok((read, row))
+}
+
 /// A failed read from the app database, as the core reports it.
 fn read_failed(err: lunfa_core::db::DbError) -> BackendError {
     match err {
@@ -1219,6 +1261,75 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+            db.close().await;
+        });
+    }
+
+    #[test]
+    fn a_group_only_the_import_knows_is_marked_read_from_the_app_db() {
+        use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat, NewMessage, RecipientId};
+        let dir = tempfile::tempdir().unwrap();
+        block_on(async {
+            let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+                .await
+                .unwrap();
+            let marks = Marks::open(&dir.path().join(MARKS_FILE)).await.unwrap();
+            // No presage thread or group: only the import saved it.
+            let group = ChatId::try_from("group:imported").unwrap();
+            db.save_chat(&NewChat {
+                id: group.clone(),
+                kind: lunfa_core::ChatKind::Group,
+                title: "Asado".into(),
+            })
+            .await
+            .unwrap();
+            let ana = convert::tests::aci("2f2f2f2f-0000-4000-8000-00000000000a");
+            let me = convert::tests::aci("2f2f2f2f-0000-4000-8000-0000000000ee");
+            let mut ids = Vec::new();
+            for (author, sent) in [(ana, 10), (me, 20), (ana, 30), (ana, 40)] {
+                let author = ServiceId::from(author);
+                let id = convert::message_id(sent, &author).unwrap();
+                db.save_message(&NewMessage {
+                    id: id.clone(),
+                    chat: group.clone(),
+                    author: RecipientId::try_from(
+                        format!("aci:{}", author.service_id_string()).as_str(),
+                    )
+                    .unwrap(),
+                    from_me: author == ServiceId::from(me),
+                    sent_at_ms: sent,
+                    received_at_ms: sent,
+                    body: Some("x".into()),
+                    status: (author == ServiceId::from(me)).then_some(MessageStatus::Sent),
+                    attachments: Vec::new(),
+                    extras: lunfa_core::db::NewExtras::default(),
+                })
+                .await
+                .unwrap();
+                ids.push(id);
+            }
+            assert_eq!(db.chat(&group).await.unwrap().unwrap().unread_count, 3);
+
+            let (read, row) = mark_read_in_db(&db, &marks, &group, &ids[2]).await.unwrap();
+            assert_eq!(
+                read,
+                [(ServiceId::from(ana), 10), (ServiceId::from(ana), 30)]
+            );
+            assert_eq!(row.unwrap().unread_count, 1);
+            assert_eq!(marks.get(&group).await.unwrap(), 30);
+
+            // Again, or further back: nothing more is read or reported.
+            let (read, _) = mark_read_in_db(&db, &marks, &group, &ids[0]).await.unwrap();
+            assert!(read.is_empty());
+            assert_eq!(db.chat(&group).await.unwrap().unwrap().unread_count, 1);
+
+            // A message that isn't in this chat is not found, and moves nothing.
+            let elsewhere = convert::message_id(40, &ServiceId::from(me)).unwrap();
+            let err = mark_read_in_db(&db, &marks, &group, &elsewhere)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+            assert_eq!(marks.get(&group).await.unwrap(), 30);
             db.close().await;
         });
     }

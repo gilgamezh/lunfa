@@ -90,6 +90,51 @@ impl AppDb {
         self.page(chat, before_sent, before_seq, limit).await
     }
 
+    /// One chat's list row; `None` if it is not saved.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::chats`].
+    pub async fn chat(&self, id: &ChatId) -> Result<Option<ChatSummary>, DbError> {
+        // The list is small (one row per chat), and this keeps one query for the row.
+        Ok(self.chats().await?.into_iter().find(|chat| chat.id == *id))
+    }
+
+    /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
+    /// `up_to_ms`, oldest first: what moving the read mark from one to the other reads.
+    /// Counts what the unread count counts (no chat updates or calls).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if a time does not fit; [`DbError::Sql`] if the database
+    /// cannot be read.
+    pub async fn incoming_between(
+        &self,
+        chat: &ChatId,
+        after_ms: u64,
+        up_to_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<MessageId>, DbError> {
+        let after = i64::try_from(after_ms).map_err(|_| DbError::Invalid("after_ms"))?;
+        let up_to = i64::try_from(up_to_ms).map_err(|_| DbError::Invalid("up_to_ms"))?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages \
+             WHERE chat = ? AND from_me = 0 AND sent_at_ms > ? AND sent_at_ms <= ? \
+               AND kind NOT IN ('group_update', 'call') \
+             ORDER BY sent_at_ms DESC, seq DESC LIMIT ?",
+        )
+        .bind(chat.as_str())
+        .bind(after)
+        .bind(up_to)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        ids.into_iter()
+            .rev()
+            .map(|id| MessageId::try_from(id).map_err(|_| corrupt("messages.id")))
+            .collect()
+    }
+
     /// One message as the timeline shows it, with its chat; `None` if it is not saved.
     ///
     /// # Errors

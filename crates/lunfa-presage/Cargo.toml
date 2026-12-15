@@ -14,7 +14,10 @@ flate2 = { version = "1.1.5", default-features = false, features = ["rust_backen
 futures = "0.3.31"
 # The archive keys' HKDF-SHA256, as libsignal derives them (src/archive.rs). The same
 # versions libsignal uses.
+aes = "0.9.4"
+cbc = "0.2.1"
 hkdf = "0.13.0"
+hmac = "0.13.0"
 lunfa-core.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true

@@ -102,7 +102,7 @@ enum Who {
 /// [`ImportError::Archive`] if the frames can't be read, [`ImportError::Db`] if a write
 /// fails. What was saved before the error stays.
 pub(crate) async fn import(
-    compressed: &[u8],
+    compressed: impl std::io::Read,
     me: Aci,
     db: &AppDb,
 ) -> Result<ImportReport, ImportError> {
@@ -168,7 +168,10 @@ impl Importer<'_> {
         }
     }
 
-    async fn all_frames(&mut self, frames: &mut FrameReader<'_>) -> Result<(), ImportError> {
+    async fn all_frames(
+        &mut self,
+        frames: &mut FrameReader<impl std::io::Read>,
+    ) -> Result<(), ImportError> {
         while let Some(frame) = frames.next_frame()? {
             // One frame this reader can't decode (a field from a newer phone with another
             // wire type, say) costs that frame, not the history after it. Only a broken

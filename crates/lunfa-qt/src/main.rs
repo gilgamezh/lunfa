@@ -85,6 +85,10 @@ struct Args {
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_scroll_check: bool,
+    /// With --screenshot and --open-chat: jump to the newest quote's message and start
+    /// editing our last message, and fail unless both show (`cargo smoke`, #41).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_edit_jump: bool,
     /// With --screenshot: type this into the chat search first (`cargo smoke`, #41).
     #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
     screenshot_search: Option<String>,
@@ -441,6 +445,7 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotShortcuts", &args.screenshot_shortcuts);
     app.set_initial_property("screenshotSettings", &args.screenshot_settings);
     app.set_initial_property("screenshotScrollCheck", &args.screenshot_scroll_check);
+    app.set_initial_property("screenshotEditJump", &args.screenshot_edit_jump);
     let search = args.screenshot_search.as_deref().unwrap_or_default();
     app.set_initial_property("screenshotSearch", &QString::from(search));
     load_main_qml(&mut app)?;

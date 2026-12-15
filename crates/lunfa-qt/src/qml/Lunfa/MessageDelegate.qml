@@ -53,6 +53,15 @@ Item {
 
     implicitHeight: column.implicitHeight + topGap
 
+    // A quote led here: the row lights up for a moment (ConversationPane, showMessage).
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.accent
+        opacity: message.media !== null && message.media.flashKey === message.key ? 0.16 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 400 } }
+    }
+
     Column {
         id: column
         x: message.sideMargin
@@ -216,6 +225,7 @@ Item {
                         width: bubble.width - 2 * Theme.bubblePadding
                         quote: message.more.quote || ({})
                         story: message.kind === "story_reply"
+                        onActivated: (key) => { if (message.media !== null) message.media.jumpTo(key, message.key) }
                     }
 
                     // Message text is plain text: never rich text from strangers. With

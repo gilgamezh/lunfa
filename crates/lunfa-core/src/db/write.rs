@@ -815,6 +815,26 @@ impl Batch {
         save_reaction(&mut self.tx, message, author, emoji, sent_at_ms).await
     }
 
+    /// Marks `target` deleted for everyone, as [`AppDb::delete_message`] does, for a
+    /// tombstone in imported history: its row stays, its body, attachments, quote,
+    /// mentions and reactions go. Only the author may. Unlike a live delete, nothing is
+    /// kept for a message not saved yet: history has no later copy to wait for, so that
+    /// is [`Change::Ignored`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written; the batch stays usable.
+    pub async fn mark_deleted(
+        &mut self,
+        target: &MessageId,
+        author: &RecipientId,
+    ) -> Result<Change, DbError> {
+        match target_seq(&mut self.tx, target, author).await? {
+            Target::Found(seq) => apply_delete(&mut self.tx, seq).await,
+            Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
+        }
+    }
+
     /// Commits everything saved in this batch.
     ///
     /// # Errors

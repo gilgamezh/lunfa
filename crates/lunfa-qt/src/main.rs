@@ -67,25 +67,25 @@ struct Args {
     screenshot_delay_ms: u32,
     /// With --screenshot and --demo-fail-sends: send this text in the open chat first,
     /// then fail if the error does not show or covers a message, at the smallest and a
-    /// large window size (`make smoke`, #60).
+    /// large window size (`cargo smoke`, #60).
     #[arg(long, value_name = "TEXT", requires_all = ["screenshot", "demo_fail_sends"], hide = true)]
     screenshot_failed_send: Option<String>,
     /// With --screenshot: open this picture of the open chat in the viewer first
-    /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`make smoke`, #33).
+    /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`cargo smoke`, #33).
     #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_open_picture: Option<String>,
-    /// With --screenshot: open the keyboard cheat sheet for the picture (`make smoke`).
+    /// With --screenshot: open the keyboard cheat sheet for the picture (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
-    /// (`make smoke`). Changes nothing.
+    /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
-    /// unless the chat opens where it was left (`make smoke`, #41).
+    /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_scroll_check: bool,
-    /// With --screenshot: type this into the chat search first (`make smoke`, #41).
+    /// With --screenshot: type this into the chat search first (`cargo smoke`, #41).
     #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
     screenshot_search: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
@@ -110,11 +110,11 @@ struct Args {
     #[arg(long)]
     demo_fail_sends: bool,
     /// With --screenshot: show this startup state instead of the core's, to look at the
-    /// startup screen and the connection line (`make smoke`).
+    /// startup screen and the connection line (`cargo smoke`).
     #[arg(long, value_enum, requires = "screenshot", hide = true)]
     preview_startup: Option<StartupPreview>,
     /// With --screenshot: show this history import state in the chat list's banner
-    /// (`make smoke`).
+    /// (`cargo smoke`).
     #[arg(long, value_enum, requires = "screenshot", hide = true)]
     preview_history: Option<HistoryPreview>,
     /// With the demo backend: a second account with chats of its own, to see the account
@@ -497,7 +497,7 @@ fn pump_events(mut events: mpsc::Receiver<Event>, deliver: impl Fn(Vec<Event>)) 
 }
 
 /// Loads `Main.qml`: from disk when `LUNFA_QML_DIR` is set (edit QML without rebuilding,
-/// `make run-dev`), otherwise from the copy embedded in the binary.
+/// `cargo lunfa-dev`), otherwise from the copy embedded in the binary.
 fn load_main_qml(app: &mut QApp) -> Result<()> {
     if let Some(dir) = std::env::var_os("LUNFA_QML_DIR") {
         let main = absolute(Path::new(&dir))?.join("Lunfa").join("Main.qml");

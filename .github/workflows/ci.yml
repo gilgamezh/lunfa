@@ -1,5 +1,5 @@
-# CI for Lunfa. Every job maps to a `make` target, so an agent or a person can run the same
-# check locally. Actions are pinned by commit SHA (tag in the comment).
+# CI for Lunfa. Every step is a cargo alias or `cargo xtask` task (`cargo xtask` lists them),
+# so an agent or a person can run the same check locally; `cargo ci` runs the checks job. Actions are pinned by commit SHA (tag in the comment).
 #
 # Cost rules (07/12/2026):
 # - Pushes to main and pull requests run CI; a pushed branch without a PR doesn't (use
@@ -124,12 +124,12 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest,protoc
-      - run: make fmt-check
-      - run: make lint
-      - run: make test
-      - run: make doc
-      - run: make layers
-      - run: make docs-check
+      - run: cargo fmt --all --check
+      - run: cargo lint
+      - run: cargo xtask test
+      - run: cargo xtask doc
+      - run: cargo xtask layers
+      - run: cargo xtask docs --check
       # The Linux app run lives here: this job already has Qt and the test build, so a
       # separate Linux app job would only build the same crates again.
       - name: Point the dynamic linker at this Qt
@@ -155,7 +155,7 @@ jobs:
           command -v gnome-keyring-daemon dbus-run-session
       - name: Keyring test matrix
         if: ${{ !cancelled() && steps.keyring-deps.outcome == 'success' }}
-        run: make keyring-matrix
+        run: cargo xtask keyring-matrix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -206,7 +206,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: make msrv
+      # What `cargo xtask msrv` runs, called directly: the task would first build xtask, and
+      # lunfa-core with it, on the pinned toolchain, only to check them again on 1.95.0.
+      - run: cargo +1.95.0 check --locked --package lunfa-core --package lunfa-cli
 
   qt:
     name: app (${{ matrix.os }})

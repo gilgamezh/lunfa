@@ -16,10 +16,10 @@ ApplicationWindow {
     required property int screenshotDelay
     // `lunfa --screenshot-failed-send <text>`: send it first (the send must fail), then
     // check that the error shows and covers no message, at the smallest and a large window
-    // size (make smoke, #60).
+    // size (cargo smoke, #60).
     required property string screenshotFailedSend
     // `lunfa --screenshot-open-picture <message>/<attachment>`: open that picture in the
-    // viewer first, and fail unless the whole picture shows (make smoke, #33).
+    // viewer first, and fail unless the whole picture shows (cargo smoke, #33).
     required property string screenshotOpenPicture
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme

@@ -1,4 +1,4 @@
-# cargo-deny policy (research/rust-best-practices.md §10). Run: make deny.
+# cargo-deny policy (research/rust-best-practices.md §10). Run: cargo deny check.
 
 [graph]
 all-features = true

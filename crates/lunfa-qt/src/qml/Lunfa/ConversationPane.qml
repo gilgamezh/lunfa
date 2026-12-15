@@ -107,7 +107,7 @@ Rectangle {
     readonly property bool errorShown: errorBar.shown
 
     // The error bar and the newest messages share no pixels. Main.qml checks this in
-    // screenshot runs (make smoke), at the smallest and a large window size.
+    // screenshot runs (cargo smoke), at the smallest and a large window size.
     function errorBarOverlapsMessages() {
         if (!errorBar.visible || errorBar.height <= 0)
             return false

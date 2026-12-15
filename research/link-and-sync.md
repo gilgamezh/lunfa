@@ -234,7 +234,7 @@ Linking to production is refused until the keyring lands (M1), so this runs on s
 It needs a primary device registered on Signal's **staging** servers (a staging build
 of Signal Android or iOS), with some chats on it. Use a scratch data directory.
 
-1. Build: `git switch core/c4-link-sync && make build`.
+1. Build: `git switch core/c4-link-sync && cargo build`.
 2. Link and ask for history:
 
    ```bash

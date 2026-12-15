@@ -31,10 +31,11 @@
 //! bytes without copying them.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
+use aes::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
 use hkdf::Hkdf;
-use presage::libsignal_service::attachment_cipher::{AttachmentCipherError, decrypt_in_place};
+use hmac::{KeyInit as _, Mac as _};
 use presage::libsignal_service::libsignal_account_keys::BackupKey;
 use presage::libsignal_service::protocol::Aci;
 use prost::Message as _;
@@ -60,6 +61,19 @@ pub(crate) const MAX_ARCHIVE_BYTES: u64 = 2 << 30;
 const MAX_PLAIN_BYTES: u64 = 16 << 30;
 /// The largest single frame accepted. Real frames are a few KiB at most.
 const MAX_FRAME_BYTES: u64 = 16 << 20;
+/// Bytes read at a time while authenticating and decrypting (a multiple of the AES block).
+const CHUNK_BYTES: usize = 64 * 1024;
+/// The AES block size.
+const BLOCK_BYTES: usize = 16;
+/// The same sizes as file offsets.
+const IV_LEN: u64 = 16;
+const HMAC_LEN: u64 = 32;
+const BLOCK_LEN: u64 = 16;
+/// The most bytes the unencrypted header can take: the magic, a varint, the metadata.
+const HEADER_MAX: u64 = 8 + 10 + MAX_METADATA_BYTES;
+
+type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
+type HmacSha256 = hmac::Hmac<Sha256>;
 
 /// Why an archive could not be read. Never carries archive content.
 #[derive(Debug, thiserror::Error)]
@@ -126,7 +140,9 @@ impl ArchiveKeys {
         Self { hmac, aes }
     }
 
-    /// `aes || hmac`, the layout libsignal-service's attachment cipher takes.
+    /// `aes || hmac`, the layout libsignal-service's attachment cipher takes: the tests
+    /// encrypt with it, so decrypting is checked against another implementation.
+    #[cfg(test)]
     fn cipher_key(&self) -> Zeroizing<[u8; 64]> {
         let mut key = Zeroizing::new([0_u8; 64]);
         let (aes, hmac) = key.split_at_mut(32);
@@ -182,28 +198,165 @@ impl ArchiveSummary {
 #[cfg(test)]
 pub(crate) fn read(encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<ArchiveSummary, ArchiveError> {
     let encrypted_bytes = u64::try_from(encrypted.len()).map_err(|_| ArchiveError::TooLarge)?;
-    let compressed = decrypt(encrypted, keys)?;
-    let mut summary = summarize(&compressed)?;
+    let compressed = decrypt(io::Cursor::new(encrypted), keys)?;
+    let mut summary = summarize(compressed)?;
     summary.encrypted_bytes = encrypted_bytes;
     Ok(summary)
 }
 
-/// Strips the optional header, checks the HMAC and decrypts. Returns the gzip stream.
-pub(crate) fn decrypt(mut encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<Vec<u8>, ArchiveError> {
-    if u64::try_from(encrypted.len()).map_or(true, |len| len > MAX_ARCHIVE_BYTES) {
+/// Authenticates an archive and returns its gzip stream, decrypted as it is read.
+///
+/// Two passes over `source`, so the archive is never held whole: the first checks the
+/// HMAC over the whole file, and only then does the second decrypt, so nothing
+/// unauthenticated comes out. `source` must not change between them (the transfer's
+/// own file in the account directory, or bytes in memory).
+pub(crate) fn decrypt<R: Read + Seek>(
+    mut source: R,
+    keys: &ArchiveKeys,
+) -> Result<impl Read + use<R>, ArchiveError> {
+    let io_failed = |err: io::Error| ArchiveError::Decompress(err);
+    let total = source.seek(SeekFrom::End(0)).map_err(io_failed)?;
+    if total > MAX_ARCHIVE_BYTES {
         return Err(ArchiveError::TooLarge);
     }
-    let header = header_len(&encrypted)?;
-    encrypted.drain(..header);
+    source.seek(SeekFrom::Start(0)).map_err(io_failed)?;
+    let mut head = Vec::new();
+    (&mut source)
+        .take(HEADER_MAX)
+        .read_to_end(&mut head)
+        .map_err(io_failed)?;
+    let header = u64::try_from(header_len(&head)?).map_err(|_| ArchiveError::Header)?;
+    let body = total.saturating_sub(header);
     // The IV, at least one AES block, and the HMAC.
-    if encrypted.len() < IV_BYTES + 16 + HMAC_BYTES {
+    if body < IV_LEN + BLOCK_LEN + HMAC_LEN {
         return Err(ArchiveError::Authentication);
     }
-    decrypt_in_place(*keys.cipher_key(), &mut encrypted).map_err(|err| match err {
-        AttachmentCipherError::MacError => ArchiveError::Authentication,
-        AttachmentCipherError::PaddingError => ArchiveError::Decrypt,
-    })?;
-    Ok(encrypted)
+    let ciphertext = body - IV_LEN - HMAC_LEN;
+
+    // Pass 1: the HMAC over the IV and the ciphertext.
+    source.seek(SeekFrom::Start(header)).map_err(io_failed)?;
+    let mut mac = HmacSha256::new_from_slice(keys.hmac.as_slice())
+        .map_err(|_| ArchiveError::Authentication)?;
+    let mut covered = (&mut source).take(body - HMAC_LEN);
+    let mut chunk = vec![0_u8; CHUNK_BYTES];
+    loop {
+        let n = covered.read(&mut chunk).map_err(io_failed)?;
+        if n == 0 {
+            break;
+        }
+        mac.update(chunk.get(..n).unwrap_or_default());
+    }
+    if covered.limit() != 0 {
+        return Err(ArchiveError::Authentication);
+    }
+    let mut theirs = [0_u8; HMAC_BYTES];
+    source.read_exact(&mut theirs).map_err(io_failed)?;
+    mac.verify_slice(&theirs)
+        .map_err(|_| ArchiveError::Authentication)?;
+    if !ciphertext.is_multiple_of(BLOCK_LEN) {
+        return Err(ArchiveError::Decrypt);
+    }
+
+    // Pass 2: decrypt.
+    source.seek(SeekFrom::Start(header)).map_err(io_failed)?;
+    let mut iv = [0_u8; IV_BYTES];
+    source.read_exact(&mut iv).map_err(io_failed)?;
+    let cipher = Aes256CbcDec::new_from_slices(keys.aes.as_slice(), &iv)
+        .map_err(|_| ArchiveError::Decrypt)?;
+    Ok(CbcReader {
+        inner: source.take(ciphertext),
+        cipher,
+        out: Zeroizing::new(Vec::with_capacity(CHUNK_BYTES)),
+        pos: 0,
+        held: None,
+        done: false,
+    })
+}
+
+/// AES-256-CBC with PKCS#7 padding, decrypted as it is read. Holds back the last block
+/// it decrypted until it knows whether it is the final one, which carries the padding.
+struct CbcReader<R> {
+    inner: io::Take<R>,
+    cipher: Aes256CbcDec,
+    /// Plain bytes ready to hand out, from `pos`.
+    out: Zeroizing<Vec<u8>>,
+    pos: usize,
+    held: Option<Zeroizing<[u8; BLOCK_BYTES]>>,
+    done: bool,
+}
+
+impl<R: Read> CbcReader<R> {
+    /// Decrypts the next chunk into `out`.
+    fn refill(&mut self) -> io::Result<()> {
+        let mut chunk = Zeroizing::new(vec![0_u8; CHUNK_BYTES]);
+        let mut filled = 0;
+        while filled < CHUNK_BYTES {
+            let n = self
+                .inner
+                .read(chunk.get_mut(filled..).unwrap_or_default())?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        self.out.clear();
+        self.pos = 0;
+        if filled == 0 {
+            // The end: the held block is the last one, and carries the padding.
+            let last = self
+                .held
+                .take()
+                .ok_or_else(|| io::Error::other("the archive has no ciphertext"))?;
+            let bad_padding = || io::Error::other("the archive's padding is invalid");
+            let pad = last.last().copied().ok_or_else(bad_padding)?;
+            let keep = BLOCK_BYTES
+                .checked_sub(usize::from(pad))
+                .filter(|_| pad > 0)
+                .ok_or_else(bad_padding)?;
+            let (plain, padding) = last.split_at(keep);
+            if padding.iter().any(|b| *b != pad) {
+                return Err(bad_padding());
+            }
+            self.out.extend_from_slice(plain);
+            self.done = true;
+            return Ok(());
+        }
+        if filled % BLOCK_BYTES != 0 {
+            return Err(io::Error::other("the archive's ciphertext is cut short"));
+        }
+        if let Some(held) = self.held.take() {
+            self.out.extend_from_slice(held.as_slice());
+        }
+        let blocks = chunk.get_mut(..filled).unwrap_or_default();
+        // `filled` is a whole number of blocks (checked above).
+        for block in blocks.as_chunks_mut::<BLOCK_BYTES>().0 {
+            self.cipher.decrypt_block(block.into());
+        }
+        let (rest, last) = blocks.split_at(filled - BLOCK_BYTES);
+        self.out.extend_from_slice(rest);
+        let mut held = Zeroizing::new([0_u8; BLOCK_BYTES]);
+        held.copy_from_slice(last);
+        self.held = Some(held);
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for CbcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.out.len() {
+            if self.done {
+                return Ok(0);
+            }
+            self.refill()?;
+        }
+        let ready = self.out.get(self.pos..).unwrap_or_default();
+        let n = ready.len().min(buf.len());
+        buf.get_mut(..n)
+            .unwrap_or_default()
+            .copy_from_slice(ready.get(..n).unwrap_or_default());
+        self.pos += n;
+        Ok(n)
+    }
 }
 
 /// How many bytes the unencrypted header takes: 0 if there is none. The metadata in it
@@ -230,7 +383,7 @@ fn header_len(bytes: &[u8]) -> Result<usize, ArchiveError> {
 }
 
 /// Decompresses a decrypted archive and counts its frames.
-pub(crate) fn summarize(compressed: &[u8]) -> Result<ArchiveSummary, ArchiveError> {
+pub(crate) fn summarize(compressed: impl Read) -> Result<ArchiveSummary, ArchiveError> {
     let mut frames = FrameReader::new(compressed)?;
     let mut counter = Counter::default();
     while let Some(frame) = frames.next_frame()? {
@@ -248,15 +401,15 @@ pub(crate) fn summarize(compressed: &[u8]) -> Result<ArchiveSummary, ArchiveErro
 ///
 /// Reads one gzip member and stops: phones pad the compressed stream with zeros before
 /// encrypting it (libsignal's `src/padding.rs`), and those must be ignored.
-pub(crate) struct FrameReader<'a> {
-    reader: BufReader<Limited<flate2::read::GzDecoder<&'a [u8]>>>,
+pub(crate) struct FrameReader<R> {
+    reader: BufReader<Limited<flate2::read::GzDecoder<R>>>,
     /// The `Backups.proto` version the phone wrote (from `BackupInfo`).
     pub(crate) version: u64,
 }
 
-impl<'a> FrameReader<'a> {
+impl<R: Read> FrameReader<R> {
     /// Reads the `BackupInfo` frame and stops before the first `Frame`.
-    pub(crate) fn new(compressed: &'a [u8]) -> Result<Self, ArchiveError> {
+    pub(crate) fn new(compressed: R) -> Result<Self, ArchiveError> {
         let gunzip = flate2::read::GzDecoder::new(compressed);
         let mut reader = BufReader::new(Limited {
             inner: gunzip,
@@ -920,6 +1073,56 @@ mod tests {
     }
 
     #[test]
+    fn streaming_decryption_matches_the_plaintext_at_every_chunk_edge() {
+        let keys = sample_keys();
+        // Around one and two chunks, and the full padding block a multiple of 16 needs.
+        for len in [
+            1,
+            15,
+            16,
+            17,
+            CHUNK_BYTES - 16,
+            CHUNK_BYTES - 1,
+            CHUNK_BYTES,
+            CHUNK_BYTES + 1,
+            2 * CHUNK_BYTES + 5,
+        ] {
+            let plain: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let archive = encrypt(plain.clone(), &keys);
+            let mut out = Vec::new();
+            decrypt(io::Cursor::new(archive), &keys)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, plain, "length {len}");
+        }
+    }
+
+    #[test]
+    fn an_archive_is_read_from_a_file_and_a_damaged_file_fails_authentication() {
+        let keys = sample_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.enc");
+        let mut archive = encrypt(gzip(&sample_frames(), 0), &keys);
+        std::fs::write(&path, &archive).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let summary = summarize(decrypt(file, &keys).unwrap()).unwrap();
+        assert_eq!(summary.items, 7);
+
+        // The last ciphertext byte, which only the HMAC pass sees before decrypting.
+        let last = archive.len() - HMAC_BYTES - 1;
+        if let Some(byte) = archive.get_mut(last) {
+            *byte ^= 1;
+        }
+        std::fs::write(&path, &archive).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            decrypt(file, &keys).err(),
+            Some(ArchiveError::Authentication)
+        ));
+    }
+
+    #[test]
     fn zero_padding_after_the_gzip_stream_is_ignored() {
         let keys = sample_keys();
         let plain = sample_frames();
@@ -933,14 +1136,14 @@ mod tests {
     fn a_cut_frame_stream_is_malformed_not_a_panic() {
         let plain = sample_frames();
         for cut in [1, 2, 10, plain.len() / 2, plain.len() - 1] {
-            let result = summarize(&gzip(plain.get(..cut).unwrap(), 0));
+            let result = summarize(&*gzip(plain.get(..cut).unwrap(), 0));
             assert!(
                 matches!(result, Err(ArchiveError::Frames(_))),
                 "cut at {cut}: {result:?}"
             );
         }
         assert!(matches!(
-            summarize(&gzip(&[], 0)),
+            summarize(&*gzip(&[], 0)),
             Err(ArchiveError::Frames("no BackupInfo"))
         ));
     }
@@ -948,7 +1151,7 @@ mod tests {
     #[test]
     fn not_gzip_is_a_decompression_error() {
         assert!(matches!(
-            summarize(b"plainly not gzip at all"),
+            summarize(&b"plainly not gzip at all"[..]),
             Err(ArchiveError::Decompress(_))
         ));
     }
@@ -958,12 +1161,12 @@ mod tests {
         let mut plain = Vec::new();
         prost::encoding::encode_varint(MAX_FRAME_BYTES + 1, &mut plain);
         assert!(matches!(
-            summarize(&gzip(&plain, 0)),
+            summarize(&*gzip(&plain, 0)),
             Err(ArchiveError::Frames("a frame is too large"))
         ));
         let endless = [0xff_u8; 11];
         assert!(matches!(
-            summarize(&gzip(&endless, 0)),
+            summarize(&*gzip(&endless, 0)),
             Err(ArchiveError::Frames(_))
         ));
     }

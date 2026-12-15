@@ -279,7 +279,7 @@ fn chat_of(chats: &[ChatSummary], title: &str) -> ChatSummary {
 async fn an_archive_becomes_chats_and_messages() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let report = import(&sample(), me(), &db).await.unwrap();
+    let report = import(&*sample(), me(), &db).await.unwrap();
 
     assert_eq!(report.chats, 3);
     assert_eq!(report.messages_inserted, 7);
@@ -356,7 +356,7 @@ async fn an_archive_becomes_chats_and_messages() {
 async fn groups_attachments_and_nameless_contacts() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    import(&sample(), me(), &db).await.unwrap();
+    import(&*sample(), me(), &db).await.unwrap();
     let chats = db.chats().await.unwrap();
     let asado = chat_of(&chats, "Asado");
     assert_eq!(asado.kind, ChatKind::Group);
@@ -412,14 +412,14 @@ async fn groups_attachments_and_nameless_contacts() {
 async fn importing_twice_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    import(&sample(), me(), &db).await.unwrap();
+    import(&*sample(), me(), &db).await.unwrap();
     let chats = db.chats().await.unwrap();
     let mut pages = Vec::new();
     for c in &chats {
         pages.push(db.messages(&c.id, None, 50).await.unwrap());
     }
 
-    let again = import(&sample(), me(), &db).await.unwrap();
+    let again = import(&*sample(), me(), &db).await.unwrap();
     assert_eq!(again.messages_inserted, 0);
     assert_eq!(again.messages_merged, 7);
     assert_eq!(again.reactions, 0);
@@ -460,7 +460,7 @@ async fn a_message_seen_live_first_merges_with_its_import() {
     .await
     .unwrap();
 
-    let report = import(&sample(), me(), &db).await.unwrap();
+    let report = import(&*sample(), me(), &db).await.unwrap();
     assert_eq!((report.messages_inserted, report.messages_merged), (6, 1));
     let page = db.messages(&ana_chat, None, 10).await.unwrap();
     assert_eq!(page.messages.len(), 4);
@@ -479,7 +479,7 @@ async fn a_broken_frame_stream_is_an_error_and_keeps_what_was_saved() {
     // A frame that claims more bytes than follow.
     prost::encoding::encode_varint(50, &mut f);
     f.extend_from_slice(&[0; 10]);
-    let err = import(&archive(&f), me(), &db).await.unwrap_err();
+    let err = import(&*archive(&f), me(), &db).await.unwrap_err();
     assert!(matches!(err, ImportError::Archive(_)), "{err:?}");
     assert_eq!(db.chats().await.unwrap().len(), 1);
     db.close().await;
@@ -609,7 +609,7 @@ async fn replies_keep_their_quote_and_mentions() {
 
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let report = import(&archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db).await.unwrap();
     assert_eq!(report.messages_inserted, 4);
     let chats = db.chats().await.unwrap();
     let asado = chat_of(&chats, "Asado");
@@ -655,7 +655,7 @@ async fn a_history_bigger_than_one_batch_arrives_whole() {
     for sent in 1..=total {
         Item::incoming(10, 2, sent * 10, standard("hola", &[], &[])).write(&mut f);
     }
-    let report = import(&archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db).await.unwrap();
     assert_eq!(report.messages_inserted, total);
     let chats = db.chats().await.unwrap();
     assert_eq!(chats.len(), 1);

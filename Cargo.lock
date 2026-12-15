@@ -2663,9 +2663,12 @@ dependencies = [
 name = "lunfa-presage"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "cbc",
  "flate2",
  "futures",
  "hkdf",
+ "hmac",
  "libsqlite3-sys",
  "lunfa-core",
  "presage",

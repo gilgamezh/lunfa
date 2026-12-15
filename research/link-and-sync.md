@@ -187,9 +187,11 @@ input key, which is all the key's origin changes.
   history into Lunfa later (M1) means unlinking and linking again.
 - **Nothing is stored.** The archive is read in memory and dropped. Nothing decrypted
   touches the disk.
-- **Memory.** The encrypted archive is held whole (up to 2 GiB); decompression is
-  streamed. Desktop streams both, by downloading to a file first. Fine for a spike;
-  M1 should stream to an encrypted file so a crash can resume the import.
+- **Memory.** The download is still held whole (up to 2 GiB) until it is saved as
+  the kept file. From then on (15/12/2026) the archive is read from that file in two
+  streamed passes: the HMAC over the whole file first, then decryption, decompression
+  and frames, so nothing unauthenticated is used and the archive is never in memory
+  whole. Streaming the download itself to the file is still to do.
 - **Receiving runs alongside.** After linking, the core starts receiving while the
   transfer waits. Desktop doesn't connect until the import is done (it even removes the
   device password during the import, so a failed import means relinking). M1 must

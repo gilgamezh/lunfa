@@ -25,6 +25,7 @@
 //! numbers or keys.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::AsyncReadExt as _;
@@ -306,7 +307,7 @@ impl Pending {
             Ok(())
         };
         let outcome = match stopped {
-            Ok(()) => self.steps(&mut keeper, progress, &mut last).await,
+            Ok(()) => Box::pin(self.steps(&mut keeper, progress, &mut last)).await,
             Err(stop) => Err(stop),
         };
         let retry = matches!(&outcome, Err(Stop { retry: true, .. }));
@@ -389,7 +390,7 @@ impl Pending {
             },
         )
         .await;
-        let encrypted = match (cdn, cdn_key) {
+        let source = match (cdn, cdn_key) {
             (Some(cdn), Some(cdn_key)) => {
                 tracing::info!(cdn, "downloading the history archive");
                 let encrypted =
@@ -398,19 +399,24 @@ impl Pending {
                         .map_err(|_| {
                             BackendError::new("downloading the history archive took too long")
                         })??;
-                keeper.keep_archive(&encrypted).await;
-                encrypted
+                // Kept on disk, it's read from there, a piece at a time, and the copy in
+                // memory goes now.
+                if keeper.keep_archive(&encrypted).await {
+                    Source::File(keeper.archive_path.clone())
+                } else {
+                    Source::Memory(Arc::new(encrypted))
+                }
             }
             _ => {
                 tracing::info!("reading the history archive kept by an earlier run");
-                tokio::fs::read(&keeper.archive_path).await.map_err(|err| {
-                    BackendError::new(format!("could not read the kept history archive: {err}"))
-                })?
+                Source::File(keeper.archive_path.clone())
             }
         };
-        let keys = ArchiveKeys::derive(&key, &aci, None);
+        let keys = Arc::new(ArchiveKeys::derive(&key, &aci, None));
         drop(key);
-        let encrypted_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+        let encrypted_bytes = source.len().await.map_err(|err| {
+            BackendError::new(format!("could not read the kept history archive: {err}"))
+        })?;
         step(
             last,
             HistoryImport::Downloading {
@@ -420,10 +426,9 @@ impl Pending {
         )
         .await;
         // Decrypting and counting a big archive is CPU work: keep it off the core.
-        let (compressed, mut summary) = tokio::task::spawn_blocking(move || {
-            let compressed = archive::decrypt(encrypted, &keys)?;
-            let summary = archive::summarize(&compressed)?;
-            Ok::<_, ArchiveError>((compressed, summary))
+        let (summary_source, summary_keys) = (source.clone(), Arc::clone(&keys));
+        let mut summary = tokio::task::spawn_blocking(move || {
+            archive::summarize(archive::decrypt(summary_source.open()?, &summary_keys)?)
         })
         .await
         .map_err(|_| BackendError::new("reading the history archive stopped unexpectedly"))?
@@ -452,8 +457,15 @@ impl Pending {
             return Ok(HistoryTransfer::Read(summary));
         };
         step(last, HistoryImport::Importing { messages: 0 }).await;
-        // Decompresses again as it imports: the plain archive is never held whole.
-        let report = import::import(&compressed, aci, &db)
+        // Decrypts and decompresses again as it imports: the plain archive is never held
+        // whole, and a kept archive isn't read whole either.
+        let compressed = source
+            .open()
+            .and_then(|opened| archive::decrypt(opened, &keys))
+            .map_err(|err| {
+                BackendError::new(format!("could not read the history archive: {err}"))
+            })?;
+        let report = import::import(compressed, aci, &db)
             .await
             .map_err(|err| BackendError::new(format!("could not import the history: {err}")))?;
         tracing::info!(
@@ -463,6 +475,69 @@ impl Pending {
             "imported the history archive"
         );
         Ok(HistoryTransfer::Imported(summary, report))
+    }
+}
+
+/// Where the encrypted archive is read from: the kept file, or memory when it couldn't be
+/// kept (the app database isn't open, say).
+#[derive(Clone)]
+enum Source {
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+impl Source {
+    /// Its size in bytes.
+    async fn len(&self) -> std::io::Result<u64> {
+        match self {
+            Self::File(path) => Ok(tokio::fs::metadata(path).await?.len()),
+            Self::Memory(bytes) => Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    /// A reader from its start.
+    fn open(&self) -> Result<SourceReader, ArchiveError> {
+        Ok(match self {
+            Self::File(path) => {
+                SourceReader::File(std::fs::File::open(path).map_err(ArchiveError::Decompress)?)
+            }
+            Self::Memory(bytes) => {
+                SourceReader::Memory(std::io::Cursor::new(Shared(Arc::clone(bytes))))
+            }
+        })
+    }
+}
+
+/// Bytes in memory that readers share.
+struct Shared(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// A [`Source`] being read.
+enum SourceReader {
+    File(std::fs::File),
+    Memory(std::io::Cursor<Shared>),
+}
+
+impl std::io::Read for SourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl std::io::Seek for SourceReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(pos),
+            Self::Memory(cursor) => cursor.seek(pos),
+        }
     }
 }
 
@@ -504,10 +579,11 @@ impl Keeper {
         }
     }
 
-    /// Saves the encrypted archive next to the database, then notes it there.
-    async fn keep_archive(&mut self, encrypted: &[u8]) {
+    /// Saves the encrypted archive next to the database, then notes it there. Returns
+    /// whether the file is there.
+    async fn keep_archive(&mut self, encrypted: &[u8]) -> bool {
         let Some(db) = self.db().await else {
-            return;
+            return false;
         };
         let partial = self.archive_path.with_extension("partial");
         let saved = async {
@@ -517,11 +593,12 @@ impl Keeper {
         if let Err(err) = saved.await {
             tracing::warn!(error = %err, "could not keep the history archive");
             let _ = tokio::fs::remove_file(&partial).await;
-            return;
+            return false;
         }
         if let Err(err) = db.set_history_downloaded().await {
             tracing::warn!(error = %err, "could not note the kept history archive");
         }
+        true
     }
 
     /// Counts a resumed run; a transfer past [`MAX_ATTEMPTS`] stops for good.

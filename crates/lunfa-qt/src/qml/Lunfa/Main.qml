@@ -118,6 +118,8 @@ ApplicationWindow {
             historyText: window.hub.historyText
             historyProgress: window.hub.historyProgress
             onHistoryDismissed: window.hub.dismissHistory()
+            connectionDetail: window.hub.startupErrors.length > 0 ? window.hub.startupErrors[0] : ""
+            onRetryRequested: window.hub.retryStartup()
             onChatActivated: (chatId) => window.hub.openChat(chatId)
             filterText: window.hub.chatFilter
             onFilterEdited: (text) => window.hub.setChatFilter(text)
@@ -187,7 +189,10 @@ ApplicationWindow {
             errors: window.hub.startupErrors
             failed: window.hub.startupFailed
             errorStep: window.hub.startupErrorStep
+            log: window.hub.startupLog
             onContinueRequested: window.hub.continueStartup()
+            onRetryRequested: window.hub.retryStartup()
+            onLogRequested: window.hub.showLog()
         }
     }
 

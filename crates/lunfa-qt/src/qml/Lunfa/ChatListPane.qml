@@ -19,8 +19,11 @@ Rectangle {
     property real historyProgress: -1
     signal historyDismissed()
 
-    // "", "offline", "connecting" or "catching_up" (hub.rs, connection).
+    // "", "offline", "connecting", "catching_up" or "failed" (hub.rs, connection).
     property string connection: ""
+    // Why the connection line says "failed".
+    property string connectionDetail: ""
+    signal retryRequested()
     // Shown only once it has lasted a moment, so a quick connect stays calm (SPEC.md,
     // The Telegram feel).
     property string shownConnection: ""
@@ -28,7 +31,7 @@ Rectangle {
         if (pane.connection.length === 0) {
             connectionDelay.stop()
             pane.shownConnection = ""
-        } else if (pane.shownConnection.length > 0) {
+        } else if (pane.shownConnection.length > 0 || pane.connection === "failed") {
             pane.shownConnection = pane.connection
         } else {
             connectionDelay.restart()
@@ -81,7 +84,7 @@ Rectangle {
 
             BusyIndicator {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: pane.shownConnection.length > 0
+                visible: pane.shownConnection.length > 0 && pane.shownConnection !== "failed"
                 running: visible
                 width: 18; height: 18
             }
@@ -93,11 +96,43 @@ Rectangle {
                 text: pane.shownConnection === "connecting" ? qsTr("Connecting…")
                     : pane.shownConnection === "catching_up" ? qsTr("Updating…")
                     : pane.shownConnection === "offline" ? qsTr("Waiting for network…")
+                    : pane.shownConnection === "failed" ? qsTr("Not connected")
                     : "Lunfa"
-                color: pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
-                font.pixelSize: pane.shownConnection.length > 0 ? 15 : 18
+                color: pane.shownConnection === "failed" ? Theme.danger
+                    : pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
+                font.pixelSize: pane.shownConnection.length > 0 ? 14 : 18
                 font.weight: Font.DemiBold
                 Accessible.role: Accessible.StaticText
+
+                // Why it isn't connected, in the core's words.
+                HoverHandler { id: connectionHover }
+                ToolTip.visible: connectionHover.hovered && pane.connectionDetail.length > 0
+                    && pane.shownConnection === "failed"
+                ToolTip.delay: 400
+                ToolTip.text: pane.connectionDetail
+            }
+
+            // Startup stopped after the chats showed (connecting failed): try again. A
+            // link, not a button, so the header keeps room for the badges.
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: pane.shownConnection === "failed"
+                text: qsTr("Retry")
+                color: Theme.accent
+                font.pixelSize: Theme.fontBody
+                font.underline: retryArea.containsMouse
+                Accessible.role: Accessible.Button
+                Accessible.name: text
+                Accessible.onPressAction: pane.retryRequested()
+
+                MouseArea {
+                    id: retryArea
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: pane.retryRequested()
+                }
             }
 
             // Staging is Signal's test environment: say so loudly, so a test account is

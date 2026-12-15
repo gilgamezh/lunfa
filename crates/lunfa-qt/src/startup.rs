@@ -13,9 +13,9 @@
 //!   core reports the account's `connection_state` (#63), the hub follows that instead,
 //!   so a reconnect after startup shows too.
 //!
-//! Times are measured here, on the Qt thread, from when each state arrived.
-// TODO(#29 slice 2): use the core's `elapsed_ms` and failure reasons, and offer Retry, Use
-// passphrase and Show log once the core has those commands.
+//! Each step's time starts from the core's `elapsed_ms` and counts on here, on the Qt
+//! thread. A failed step stops startup until Retry (`retry_startup`).
+// TODO(#28): Use passphrase, once the passphrase fallback exists.
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,8 @@ pub(crate) mod connection {
     pub(crate) const OFFLINE: &str = "offline";
     pub(crate) const CONNECTING: &str = "connecting";
     pub(crate) const CATCHING_UP: &str = "catching_up";
+    /// A step after the chats failed: startup waits for Retry.
+    pub(crate) const FAILED: &str = "failed";
 }
 
 /// Startup as the window sees it.
@@ -271,16 +273,20 @@ impl StartupView {
         self.step == READY
     }
 
-    /// Whether the startup screen covers the window: nothing to show yet, a step failed,
-    /// or startup is over and something failed that the person hasn't seen.
+    /// Whether the startup screen covers the window: nothing to show yet (a step before
+    /// the chats failed included), or startup is over and something failed that the
+    /// person hasn't seen. A failure once chats show doesn't hide them: the connection
+    /// line says so, with Retry.
     pub(crate) fn blocking(&self) -> bool {
         self.step < step_index(StartupState::ShowCachedUi)
-            || self.failed
             || (self.ready() && self.has_errors() && !self.dismissed)
     }
 
     /// The connection line, once chats are on screen.
     pub(crate) fn connection(&self) -> &'static str {
+        if self.failed && self.step >= step_index(StartupState::ShowCachedUi) {
+            return connection::FAILED;
+        }
         match self.step {
             s if s == step_index(StartupState::Connect) => connection::CONNECTING,
             s if s == step_index(StartupState::DrainQueue) => connection::CATCHING_UP,
@@ -400,7 +406,8 @@ mod tests {
             at(t, 4100)
         ));
         assert!(view.failed());
-        assert!(view.blocking(), "a failed step covers the window");
+        assert!(!view.blocking(), "the chats stay on screen");
+        assert_eq!(view.connection(), connection::FAILED);
         assert_eq!(view.errors(), ["no network"]);
         assert_eq!(view.step_ms()[3], 4000);
         assert!(!view.tick(at(t, 9000)), "a failed step's time stops");
@@ -411,6 +418,15 @@ mod tests {
         assert!(view.errors().is_empty());
         assert!(view.tick(at(t, 9250)));
         assert_eq!(view.step_ms()[3], 250);
+    }
+
+    #[test]
+    fn a_step_before_the_chats_that_fails_covers_the_window() {
+        let t = Instant::now();
+        let mut view = StartupView::default();
+        view.enter(StartupState::Keyring, 60_000, Some("timeout".into()), t);
+        assert!(view.blocking());
+        assert_eq!(view.connection(), connection::NONE);
     }
 
     #[test]

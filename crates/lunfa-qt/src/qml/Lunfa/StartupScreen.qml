@@ -22,8 +22,12 @@ Rectangle {
     property int errorStep: -1
     // Startup is over (ready).
     readonly property bool done: screen.step >= 5
+    // This run's newest log lines, once Show log asked for them.
+    property string log: ""
 
     signal continueRequested()
+    signal retryRequested()
+    signal logRequested()
 
     color: Theme.backdrop
 
@@ -191,21 +195,50 @@ Rectangle {
                 }
             }
 
-            Text {
+            // Show log: this run's lines, selectable, so they can be copied into an issue.
+            // They hold no message text, numbers or keys (lunfa_core::logging).
+            ScrollView {
+                id: logView
+                property bool open: false
                 width: parent.width
-                visible: screen.failed
-                wrapMode: Text.Wrap
-                color: Theme.secondary
-                font.pixelSize: Theme.fontSmall
-                text: qsTr("Quit and start Lunfa again to try again.")
+                height: 180
+                visible: open && screen.log.length > 0
+                clip: true
+
+                TextArea {
+                    text: screen.log
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.WrapAnywhere
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    color: Theme.text
+                    background: Rectangle { color: Theme.field; radius: 6 }
+                }
             }
 
             Row {
                 anchors.right: parent.right
                 spacing: 8
-                visible: screen.done && !screen.failed && screen.errors.length > 0
+                visible: screen.failed || screen.errors.length > 0
 
                 Button {
+                    text: logView.open ? qsTr("Hide log") : qsTr("Show log")
+                    flat: true
+                    onClicked: {
+                        logView.open = !logView.open
+                        if (logView.open)
+                            screen.logRequested()
+                    }
+                }
+                Button {
+                    visible: screen.failed
+                    text: qsTr("Retry")
+                    highlighted: true
+                    onClicked: screen.retryRequested()
+                }
+                Button {
+                    visible: screen.done && !screen.failed
                     text: qsTr("Continue without it")
                     highlighted: true
                     onClicked: screen.continueRequested()

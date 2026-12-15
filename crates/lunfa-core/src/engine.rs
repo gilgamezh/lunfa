@@ -1,12 +1,16 @@
-//! The core thread: owns the backend, runs commands one at a time, sends events.
+//! The core thread: owns the backend, runs commands one at a time (attachment loads beside
+//! them), sends events.
 //!
 //! Shape from `research/rust-best-practices.md` §4 and `research/qt-bridges-best-practices.md`
 //! §5: one dedicated thread with a `current_thread` runtime and a `LocalSet` (presage is
 //! `!Send`), bounded channels both ways, and a cancellation token for shutdown.
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -797,12 +801,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
 ) {
+    // Attachment loads run beside the other commands, a few at a time: a download (400 ms
+    // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
+    let mut loading = FuturesUnordered::new();
+    let mut waiting: VecDeque<Command> = VecDeque::new();
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract). Commands come first, then updates, so
-        // the backlog is pushed before `ready`.
+        // (the last two by the Backend contract), and so is polling `loading`. Commands
+        // come first, then updates, so the backlog is pushed before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -810,6 +818,15 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 Some(command) => command,
                 None => break,
             },
+            Some(event) = loading.next(), if !loading.is_empty() => {
+                if let Some(next) = waiting.pop_front() {
+                    loading.push(Box::pin(load_attachment(backend, allow, next)));
+                }
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                continue;
+            }
             update = backend.next_update() => {
                 if !send(events, cancel, pushed(update)).await {
                     break;
@@ -826,6 +843,14 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
         };
         tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
+        if matches!(command, Command::LoadAttachment { .. }) {
+            if loading.len() < ATTACHMENTS_AT_ONCE {
+                loading.push(Box::pin(load_attachment(backend, allow, command)));
+            } else {
+                waiting.push_back(command);
+            }
+            continue;
+        }
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
             Command::UsePassphrase {
@@ -889,6 +914,18 @@ async fn run_commands<B: Backend, S: SecretStore>(
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
+}
+
+/// How many attachment loads run at once; more wait their turn, in order.
+const ATTACHMENTS_AT_ONCE: usize = 4;
+
+/// Runs one `load_attachment` command (it reports no progress).
+async fn load_attachment<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    command: Command,
+) -> Event {
+    dispatch(backend, allow, command, &mut |_| {}).await
 }
 
 impl<S: SecretStore> Startup<S> {

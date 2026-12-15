@@ -16,6 +16,8 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 # version libsignal already builds.
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
 directories.workspace = true
+# Attachment loads run beside other commands (src/engine.rs).
+futures-util.workspace = true
 # New app database keys (src/db.rs). The same getrandom oo7 uses.
 getrandom = "0.3.4"
 # SQLCipher for the app database (src/db.rs), the same build presage-store-sqlite uses:

@@ -132,9 +132,13 @@ pub(crate) async fn run(
                 }
                 saved
             }
-            // Connection state lives in the backend, and an import writes the app
-            // database itself: nothing to keep.
-            Job::Update(Update::ConnectionState { .. } | Update::HistoryImport { .. }) => Ok(()),
+            // Connection state and account names live in the backend, and an import
+            // writes the app database itself: nothing to keep.
+            Job::Update(
+                Update::ConnectionState { .. }
+                | Update::HistoryImport { .. }
+                | Update::AccountUpdated { .. },
+            ) => Ok(()),
         };
         if let Err(err) = saved {
             tracing::warn!(error = %err, "could not save an update to the app database");

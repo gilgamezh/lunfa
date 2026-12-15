@@ -1295,6 +1295,8 @@ impl UiHub {
                 }
                 self.sync_history();
             }
+            // Only the account count shows yet; the account rail (#112) draws names.
+            Event::AccountUpdated { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

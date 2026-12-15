@@ -1775,6 +1775,7 @@ mod tests {
                 }
                 Update::ConnectionState { .. } => "connection".to_owned(),
                 Update::HistoryImport { .. } => "history".to_owned(),
+                Update::AccountUpdated { .. } => "account".to_owned(),
             });
         }
         assert_eq!(

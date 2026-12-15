@@ -368,6 +368,12 @@ pub enum Event {
         /// Where the import is.
         progress: HistoryImport,
     },
+    /// Pushed: a linked account's summary changed, for example its owner's profile name
+    /// became known after the first fetch. Replace that row of the account list.
+    AccountUpdated {
+        /// The account as it is now.
+        account: AccountSummary,
+    },
     /// Answer to [`Command::ListAccounts`].
     Accounts {
         /// From the command.
@@ -521,6 +527,7 @@ impl Event {
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
             | Self::ChatUpdated { .. }
+            | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
         }
     }
@@ -998,6 +1005,20 @@ mod tests {
         assert_eq!(json["type"], "connection_state");
         assert_eq!(json["state"], "catching_up");
         assert_eq!(ConnectionState::CatchingUp.as_str(), "catching_up");
+    }
+
+    #[test]
+    fn account_updated_on_the_wire() {
+        let ev = Event::AccountUpdated {
+            account: AccountSummary {
+                id: example_account(),
+                name: Some("Ana".into()),
+            },
+        };
+        assert_eq!(ev.request_id(), None, "pushed");
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["type"], "account_updated");
+        assert_eq!(json["account"]["name"], "Ana");
     }
 
     #[test]

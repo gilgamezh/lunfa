@@ -86,7 +86,40 @@ impl AppDb {
             .await?
             .ok_or(DbError::NotFound("message"))?,
         };
+        drop(conn);
+        self.page(chat, before_sent, before_seq, limit).await
+    }
 
+    /// One message as the timeline shows it, with its chat; `None` if it is not saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a value it does not allow.
+    pub async fn message(&self, id: &MessageId) -> Result<Option<Message>, DbError> {
+        let found: Option<(String, i64, i64)> =
+            sqlx::query_as("SELECT chat, sent_at_ms, seq FROM messages WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((chat, sent_at, seq)) = found else {
+            return Ok(None);
+        };
+        let chat = ChatId::try_from(chat).map_err(|_| corrupt("messages.chat"))?;
+        // The newest message before (sent_at, seq + 1) is this one.
+        let page = self.page(&chat, sent_at, seq.saturating_add(1), 1).await?;
+        Ok(page.messages.into_iter().next())
+    }
+
+    /// Up to `limit` messages of `chat` before (`before_sent`, `before_seq`), oldest
+    /// first, with their attachments, reactions and mentions.
+    async fn page(
+        &self,
+        chat: &ChatId,
+        before_sent: i64,
+        before_seq: i64,
+        limit: u32,
+    ) -> Result<MessagePage, DbError> {
+        let mut conn = self.pool.acquire().await?;
         let me: Option<String> = sqlx::query_scalar("SELECT value FROM account WHERE key = 'me'")
             .fetch_optional(&mut *conn)
             .await?;

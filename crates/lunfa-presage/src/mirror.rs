@@ -12,7 +12,9 @@
 //! harmless, and a failure is logged, never shown: presage's store still has the data,
 //! and the next backfill copies what was missed.
 
-use lunfa_core::db::{AppDb, NewChat, NewExtras, NewMessage, RecipientId, Saved};
+use lunfa_core::db::{
+    AppDb, Change, NewChat, NewExtras, NewMention, NewMessage, NewQuote, RecipientId, Saved,
+};
 use lunfa_core::{BackendError, ChatSummary, Message, MessageStatus, Update};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage_store_sqlite::SqliteStore;
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::Handle;
-use crate::convert::{self, Chat, Text};
+use crate::convert::{self, Changed, Chat, Text};
 use crate::history;
 use crate::marks::Marks;
 
@@ -33,6 +35,20 @@ pub(crate) enum Job {
     Sent(Message),
 }
 
+/// What the receive loop hands the mirror directly, beside the updates (#32): what an
+/// [`Update`] can't carry.
+#[derive(Debug)]
+pub(crate) enum Side {
+    /// A text as received, with its quote and mentions by person, not by name.
+    Text(Text),
+    /// A reaction, edit or delete for another message.
+    Change(Changed),
+}
+
+/// How many side items wait for the mirror before the receive loop drops them (the next
+/// backfill still copies texts; a dropped change is lost, and logged).
+pub(crate) const SIDE_QUEUE: usize = 1024;
+
 /// The mirror task: copies presage's store (all of it until `marker` exists, then only
 /// what's new), then saves each queued job in order. Failures are logged: presage's
 /// store keeps the data, and the next startup's backfill copies what was missed.
@@ -41,7 +57,14 @@ pub(crate) async fn run(
     db: AppDb,
     marker: PathBuf,
     mut jobs: mpsc::UnboundedReceiver<Job>,
+    mut side: mpsc::Receiver<Side>,
+    updates: mpsc::Sender<Update>,
 ) {
+    if let Some(me) = recipient_id(ServiceId::from(live.me))
+        && let Err(err) = db.set_me(&me).await
+    {
+        tracing::warn!(error = %err, "could not record whose account the database is");
+    }
     let full = !marker.exists();
     match backfill(
         live.store(),
@@ -69,7 +92,20 @@ pub(crate) async fn run(
     // Group messages that came before their group's chat row (the receive path pushes
     // the message first), saved once the row arrives.
     let mut waiting: Vec<Message> = Vec::new();
-    while let Some(job) = jobs.recv().await {
+    let mut names = history::Names::default();
+    loop {
+        let job = tokio::select! {
+            job = jobs.recv() => match job {
+                Some(job) => job,
+                None => break,
+            },
+            Some(item) = side.recv() => {
+                if let Err(err) = self::side(&db, &live, &mut names, &updates, item).await {
+                    tracing::warn!(error = %err, "could not save a change to the app database");
+                }
+                continue;
+            }
+        };
         let saved = match job {
             Job::Update(
                 Update::MessageAdded { message, .. } | Update::MessageUpdated { message, .. },
@@ -103,6 +139,122 @@ pub(crate) async fn run(
             tracing::warn!(error = %err, "could not save an update to the app database");
         }
     }
+}
+
+/// Saves what the receive loop handed over: a text with its quote and mentions, or a
+/// change to another message, whose new state is then pushed to the UI.
+async fn side(
+    db: &AppDb,
+    live: &Handle,
+    names: &mut history::Names,
+    updates: &mpsc::Sender<Update>,
+    item: Side,
+) -> Result<(), BackendError> {
+    match item {
+        Side::Text(text) => {
+            save_chat(db, live.store(), &text.chat).await?;
+            save_text(db, live.store(), names, &text).await?;
+            Ok(())
+        }
+        Side::Change(change) => {
+            let Some(target) = change.target() else {
+                return Ok(());
+            };
+            if !apply_change(db, &target, &change).await? {
+                return Ok(());
+            }
+            let Some(message) = db.message(&target).await.map_err(db_failed)? else {
+                return Ok(());
+            };
+            let Ok(account) = crate::PresageBackend::account() else {
+                return Ok(());
+            };
+            // Best effort: the timeline reads the database again when it reopens.
+            if updates
+                .try_send(Update::MessageUpdated { account, message })
+                .is_err()
+            {
+                tracing::warn!("dropped a message update: the update queue is full");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Applies a reaction, edit or delete to `target`. Returns whether it changed now (not
+/// when it waits for its message).
+async fn apply_change(
+    db: &AppDb,
+    target: &lunfa_core::MessageId,
+    change: &Changed,
+) -> Result<bool, BackendError> {
+    let now = now_or(0);
+    let changed = match change {
+        Changed::Reaction {
+            author,
+            emoji,
+            sent_at_ms,
+            ..
+        } => {
+            let Some(author) = recipient_id(*author) else {
+                return Ok(false);
+            };
+            match emoji {
+                Some(emoji) => db.save_reaction(target, &author, emoji, *sent_at_ms).await,
+                None => db.remove_reaction(target, &author, *sent_at_ms).await,
+            }
+            .map_err(db_failed)?
+        }
+        Changed::Edit { text, .. } => {
+            let Some(author) = recipient_id(text.author) else {
+                return Ok(false);
+            };
+            let mentions = new_mentions(&text.mentions);
+            db.edit_message(target, &author, &text.body, &mentions, text.sent_at_ms, now)
+                .await
+                .map_err(db_failed)?
+                == Change::Applied
+        }
+        Changed::Delete {
+            author, sent_at_ms, ..
+        } => {
+            let Some(author) = recipient_id(*author) else {
+                return Ok(false);
+            };
+            db.delete_message(target, &author, *sent_at_ms, now)
+                .await
+                .map_err(db_failed)?
+                == Change::Applied
+        }
+    };
+    Ok(changed)
+}
+
+/// A text's kind, quote and mentions, for the database.
+fn new_extras(text: &Text) -> NewExtras {
+    NewExtras {
+        kind: text.kind,
+        quote: text.quote.as_ref().map(|quote| NewQuote {
+            author: quote.author.and_then(|a| recipient_id(ServiceId::from(a))),
+            sent_at_ms: quote.sent_at_ms,
+            text: quote.text.clone(),
+            has_attachments: quote.has_attachments,
+        }),
+        mentions: new_mentions(&text.mentions),
+    }
+}
+
+fn new_mentions(mentions: &[convert::RawMention]) -> Vec<NewMention> {
+    mentions
+        .iter()
+        .filter_map(|m| {
+            Some(NewMention {
+                start: m.start,
+                length: m.length,
+                recipient: recipient_id(ServiceId::from(m.who))?,
+            })
+        })
+        .collect()
 }
 
 /// Texts read from presage's store per step of the backfill.
@@ -268,8 +420,8 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             body: Some(message.text.clone()).filter(|t| !t.is_empty()),
             status: message.status.filter(|_| message.from_me),
             attachments: Vec::new(),
-            // Quotes and mentions name people, not ids, in the UI's message: the receive
-            // wiring (#110) saves them from the text itself.
+            // The quote and mentions come with the text itself ([`Side::Text`]): the UI's
+            // message names people, not their ids.
             extras: NewExtras {
                 kind: message.extras.kind,
                 ..NewExtras::default()
@@ -317,7 +469,7 @@ async fn save_text(
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
             attachments: Vec::new(),
-            extras: NewExtras::default(),
+            extras: new_extras(text),
         })
         .await
         .map_err(db_failed)?;
@@ -535,5 +687,98 @@ mod tests {
             convert::message_author(&MessageId::try_from("42:nobody").unwrap()),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn replies_reactions_edits_and_deletes_reach_the_database() {
+        let f = fixture().await;
+        f.db.set_me(&recipient_id(ServiceId::from(aci(ME))).unwrap())
+            .await
+            .unwrap();
+        let mut names = history::Names::default();
+        let text = |c| convert::text(&c, aci(ME)).unwrap();
+
+        // An edit that arrives before its message waits for it.
+        let edit = convert::change(
+            &content(
+                aci(THEM),
+                ContentBody::EditMessage(presage::proto::EditMessage {
+                    target_sent_timestamp: Some(10),
+                    data_message: Some(data("hola, ¿vamos?", 15)),
+                }),
+            ),
+            aci(ME),
+        )
+        .unwrap();
+        let target = edit.target().unwrap();
+        assert!(!apply_change(&f.db, &target, &edit).await.unwrap(), "waits");
+
+        let first = text(content(
+            aci(THEM),
+            ContentBody::DataMessage(data("hola", 10)),
+        ));
+        save_chat(&f.db, &f.store, &first.chat).await.unwrap();
+        save_text(&f.db, &f.store, &mut names, &first)
+            .await
+            .unwrap();
+
+        let mut reply = data("sí", 20);
+        reply.quote = Some(presage::proto::data_message::Quote {
+            id: Some(10),
+            author_aci: Some(aci(THEM).service_id_string()),
+            text: Some("hola".into()),
+            ..Default::default()
+        });
+        let reply = text(content_to(
+            aci(ME),
+            aci(THEM),
+            ContentBody::DataMessage(reply),
+        ));
+        save_text(&f.db, &f.store, &mut names, &reply)
+            .await
+            .unwrap();
+
+        let mut like = data("", 30);
+        like.body = None;
+        like.reaction = Some(presage::proto::data_message::Reaction {
+            emoji: Some("👍".into()),
+            target_author_aci: Some(aci(THEM).service_id_string()),
+            target_sent_timestamp: Some(10),
+            ..Default::default()
+        });
+        let like = convert::change(
+            &content(aci(ME), convert::tests::sent_sync(Some(aci(THEM)), like)),
+            aci(ME),
+        )
+        .unwrap();
+        assert!(apply_change(&f.db, &target, &like).await.unwrap());
+
+        let page =
+            f.db.messages(&them_chat(), None, 10)
+                .await
+                .unwrap()
+                .messages;
+        assert_eq!(
+            page[0].text, "hola, ¿vamos?",
+            "the waiting edit was applied"
+        );
+        assert_eq!(page[0].extras.edited_at_ms, Some(15));
+        let reaction = &page[0].extras.reactions[0];
+        assert!(reaction.from_me && reaction.emoji == "👍");
+        let quote = page[1].extras.quote.as_ref().unwrap();
+        assert_eq!(quote.message.as_ref(), Some(&target));
+
+        let mut gone = data("", 40);
+        gone.body = None;
+        gone.delete = Some(presage::proto::data_message::Delete {
+            target_sent_timestamp: Some(10),
+        });
+        let gone =
+            convert::change(&content(aci(THEM), ContentBody::DataMessage(gone)), aci(ME)).unwrap();
+        assert!(apply_change(&f.db, &target, &gone).await.unwrap());
+        let deleted = f.db.message(&target).await.unwrap().unwrap();
+        assert!(deleted.extras.deleted && deleted.text.is_empty());
+        assert!(deleted.extras.reactions.is_empty());
+        assert_eq!(deleted.chat, them_chat());
     }
 }
